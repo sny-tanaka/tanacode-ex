@@ -2,44 +2,63 @@
 //! 状態と処理は `core/plugins.rs` にあります。
 
 use super::*;
-use crate::core::{CliError, ProblemLevel, SectionPlace, failure_text, short_folder_name};
+use crate::core::{
+    CliError, PendingCommand, ProblemLevel, SectionPlace, failure_text, short_folder_name,
+};
 
 impl TanacodeApp {
     /// 入力欄の上の、コマンドの確認のカード（今のエージェントに付いた物）。
     pub(super) fn plugin_command_cards(&mut self, ui: &mut Ui) {
-        let index = self.current();
-        self.on_core(|core| core.prune_plugin_commands(index));
-        if self.core.agents[index].plugin_commands.is_empty() {
+        let public = self.snapshot();
+        let Some(agent) = self.current_agent().and_then(|key| public.agent(key)) else {
             return;
+        };
+        let stale = |pending: &PendingCommand| {
+            agent.archived
+                || agent.workspace.as_ref() != Some(&pending.target.workspace)
+                || agent.added_folders != pending.target.added
+        };
+        let commands = &agent.dialogs.plugin_commands;
+        if commands.iter().any(stale) {
+            self.request(Command::Settings(
+                SettingsCommand::DropStalePluginCommands {
+                    agent: agent.key.clone(),
+                },
+            ));
         }
-        let l = self.public.l.clone();
-        let name = self.core.agents[index].name.clone();
-        let busy = self.core.plugin_busy_for(&self.core.agents[index].key);
-        let mut answer = None;
-        for (position, pending) in self.core.agents[index].plugin_commands.iter().enumerate() {
-            if let Some(run) = conversation::plugin_command_card(ui, &l, &name, pending, !busy) {
-                answer = Some((position, run));
+        let busy = public.dialogs.plugins.installing.contains(&agent.key);
+        for pending in commands.iter().filter(|pending| !stale(pending)) {
+            let answer =
+                conversation::plugin_command_card(ui, &public.l, &agent.name, pending, !busy);
+            if let Some(run) = answer {
+                self.request(Command::Settings(SettingsCommand::AnswerPluginCommand {
+                    agent: agent.key.clone(),
+                    pending: Box::new(pending.clone()),
+                    run,
+                }));
             }
-        }
-        if let Some((position, run)) = answer {
-            self.on_core(|core| core.answer_plugin_command(index, position, run));
         }
     }
 
     /// 入力欄の上の、言語サーバーのおすすめのカード。
     pub(super) fn lsp_recommendation_card(&mut self, ui: &mut Ui) {
-        let index = self.current();
-        let Some((offer, path)) = self.core.agents[index].lsp_recommendation.offer.clone() else {
+        let public = self.snapshot();
+        let Some(agent) = self.current_agent().and_then(|key| public.agent(key)) else {
+            return;
+        };
+        let Some((offer, path)) = &agent.dialogs.lsp_offer else {
             return;
         };
         // 入れている途中と、このエージェントでほかの仕事が動いている間は、操作を出さない（2 回動かさない）。
-        let installing = self.core.agents[index].lsp_recommendation.installing
-            || self.core.plugin_busy_for(&self.core.agents[index].key);
-        let l = self.public.l.clone();
-        if let Some(action) =
-            conversation::lsp_recommendation_card(ui, &l, &offer, &path, installing)
-        {
-            self.on_core(|core| core.answer_lsp_recommendation(index, offer, action));
+        let installing =
+            agent.dialogs.lsp_installing || public.dialogs.plugins.installing.contains(&agent.key);
+        let action = conversation::lsp_recommendation_card(ui, &public.l, offer, path, installing);
+        if let Some(action) = action {
+            self.request(Command::Settings(SettingsCommand::AnswerLspOffer {
+                agent: agent.key.clone(),
+                offer: Box::new(offer.clone()),
+                action,
+            }));
         }
     }
 

@@ -4,7 +4,7 @@ use super::{Agent, ChatItem, Core, Shown, TurnKind, first_line};
 use crate::{
     ProviderKind,
     channel::Channel,
-    compact, context_window,
+    compact,
     judge::{Task, TaskSource},
     persona,
     provider::{self, Connection},
@@ -451,21 +451,6 @@ impl Core {
         compact::Config {
             window,
             auto_percent: self.settings.auto_compact,
-        }
-    }
-
-    /// エージェント（`index`）で大きさを手で決めていないときの大きさ。前に読めたそのモデルの大きさか
-    /// OpenAI の表の大きさを、アプリの設定の上限で抑えます。どちらも無ければ設定の大きさか、接続先ごとの既定。
-    pub(crate) fn auto_context_window(&self, index: usize) -> usize {
-        let cap = self.settings.context_window;
-        match self.agent_connection(index) {
-            Some((profile, model)) => context_window::choose(
-                profile.kind,
-                context_window::remembered(&profile.id, &model)
-                    .or_else(|| crate::provider::known_context_length(profile.kind, &model)),
-                cap,
-            ),
-            None => cap.unwrap_or_else(|| compact::default_window(ProviderKind::Ollama)),
         }
     }
 

@@ -9,16 +9,18 @@ use crate::{
     channel::{self, Member},
     claude_settings::Roots,
     claude_version::VersionMatch,
+    compact, context_window,
     core::{
-        ChannelDraft, CliError, Core, NamedAgent, PersonaImport, PluginFolder, Section,
-        blank_template, check_channel_draft, import_persona, name_taken, next_channel_name,
-        persona_imports, plugin_sections_of, retention_label, retention_lines, template_name_taken,
+        ChannelDraft, CliError, Core, NamedAgent, PendingCommand, PersonaImport, PluginFolder,
+        SecretCard, Section, blank_template, check_channel_draft, import_persona, name_taken,
+        next_channel_name, persona_imports, plugin_sections_of, retention_label, retention_lines,
+        template_name_taken,
         usage::{UsageAccount, usage_accounts},
     },
     import::ImportDialog,
     l10n::L10n,
     persona::Persona,
-    plugin_cli::Listing,
+    plugin_cli::{Listing, LspOffer},
     provider::{self, Builtins, CliStatus},
     settings::{self, ConnectionProfile, Settings},
     store::StoredTemplate,
@@ -92,11 +94,47 @@ agent_part! {
             builtins: Builtins,
             context_size: Option<usize>,
             effort: Option<String>,
+            /// 「ログインしてください」のカード（MCP サーバーの名前）。
+            login_cards: Vec<String>,
+            /// 「キーを入れてください」のカード。キーの名前だけで、値は持たない。
+            secret_cards: Vec<SecretCard>,
+            /// 確認を待っている、プラグインのコマンド。
+            plugin_commands: Vec<PendingCommand>,
         }
         made {
+            /// 言語サーバーのおすすめと、きっかけのファイル。
+            lsp_offer: Option<(LspOffer, PathBuf)> = |agent| agent.lsp_recommendation.offer.clone(),
+            /// おすすめのプラグインを入れている途中か。
+            lsp_installing: bool = |agent| agent.lsp_recommendation.installing,
+            /// MCP サーバーとの接続。
+            mcp: McpHandle = |agent| McpHandle(Arc::clone(&agent.mcp)),
         }
         live {
         }
+    }
+}
+
+/// エージェントの MCP サーバーとの接続。比べるのは、同じ物を指すかだけです。
+#[derive(Clone)]
+pub(crate) struct McpHandle(Arc<crate::mcp::McpHub>);
+
+impl std::fmt::Debug for McpHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("McpHandle")
+    }
+}
+
+impl PartialEq for McpHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::ops::Deref for McpHandle {
+    type Target = Arc<crate::mcp::McpHub>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
@@ -317,6 +355,21 @@ fn default_effort(settings: &Settings, kind: ProviderKind) -> Option<String> {
     provider::clean_effort(kind, effort)
 }
 
+/// 大きさを手で決めていないときのコンテキストの大きさ。前に読めたそのモデルの大きさか OpenAI の表の大きさを、アプリの
+/// 設定の上限で抑えます。どちらも無ければ設定の大きさか、接続先ごとの既定。
+fn auto_context_window(
+    settings: &Settings,
+    connection: Option<(&ConnectionProfile, &str)>,
+) -> usize {
+    let cap = settings.context_window;
+    let Some((profile, model)) = connection else {
+        return cap.unwrap_or_else(|| compact::default_window(ProviderKind::Ollama));
+    };
+    let known = context_window::remembered(&profile.id, model)
+        .or_else(|| provider::known_context_length(profile.kind, model));
+    context_window::choose(profile.kind, known, cap)
+}
+
 /// メンバーのアイコンと、画像が読めないときに代わりに使う同梱のアイコンの番号。`agent` は、エージェントが選んだ
 /// アイコンを引く物。
 fn avatar_of(
@@ -372,6 +425,11 @@ impl Public {
         agent: &'a AgentHead,
     ) -> Option<(&'a ConnectionProfile, &'a str)> {
         connection_of(&self.settings, &self.model, agent.connection.as_ref())
+    }
+
+    /// エージェントで大きさを手で決めていないときの、コンテキストの大きさ。
+    pub(crate) fn auto_context_window(&self, agent: &AgentHead) -> usize {
+        auto_context_window(&self.settings, self.agent_connection(agent))
     }
 
     /// 既定のエフォートのうち、`kind` の接続で選べるもの（選べなければモデルの既定）。
@@ -512,6 +570,16 @@ impl Core {
             .and_then(|agent| agent.connection.as_ref());
         connection_of(&self.settings, &self.model, chosen)
             .map(|(profile, model)| (profile.clone(), model.to_owned()))
+    }
+
+    /// エージェント（`index`）で大きさを手で決めていないときの、コンテキストの大きさ。
+    pub(crate) fn auto_context_window(&self, index: usize) -> usize {
+        let connection = self.agent_connection(index);
+        let connection = connection.as_ref();
+        auto_context_window(
+            &self.settings,
+            connection.map(|(profile, model)| (profile, model.as_str())),
+        )
     }
 
     /// 既定のエフォートのうち、`kind` の接続で選べるもの（選べなければモデルの既定）。

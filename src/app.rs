@@ -2071,12 +2071,6 @@ impl TanacodeApp {
         result
     }
 
-    /// 前回の続きから始められるよう、選んでいるものを設定に残します。
-    fn persist(&mut self) {
-        let shown = self.shown_now();
-        self.on_core(|core| core.persist(&shown).ok());
-    }
-
     /// 選んでいるエージェントが使う接続の種類（接続が無ければ Ollama とみなす）。
     fn current_kind(&self) -> ProviderKind {
         self.core
@@ -2155,20 +2149,26 @@ impl TanacodeApp {
     /// エージェント自身の作業フォルダだけを変えます。チャンネルの作業フォルダは、マスターのフォルダを変えても
     /// 変えません（変えるのはチャンネルの設定（鉛筆）とメンバーの窓の「作業フォルダ」からだけ。`set_channel_folder`）。
     fn set_agent_folder(&mut self, index: usize, path: PathBuf) {
-        let previous = self.core.agents[index].workspace.replace(path.clone());
-        self.save_agent(index);
-        self.persist();
-        self.core.release_previous_folder(previous, &path);
+        if let Some(agent) = self.agent_key(index) {
+            self.request(Command::Settings(SettingsCommand::SetAgentFolder {
+                agent,
+                path,
+            }));
+        }
     }
 
     /// 追加フォルダを選んで足します（入力欄の下のフォルダのボタン）。
     fn add_folder(&mut self) {
-        if self.agent().workspace.is_none() {
+        let public = self.snapshot();
+        let Some(agent) = self.current_agent().and_then(|key| public.agent(key)) else {
+            return;
+        };
+        if agent.workspace.is_none() {
             self.notify_error(self.public.l.t("added_folder_no_workspace"));
             return;
         }
         self.pick(picker::Purpose::AddedFolder {
-            agent: self.agent().key.clone(),
+            agent: agent.key.clone(),
         });
     }
 
@@ -2233,10 +2233,15 @@ impl TanacodeApp {
     }
 
     fn remove_folder(&mut self, position: usize) {
-        let index = self.current();
-        if position < self.core.agents[index].added_folders.len() {
-            self.core.agents[index].added_folders.remove(position);
-            self.save_agent(index);
+        let public = self.snapshot();
+        let agent = self.current_agent().and_then(|key| public.agent(key));
+        if let Some(agent) = agent
+            && let Some(folder) = agent.added_folders.get(position)
+        {
+            self.request(Command::Settings(SettingsCommand::RemoveAddedFolder {
+                agent: agent.key.clone(),
+                folder: folder.clone(),
+            }));
         }
     }
 
@@ -2599,10 +2604,6 @@ impl TanacodeApp {
 
     fn cancel_agent(&mut self, index: usize) {
         self.on_core(|core| core.cancel_agent(index));
-    }
-
-    fn set_mcp_tool_offered(&mut self, tool: &str, offered: bool) {
-        self.on_core(|core| core.set_mcp_tool_offered(tool, offered));
     }
 
     fn stop_task(&mut self, id: &tasks::TaskId) {
@@ -10257,10 +10258,14 @@ impl TanacodeApp {
     fn agent_settings_tab(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing = Vec2::splat(tokens::SP_8);
         let width = ui.available_width();
+        let public = self.snapshot();
+        let Some(agent) = self.current_agent().and_then(|key| public.agent(key)) else {
+            return;
+        };
         let index = self.current();
         let secondary = |text: String| RichText::new(text).color(theme::TEXT_SECONDARY);
         let note = |ui: &mut Ui, text: String| widgets::form_help(ui, &text);
-        let member = Member::Agent(self.core.agents[index].key.clone());
+        let member = Member::Agent(agent.key.clone());
         // 名前とアイコン（変えるのは、いつもの窓で）。
         let mut edit_profile = false;
         ui.horizontal(|ui| {
@@ -10268,7 +10273,7 @@ impl TanacodeApp {
             self.paint_avatar(ui, rect, &member);
             ui.vertical(|ui| {
                 ui.label(
-                    RichText::new(format!("@{}", self.core.agents[index].name))
+                    RichText::new(format!("@{}", agent.name))
                         .size(tokens::TextRole::Heading.size())
                         .color(theme::TEXT_HEADING),
                 );
@@ -10283,7 +10288,8 @@ impl TanacodeApp {
         // 人格（作るときに決めたもの）。
         ui.add_space(tokens::SP_8);
         ui.label(secondary(self.public.l.t("agent_persona")));
-        let persona = self.core.agents[index]
+        let persona = agent
+            .dialogs
             .persona
             .clone()
             .unwrap_or_else(|| self.public.l.t("agent_persona_none"));
@@ -10291,8 +10297,8 @@ impl TanacodeApp {
         // 接続・モデル・エフォート・コンテキストの大きさは、ここでは見せるだけにし、
         // エージェントの追加と同じ編集のダイアログで直す（接続とモデルを別の選択肢で選ぶ）。
         ui.add_space(tokens::SP_8);
-        let using = self.core.agent_connection(index);
-        let chosen = self.core.agents[index].connection.is_some();
+        let using = public.agent_connection(agent);
+        let chosen = agent.connection.is_some();
         let connection_text = match &using {
             None => self.public.l.t("no_connection"),
             Some((_, model)) if model.is_empty() => self.public.l.t("no_model"),
@@ -10304,22 +10310,22 @@ impl TanacodeApp {
                 .replace("{model}", &format!("{} · {model}", profile.name)),
         };
         let effort_text = match using.as_ref().and_then(|(profile, _)| {
-            self.core.agents[index]
+            agent
+                .dialogs
                 .effort
                 .as_deref()
                 .and_then(|effort| provider::clean_effort(profile.kind, effort))
         }) {
-            Some(effort) => self.core.effort_label(&effort),
-            None => self
-                .core
-                .effort_follow_label(using.as_ref().map(|(profile, _)| profile.kind)),
+            Some(effort) => public.effort_label(&effort),
+            None => public.effort_follow_label(using.as_ref().map(|(profile, _)| profile.kind)),
         };
-        let context_text = match self.core.agents[index].context_size {
+        let context_text = match agent.dialogs.context_size {
             Some(size) => short_tokens(size),
-            None => self.public.l.t("context_size_auto_with").replace(
-                "{size}",
-                &short_tokens(self.core.auto_context_window(index)),
-            ),
+            None => self
+                .public
+                .l
+                .t("context_size_auto_with")
+                .replace("{size}", &short_tokens(public.auto_context_window(agent))),
         };
         for (label, value) in [
             (self.public.l.t("agent_connection"), connection_text),
@@ -10334,7 +10340,7 @@ impl TanacodeApp {
         if icon_text_button(ui, Icon::Edit, &self.public.l.t("agent_edit")).clicked() {
             self.open_agent_edit(index);
         }
-        if self.core.settings.connections.is_empty() {
+        if public.settings.connections.is_empty() {
             ui.horizontal(|ui| {
                 note(ui, self.public.l.t("missing_connection"));
                 if icon_text_button(ui, Icon::Gear, &self.public.l.t("settings_open")).clicked() {
@@ -10345,7 +10351,7 @@ impl TanacodeApp {
         // 各社の側で動くツールの入れ切り。
         ui.add_space(tokens::SP_8);
         ui.label(secondary(self.public.l.t("agent_builtins")));
-        let mut builtins = self.core.agents[index].builtins;
+        let mut builtins = agent.dialogs.builtins;
         check(
             ui,
             &mut builtins.web_search,
@@ -10357,15 +10363,17 @@ impl TanacodeApp {
             self.public.l.t("agent_builtin_image_generation"),
         );
         note(ui, self.public.l.t("agent_builtins_help"));
-        if builtins != self.core.agents[index].builtins {
-            self.core.agents[index].builtins = builtins;
-            self.save_agent(index);
+        if builtins != agent.dialogs.builtins {
+            self.request(Command::Settings(SettingsCommand::SetBuiltins {
+                agent: agent.key.clone(),
+                builtins,
+            }));
         }
         // 作業フォルダとブランチ。
         ui.add_space(tokens::SP_8);
         ui.label(secondary(self.public.l.t("agent_workspace")));
         // 読むだけのパスの欄。まだ決めていなければ、横に「フォルダを選ぶ…」。
-        let workspace = self.core.agents[index]
+        let workspace = agent
             .workspace
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned());
@@ -10377,25 +10385,19 @@ impl TanacodeApp {
                     crate::explorer::reveal_button(
                         ui,
                         ButtonStyle::Boxed,
-                        self.core.agents[index].workspace.as_deref(),
+                        agent.workspace.as_deref(),
                         &reveal_texts(&self.public.l),
                     );
                     let width = ui.available_width();
                     widgets::path_field(ui, workspace.as_deref(), &none, width);
                 });
             });
-        } else if folder_row(
-            ui,
-            &self.public.l,
-            None,
-            "choose_folder",
-            !self.core.agents[index].busy,
-        ) {
+        } else if folder_row(ui, &self.public.l, None, "choose_folder", !agent.busy) {
             self.select_workspace();
         }
         ui.add_space(tokens::SP_8);
         ui.label(secondary(self.public.l.t("agent_branch")));
-        let branch = self.core.agents[index]
+        let branch = agent
             .branch
             .clone()
             .unwrap_or_else(|| self.public.l.t("agent_branch_none"));
@@ -10404,7 +10406,7 @@ impl TanacodeApp {
         ui.add_space(tokens::SP_8);
         ui.label(secondary(self.public.l.t("added_folders")));
         let mut remove = None;
-        for (position, folder) in self.core.agents[index].added_folders.iter().enumerate() {
+        for (position, folder) in agent.added_folders.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.set_width(width);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -15716,8 +15718,12 @@ impl TanacodeApp {
     /// MCP のサーバーの一覧: いま見ているエージェントのつながりと、使えるツール。
     fn mcp_section(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_12);
-        let key = self.agent().key.clone();
-        let workspace = self.agent().workspace.clone();
+        let public = self.snapshot();
+        let Some(agent) = self.current_agent().and_then(|key| public.agent(key)) else {
+            return;
+        };
+        let key = agent.key.clone();
+        let workspace = agent.workspace.clone();
         let mut reload = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new(self.public.l.t("mcp_servers")).color(theme::TEXT_SECONDARY));
@@ -15753,7 +15759,7 @@ impl TanacodeApp {
         let Some((_, _, config)) = &self.mcp_config else {
             return;
         };
-        let hub = self.agent().mcp.clone();
+        let hub = Arc::clone(&agent.dialogs.mcp);
         let list = hub.status(config);
         // 既定に戻して読んだ物（読めない時間の上限の環境変数など）を知らせる。
         for warning in &config.warnings {
@@ -16043,9 +16049,9 @@ impl TanacodeApp {
                         mcp::ServerState::Connected(tools) => {
                             for tool in tools {
                                 let id = permission::mcp_tool_id(&server.name, &tool.name);
-                                let mut on = self.core.settings.always_allow.contains(&id);
+                                let mut on = public.settings.always_allow.contains(&id);
                                 // 「渡す」の印（外すと、モデルに渡さず、探しても出さず、呼べない）。
-                                let mut offered = !self.core.settings.mcp_tools_off.contains(&id);
+                                let mut offered = !public.settings.mcp_tools_off.contains(&id);
                                 // 名前の行の下に、印を並べる（狭い欄でも、名前と印の文字が重ならない）。
                                 ui.prose(RichText::new(&tool.name).small().monospace());
                                 let tags = [
@@ -16172,7 +16178,9 @@ impl TanacodeApp {
                     self.mcp_key_error = None;
                     self.mcp_config = None;
                     // キーを待っていたエージェントがあれば、済んだ印を付ける（`sync_mcp_waits` が起こす）。
-                    self.mark_secrets_saved(mcp::global_config_path().as_deref());
+                    self.request(Command::Settings(SettingsCommand::SecretsSaved {
+                        card: None,
+                    }));
                 }
                 Err(error) => self.mcp_key_error = Some(error),
             }
@@ -16185,7 +16193,7 @@ impl TanacodeApp {
             let ctx = self.ctx.clone();
             // 番号を付け、あとから始めたログアウトやログインし直しのあとに届いた古い結果は、hub が捨てる。
             let seq = hub.begin_logout(&name);
-            self.core.rt.spawn(async move {
+            public.runtime.spawn(async move {
                 let outcome = crate::mcp_auth::logout(&url).await;
                 hub.logged_out(&name, seq, outcome);
                 ctx.request_repaint();
@@ -16196,13 +16204,16 @@ impl TanacodeApp {
         }
         if let Some(name) = login {
             self.mcp_secret_input.remove(&name);
-            self.start_mcp_login(hub.clone(), name);
+            self.request(Command::Settings(SettingsCommand::StartMcpLogin {
+                agent: agent.key.clone(),
+                server: name,
+            }));
         }
         if let Some((tool, on)) = allow {
             self.change_setting(SettingChange::AlwaysAllow { tool, on });
         }
         if let Some((tool, offered)) = offer {
-            self.set_mcp_tool_offered(&tool, offered);
+            self.change_setting(SettingChange::McpToolOffered { tool, offered });
         }
         ui.prose(
             RichText::new(self.public.l.t("mcp_help"))
@@ -16214,158 +16225,78 @@ impl TanacodeApp {
     /// 入力欄の上の「キーを入れてください」のカード（MCP サーバーごと）。
     /// 入れたキーはキーチェーンに置き、カードを外して会話に知らせます（次の依頼で設定を読み直すと、つなぎます）。
     fn mcp_secret_cards(&mut self, ui: &mut Ui) {
-        if self.agent().secret_cards.is_empty() {
+        let public = self.snapshot();
+        let Some(agent) = self.current_agent().and_then(|key| public.agent(key)) else {
             return;
-        }
-        let l = self.public.l.clone();
-        let mut actions = Vec::new();
-        self.with_view(self.current(), |agent, view| {
-            for (index, card) in agent.secret_cards.iter().enumerate() {
-                let draft = view.secret(card);
-                if let Some(action) = conversation::mcp_secret_card(ui, &l, card, draft) {
-                    actions.push((index, action));
-                }
-            }
-        });
-        // 後ろから外す（前のカードの番号がずれないように）。
-        let mut saved_any = false;
-        for (index, action) in actions.into_iter().rev() {
-            let current = self.current();
-            let agent = &mut self.core.agents[current];
+        };
+        let l = &public.l;
+        for card in &agent.dialogs.secret_cards {
             let view = self.agent_views.of_mut(&agent.key);
-            match action {
-                conversation::SecretAction::Save => {
-                    let draft = view.secret(&agent.secret_cards[index]);
-                    let saved = agent.secret_cards[index]
-                        .names
-                        .iter()
-                        .zip(&draft.inputs)
-                        .try_for_each(|(name, value)| mcp::save_secret(name, value.trim()));
-                    match saved {
+            let draft = view.secret(card);
+            match conversation::mcp_secret_card(ui, l, card, draft) {
+                Some(conversation::SecretAction::Save) => {
+                    let mut keys = card.names.iter().zip(&draft.inputs);
+                    match keys.try_for_each(|(name, value)| mcp::save_secret(name, value.trim())) {
                         Ok(()) => {
-                            let secret = agent.secret_cards.remove(index);
-                            view.secrets.remove(&secret.number);
-                            saved_any = true;
-                            agent.items.push(ChatItem::Notice {
-                                text: l
-                                    .t("mcp_secret_card_done")
-                                    .replace("{server}", &secret.server),
-                                kind: NoticeKind::Info,
-                            });
-                            agent.news += 1;
+                            view.secrets.remove(&card.number);
                             // 設定の画面も、読み直して新しい状態を出す。
                             self.mcp_config = None;
+                            self.request(Command::Settings(SettingsCommand::SecretsSaved {
+                                card: Some((agent.key.clone(), card.number)),
+                            }));
                         }
-                        Err(error) => draft.error = Some(localized_text(&l, &error)),
+                        Err(error) => draft.error = Some(localized_text(l, &error)),
                     }
                 }
-                conversation::SecretAction::Later => {
-                    let secret = agent.secret_cards.remove(index);
-                    view.secrets.remove(&secret.number);
-                    // 「あとで」は待つのをやめる（あとで入れても、このエージェントは起こさない）。
-                    agent
-                        .mcp_waits
-                        .forget(&secret.server, crate::mcp_tools::WaitKind::Secret);
-                    agent.secret_dismissed.push((secret.server, secret.names));
+                Some(conversation::SecretAction::Later) => {
+                    view.secrets.remove(&card.number);
+                    self.request(Command::Settings(SettingsCommand::DismissSecret {
+                        agent: agent.key.clone(),
+                        card: card.number,
+                    }));
                 }
+                None => {}
             }
-        }
-        if saved_any {
-            // キーを待っていた（このカードのエージェントも、ほかのエージェントも）なら、済んだ印を付ける。
-            self.mark_secrets_saved(mcp::global_config_path().as_deref());
         }
     }
 
-    /// キーを保存したあと、キーを待っているエージェント（アーカイブしたものを除く、すべて）のうち、キーの揃った
-    /// サーバーを待っていた物に「済んだ」印を付けます（`sync_mcp_waits` が起こす）。キーを保存するどの道
-    /// （キーのカード・設定の画面）からも呼びます。`global` は全体の設定のファイル（テストでは一時フォルダ）。
+    /// キーを保存した後の処理を、全体の設定のファイル `global` を決めて行います。
+    #[cfg(test)]
     fn mark_secrets_saved(&mut self, global: Option<&std::path::Path>) {
-        use crate::mcp_tools::WaitKind;
-        // 全体の設定が無い・読めないときは、揃ったと言い切れないので、印を付けない（次の依頼でまた確かめる）。
-        let Some(ready) = global.and_then(mcp::servers_with_secrets_ready) else {
-            return;
-        };
-        for agent in self.core.agents.iter_mut().filter(|agent| !agent.archived) {
-            for server in agent.mcp_waits.pending_of(WaitKind::Secret) {
-                if ready.contains(&server) {
-                    agent.mcp_waits.done(&server, WaitKind::Secret);
-                }
-            }
-        }
+        self.on_core(|core| core.mark_secrets_saved(global));
     }
 
     /// 入力欄の上の「ログインしてください」のカード（MCP サーバーごと）。
     /// ログインが済んだら外して会話に知らせ、つなぎ直しなどで待ちが無くなったら黙って外します。
     fn mcp_login_cards(&mut self, ui: &mut Ui) {
-        if self.agent().login_cards.is_empty() {
+        let public = self.snapshot();
+        let Some(agent) = self.current_agent().and_then(|key| public.agent(key)) else {
             return;
-        }
-        let l = self.public.l.clone();
-        let hub = self.agent().mcp.clone();
-        let mut actions = Vec::new();
+        };
+        let hub = &agent.dialogs.mcp;
         // 待ちが無くなったカードは `sync_mcp_waits` が（どのエージェントの分も）外す。ここは出すだけ。
-        for server in self.agent().login_cards.clone() {
-            if let Some(view) = hub.login_view(&server)
-                && let Some(action) = conversation::mcp_login_card(ui, &l, &server, &view)
-            {
-                actions.push((server, action));
-            }
-        }
-        for (server, action) in actions {
-            match action {
-                conversation::LoginAction::SignIn => self.start_mcp_login(hub.clone(), server),
-                conversation::LoginAction::Cancel => hub.cancel_login(&server),
-                conversation::LoginAction::Later => {
-                    self.agent_mut().login_cards.retain(|card| card != &server);
-                }
-            }
-        }
-    }
-
-    /// MCP サーバーの OAuth のログインを始めます（やめると、受け口を閉じます）。認可の URL は外のブラウザで開き、済んだら次の依頼でつなぎます。
-    fn start_mcp_login(&self, hub: Arc<mcp::McpHub>, name: String) {
-        let Some(ticket) = hub.begin_login(&name) else {
-            return;
-        };
-        let page = crate::mcp_auth::LoginPage {
-            done: self.public.l.t("mcp_login_done_page"),
-            failed: self.public.l.t("mcp_login_failed_page"),
-        };
-        let tx = self.core.tx.clone();
-        let ctx = self.ctx.clone();
-        self.core.rt.spawn(async move {
-            let open = {
-                let ctx = ctx.clone();
-                move |url: String| {
-                    let _ = tx.send(UiEvent::OpenUrl(url));
-                    ctx.request_repaint();
-                }
+        for server in &agent.dialogs.login_cards {
+            let Some(view) = hub.login_view(server) else {
+                continue;
             };
-            let crate::mcp::LoginTicket {
-                server_url,
-                discovery,
-                oauth,
-                attempt,
-                cancel,
-            } = ticket;
-            let result = crate::mcp_auth::login(
-                crate::mcp_auth::LoginRequest {
-                    server_url: &server_url,
-                    discovery: &discovery,
-                    config: &oauth,
-                    page: &page,
-                    limits: crate::mcp_auth::LoginLimits::default(),
-                    cancel,
-                    // 受け口は login が結ぶ（登録した戻り先のポートを使うため）。
-                    listener: None,
-                    closed: None,
-                },
-                open,
-            )
-            .await;
-            hub.finish_login(&name, attempt, result);
-            ctx.request_repaint();
-        });
+            let (agent, server) = (agent.key.clone(), server.clone());
+            match conversation::mcp_login_card(ui, &public.l, &server, &view) {
+                Some(conversation::LoginAction::SignIn) => {
+                    self.request(Command::Settings(SettingsCommand::StartMcpLogin {
+                        agent,
+                        server,
+                    }));
+                }
+                Some(conversation::LoginAction::Cancel) => hub.cancel_login(&server),
+                Some(conversation::LoginAction::Later) => {
+                    self.request(Command::Settings(SettingsCommand::DismissLogin {
+                        agent,
+                        server,
+                    }));
+                }
+                None => {}
+            }
+        }
     }
 
     /// 毎回確かめる tanacode-ex のツールを、確かめずに通すかの設定。
@@ -36316,10 +36247,12 @@ mod tests {
         assert!(!app.core.lsp.serves(&alone));
         // チャンネルの作業フォルダを替えても、前のフォルダをメンバーが使っていれば止めない。使う人がいなければ止める。
         app.core.channels[0].workspace = Some(shared.clone());
+        app.update_public();
         app.set_channel_folder(0, next.clone());
         assert!(app.core.lsp.serves(&shared));
         app.core.lsp.add_idle_for_test(&alone);
         app.core.channels[0].workspace = Some(alone.clone());
+        app.update_public();
         app.set_channel_folder(0, next);
         assert!(!app.core.lsp.serves(&alone));
     }

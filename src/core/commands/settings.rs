@@ -5,16 +5,23 @@ use crate::{
     archive_retention::Retention,
     avatar_id::Avatar,
     channel::Member,
-    core::{ChannelDraft, Core, Effect, Failure, InviteChoice, Shown, agent_settings},
+    core::{
+        ChannelDraft, ChatItem, Core, Effect, Failure, InviteChoice, PendingCommand,
+        RecommendAction, SecretCard, Shown, agent_settings,
+    },
     import::ImportDialog,
+    mcp,
+    mcp_tools::WaitKind,
     onepassword::CredentialLink,
     persona::Persona,
-    provider,
+    plugin_cli::LspOffer,
+    provider::{self, Builtins},
+    runtime::UiEvent,
     settings::{ConnectionProfile, JudgeModel, ProfileColor, ServerSettings},
-    store::StoredTemplate,
+    store::{NoticeKind, StoredTemplate},
     tool_groups::{self, ToolGroup},
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 #[derive(Debug)]
 pub(crate) enum SettingsCommand {
@@ -87,6 +94,55 @@ pub(crate) enum SettingsCommand {
         generation: u64,
         conversation: String,
         channel: String,
+    },
+    /// エージェント自身の作業フォルダだけを変える（チャンネルの作業フォルダは変えない）。
+    SetAgentFolder {
+        agent: String,
+        path: PathBuf,
+    },
+    RemoveAddedFolder {
+        agent: String,
+        folder: PathBuf,
+    },
+    /// 各社の側で動くツールを使うか。
+    SetBuiltins {
+        agent: String,
+        builtins: Builtins,
+    },
+    /// MCP サーバーの OAuth のログインを始める。
+    StartMcpLogin {
+        agent: String,
+        server: String,
+    },
+    /// ログインのカードを外す。
+    DismissLogin {
+        agent: String,
+        server: String,
+    },
+    /// MCP サーバーのキーをキーチェーンに保存した。`card` は、入力したカード（エージェントとカードの番号）。
+    /// キーの値は渡さない。
+    SecretsSaved {
+        card: Option<(String, u64)>,
+    },
+    /// キーのカードを外し、キーを待つのをやめる。
+    DismissSecret {
+        agent: String,
+        card: u64,
+    },
+    /// プラグインのコマンドの確認に答える。
+    AnswerPluginCommand {
+        agent: String,
+        pending: Box<PendingCommand>,
+        run: bool,
+    },
+    /// 作業フォルダが変わったなどで、付けたままにできない確認を外す。
+    DropStalePluginCommands {
+        agent: String,
+    },
+    AnswerLspOffer {
+        agent: String,
+        offer: Box<LspOffer>,
+        action: RecommendAction,
     },
     /// 設定を 1 つ変える。
     Change(SettingChange),
@@ -380,6 +436,91 @@ impl Core {
                 }
                 Ok(())
             }
+            SettingsCommand::SetAgentFolder { agent, path } => {
+                let Some(index) = self.agent_index(&agent) else {
+                    return Ok(());
+                };
+                let previous = self.agents[index].workspace.replace(path.clone());
+                self.save_agent(index);
+                let written = self.persist(shown);
+                self.release_previous_folder(previous, &path);
+                written
+            }
+            SettingsCommand::RemoveAddedFolder { agent, folder } => {
+                if let Some(index) = self.agent_index(&agent) {
+                    let folders = &mut self.agents[index].added_folders;
+                    folders.retain(|added| *added != folder);
+                    self.save_agent(index);
+                }
+                Ok(())
+            }
+            SettingsCommand::SetBuiltins { agent, builtins } => {
+                if let Some(index) = self.agent_index(&agent) {
+                    self.agents[index].builtins = builtins;
+                    self.save_agent(index);
+                }
+                Ok(())
+            }
+            SettingsCommand::StartMcpLogin { agent, server } => {
+                if let Some(index) = self.agent_index(&agent) {
+                    self.start_mcp_login(Arc::clone(&self.agents[index].mcp), server);
+                }
+                Ok(())
+            }
+            SettingsCommand::DismissLogin { agent, server } => {
+                if let Some(index) = self.agent_index(&agent) {
+                    let cards = &mut self.agents[index].login_cards;
+                    cards.retain(|card| *card != server);
+                }
+                Ok(())
+            }
+            SettingsCommand::SecretsSaved { card } => {
+                if let Some((agent, number)) = card {
+                    self.close_secret_card(&agent, number);
+                }
+                self.mark_secrets_saved(mcp::global_config_path().as_deref());
+                Ok(())
+            }
+            SettingsCommand::DismissSecret { agent, card } => {
+                if let Some((index, card)) = self.take_secret_card(&agent, card) {
+                    let agent = &mut self.agents[index];
+                    // 「あとで」は待つのをやめる（あとで入れても、このエージェントは起こさない）。
+                    agent.mcp_waits.forget(&card.server, WaitKind::Secret);
+                    agent.secret_dismissed.push((card.server, card.names));
+                }
+                Ok(())
+            }
+            SettingsCommand::AnswerPluginCommand {
+                agent,
+                pending,
+                run,
+            } => {
+                let Some(index) = self.agent_index(&agent) else {
+                    return Ok(());
+                };
+                // 見せた内容と同じ確認にだけ答える。
+                let mut waiting = self.agents[index].plugin_commands.iter();
+                if let Some(position) = waiting.position(|waiting| *waiting == *pending) {
+                    self.answer_plugin_command(index, position, run);
+                }
+                Ok(())
+            }
+            SettingsCommand::DropStalePluginCommands { agent } => {
+                if let Some(index) = self.agent_index(&agent) {
+                    self.prune_plugin_commands(index);
+                }
+                Ok(())
+            }
+            SettingsCommand::AnswerLspOffer {
+                agent,
+                offer,
+                action,
+            } => {
+                if let Some(index) = self.agent_index(&agent) {
+                    self.answer_lsp_recommendation(index, *offer, action);
+                }
+                Ok(())
+            }
             SettingsCommand::Change(change) => self.change_setting(change, shown),
             SettingsCommand::RenameUser { name } => {
                 self.rename_user(&name);
@@ -437,6 +578,90 @@ impl Core {
             SettingsCommand::SetPushSender(sender) => {
                 self.push_sender = sender;
                 Ok(())
+            }
+        }
+    }
+
+    /// MCP サーバーの OAuth のログインを始めます（やめると、受け口を閉じます）。認可の URL は外のブラウザで開き、済んだら
+    /// 次の依頼でつなぎます。
+    fn start_mcp_login(&self, hub: Arc<mcp::McpHub>, name: String) {
+        let Some(ticket) = hub.begin_login(&name) else {
+            return;
+        };
+        let page = crate::mcp_auth::LoginPage {
+            done: self.l.t("mcp_login_done_page"),
+            failed: self.l.t("mcp_login_failed_page"),
+        };
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let open = move |url: String| {
+                let _ = tx.send(UiEvent::OpenUrl(url));
+            };
+            let crate::mcp::LoginTicket {
+                server_url,
+                discovery,
+                oauth,
+                attempt,
+                cancel,
+            } = ticket;
+            let result = crate::mcp_auth::login(
+                crate::mcp_auth::LoginRequest {
+                    server_url: &server_url,
+                    discovery: &discovery,
+                    config: &oauth,
+                    page: &page,
+                    limits: crate::mcp_auth::LoginLimits::default(),
+                    cancel,
+                    // 受け口は login が結ぶ（登録した戻り先のポートを使うため）。
+                    listener: None,
+                    closed: None,
+                },
+                open,
+            )
+            .await;
+            hub.finish_login(&name, attempt, result);
+            crate::wake::wake();
+        });
+    }
+
+    /// キーのカード（番号）を外して返します。もう無ければ `None`。
+    fn take_secret_card(&mut self, agent: &str, number: u64) -> Option<(usize, SecretCard)> {
+        let index = self.agent_index(agent)?;
+        let cards = &self.agents[index].secret_cards;
+        let position = cards.iter().position(|card| card.number == number)?;
+        Some((index, self.agents[index].secret_cards.remove(position)))
+    }
+
+    /// キーを保存したカードを外し、会話に知らせます。
+    fn close_secret_card(&mut self, agent: &str, number: u64) {
+        if let Some((index, card)) = self.take_secret_card(agent, number) {
+            let done = self.l.t("mcp_secret_card_done");
+            let agent = &mut self.agents[index];
+            agent.items.push(ChatItem::Notice {
+                text: done.replace("{server}", &card.server),
+                kind: NoticeKind::Info,
+            });
+            agent.news += 1;
+        }
+    }
+
+    /// キーを保存したあと、キーを待っているエージェント（アーカイブしたものを除く、すべて）のうち、キーの揃った
+    /// サーバーを待っていた物に「済んだ」印を付けます（`sync_mcp_waits` が起こす）。キーを保存するどの道
+    /// （キーのカード・設定の画面）からも呼びます。`global` は全体の設定のファイル（テストでは一時フォルダ）。
+    pub(crate) fn mark_secrets_saved(&mut self, global: Option<&std::path::Path>) {
+        // 全体の設定が無い・読めないときは、揃ったと言い切れないので、印を付けない（次の依頼でまた確かめる）。
+        let Some(ready) = global.and_then(mcp::servers_with_secrets_ready) else {
+            return;
+        };
+        for index in 0..self.agents.len() {
+            if self.agents[index].archived {
+                continue;
+            }
+            for server in self.agents[index].mcp_waits.pending_of(WaitKind::Secret) {
+                if ready.contains(&server) {
+                    let waits = &mut self.agents[index].mcp_waits;
+                    waits.done(&server, WaitKind::Secret);
+                }
             }
         }
     }

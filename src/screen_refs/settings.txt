@@ -1,17 +1,5 @@
-app.rs add_folder 2 共有
 app.rs add_folder_path 1 共有
-app.rs agent_settings_tab 19 共有
-app.rs mark_secrets_saved 1
-app.rs mcp_login_cards 4 共有
-app.rs mcp_secret_cards 3 共有
-app.rs mcp_section 6
-app.rs remove_folder 2 共有
 app.rs rename_agent 1 共有
-app.rs set_agent_folder 2 共有
 app.rs set_browser_hosts 1 共有
 app.rs set_credential_links 1 共有
-app.rs set_mcp_tool_offered 1
-app.rs start_mcp_login 2
 app.rs try_save_settings 1
-plugin_panel.rs lsp_recommendation_card 5 共有
-plugin_panel.rs plugin_command_cards 7 共有

@@ -619,3 +619,82 @@ fn 消えた相手への操作は_ほかのエージェントとチャンネル�
     }
     assert_eq!(names(&app), before);
 }
+
+#[test]
+fn エージェントの作業フォルダとツールの変更は_頼んだエージェントだけに残る() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::General);
+    app.store_template(definition("reviewer"));
+    app.add_member(0, Some("definition"), None).unwrap();
+    let [first, second] = [0, 1].map(|index: usize| app.core.agents[index].key.clone());
+    let (extra, other) = (dir.path().join("extra"), dir.path().join("other"));
+    app.core.agents[0].added_folders = vec![other.clone()];
+    app.core.agents[1].added_folders = vec![extra.clone(), other.clone()];
+    let folder = dir.path().join("moved");
+    let builtins = provider::Builtins::from_off(&["web_search".to_owned()]);
+    let before = app.core.agents[0].workspace.clone();
+    for command in [
+        SettingsCommand::RemoveAddedFolder {
+            agent: second.clone(),
+            folder: extra,
+        },
+        SettingsCommand::SetAgentFolder {
+            agent: second.clone(),
+            path: folder.clone(),
+        },
+        SettingsCommand::SetBuiltins {
+            agent: second.clone(),
+            builtins,
+        },
+        SettingsCommand::SetBuiltins {
+            agent: "gone".to_owned(),
+            builtins,
+        },
+    ] {
+        app.request(Command::Settings(command));
+    }
+    let agents = &app.core.agents;
+    assert_eq!(agents[1].added_folders, std::slice::from_ref(&other));
+    assert_eq!(agents[1].workspace, Some(folder.clone()));
+    assert!(!agents[1].builtins.web_search);
+    assert_eq!(agents[0].added_folders, [other]);
+    assert_eq!(agents[0].workspace, before);
+    assert!(agents[0].builtins.web_search);
+    let db = Db::open(&db::path_in(data.path())).unwrap();
+    let stored = db.load_agents().unwrap();
+    let stored = |id: &str| stored.iter().find(|agent| agent.id == id).unwrap();
+    assert_eq!(stored(&second).workspace, Some(folder));
+    assert_eq!(stored(&first).workspace, before);
+}
+
+#[test]
+fn キーのカードは_あとでを押したカードだけを外し_値を操作に載せない() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::General);
+    app.settings_page = None;
+    for server in ["alpha", "beta"] {
+        let names = vec![format!("test-settings-{server}")];
+        let server = server.to_owned();
+        let event = UiEvent::McpSecret { server, names };
+        app.core.agents[0].tx.send(event).unwrap();
+    }
+    app.handle_events(0.0);
+    app.select_agent(0);
+    let agent = app.core.agents[0].key.clone();
+    let card = app.core.agents[0].secret_cards[0].number;
+    app.agent_views
+        .of_mut(&agent)
+        .secret(&app.core.agents[0].secret_cards[1])
+        .inputs[0] = "himitsu".to_owned();
+    let dismiss = Command::Settings(SettingsCommand::DismissSecret { agent, card });
+    app.request(dismiss);
+    let cards = &app.core.agents[0].secret_cards;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].server, "beta");
+    // 入力した値は画面だけが持ち、公開した状態には入らない。
+    let mut harness = harness(app);
+    harness.run_steps(3);
+    let public = harness.state().snapshot();
+    assert_eq!(public.agents[0].dialogs.secret_cards.len(), 1);
+    assert!(!format!("{:?}", public.agents).contains("himitsu"));
+}

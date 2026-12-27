@@ -28,9 +28,10 @@ impl Core {
     /// アップデートの区切りを待っているときも、ふつうの依頼と同じく引き取る。断るのはアーカイブしたエージェントだけ
     /// （読み手が来たことと答えを補足の行で知らせ、そのターンのツールは理由の結果で断る）。
     /// 始められないとき（worktree の用意の途中など）は、そのまま待たせ、次の出来事の処理でもう一度試す。
+    /// 終了してよいと決めた後は引き取らない。
     pub(crate) fn adopt_remote_request(&mut self, index: usize, shown: &Shown) -> bool {
         let agent = &self.agents[index];
-        if agent.busy {
+        if agent.busy || self.quit.leaving {
             return false;
         }
         let Some(prompt) = agent.live.waiting_remote() else {

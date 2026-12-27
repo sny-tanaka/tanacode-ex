@@ -1,6 +1,6 @@
 //! 終了とアップデート。閉じてよいかの判定、区切りの待ち合わせ、保存、停止を受け持ちます。
 //!
-//! 閉じる要求が届くと、画面が未保存のファイルを確かめてから [`Core::request_quit`] に聞きます。閉じてよければ、次の順に進めます。
+//! 閉じる要求が届くと、画面がエディタの未保存の内容を添えて [`Core::request_quit`] に聞きます。閉じてよければ、次の順に進めます。
 //! 1. `Core::prepare_quit`: 取り消し待ちの確定、続きの予約、エージェントとチャンネルの保存
 //! 2. 画面が、下書きと見ていた場所を保存する
 //! 3. `Core::finish_quit`: 言語サーバーの停止、入れ替えか起動し直しの準備
@@ -8,7 +8,10 @@
 
 use super::{Core, Effect, Shown};
 use crate::{mcp, permission::PermissionDetail, store, tools, update_wait::AfterWait};
-use std::{sync::mpsc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::mpsc, time::Duration};
+
+/// エディタで保存していないファイルと、その内容のハッシュ。
+pub(crate) type Unsaved = BTreeMap<PathBuf, u64>;
 
 /// アプリを閉じるときに、裏で片付けている worktree を待つ上限。
 pub(crate) const CLEANUP_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -19,6 +22,8 @@ pub(crate) const LSP_QUIT_WAIT: std::time::Duration = std::time::Duration::from_
 /// 閉じる要求への答え。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum QuitAnswer {
+    /// 保存していない変更があるので、保存するかをユーザーに聞く。
+    AskUnsaved,
     /// worktree の片付けを待つ。終わるか上限を過ぎたら、コアが閉じるよう頼む。
     WaitCleanup,
     /// 作業中のエージェントの区切りを待つ。そろったら、コアが閉じるよう頼む。
@@ -31,17 +36,19 @@ pub(crate) enum QuitAnswer {
     Leaving,
 }
 
-/// 終了の途中の様子。
+/// 終了の途中の様子。終了をやめたら、`Core::abandon_quit` がすべて最初に戻します。
 #[derive(Default)]
 pub(crate) struct Quit {
     /// 閉じる要求を受けたとき、別のスレッドの片付けを待っている締め切り（画面の時刻・秒）。終わるか締め切りが来たら閉じる。
     /// 待つ間は「worktree を片付けています」と知らせる（何も出ずに止まって見えないように）。
     pub cleanup_deadline: Option<f64>,
-    /// 片付けを待ったあとで、閉じるようもう頼んだか（何度も頼まない）。
+    /// 片付けが上限までに終わらず、待つのをやめて閉じるよう頼んだ（もう一度は待たない）。
     pub cleanup_sent: bool,
     /// 閉じるときの更新で待つ間に「更新せずに止めて閉じる」を選び、閉じに行っている。入れ替えず、続きの予約を外し、
     /// 止めたエージェントに「途中で止まった」の印を付けるのは、閉じる直前（`prepare_quit`）。閉じるのを取りやめたら戻す。
     pub plain: bool,
+    /// 確認で「保存せずに終了」を選んだときの、未保存の内容。後で編集した内容には効かない。
+    discarded: Unsaved,
     /// 確認で「止めて閉じる」を選んだ。
     pub busy_ok: bool,
     /// ウィンドウを閉じるよう頼み、閉じる要求が届くのを待っている（重ねて頼まない）。
@@ -53,11 +60,15 @@ pub(crate) struct Quit {
 }
 
 impl Core {
-    /// 閉じる要求に答えます（⌘Q・閉じるボタン・メニュー）。未保存のファイルは、画面が先に確かめます。
-    pub(crate) fn request_quit(&mut self, now: f64) -> QuitAnswer {
+    /// 閉じる要求に答えます（⌘Q・閉じるボタン・メニュー）。`unsaved` は、エディタで保存していない内容です。
+    pub(crate) fn request_quit(&mut self, now: f64, unsaved: &Unsaved) -> QuitAnswer {
         self.quit.asked = false;
         if self.quit.leaving {
             return QuitAnswer::Leaving;
+        }
+        let accepted = |(path, text)| self.quit.discarded.get(path) == Some(text);
+        if !unsaved.iter().all(accepted) {
+            return QuitAnswer::AskUnsaved;
         }
         if self.background_cleaning() && self.quit.cleanup_deadline.is_none() {
             // worktree を片付けている間は、閉じるのを止めて待つ（上限 `CLEANUP_EXIT_WAIT`）。待つことを画面に出す。
@@ -78,9 +89,24 @@ impl Core {
         QuitAnswer::Ready
     }
 
-    /// 閉じる要求を、未保存のファイルのために画面が止めた。保存した後などに、もう一度閉じるよう頼めるようにします。
-    pub(crate) fn quit_blocked(&mut self) {
-        self.quit.asked = false;
+    /// 確認で「保存せずに終了」を選んだ。`unsaved` の内容は、保存しないまま閉じてよいことにします。
+    pub(crate) fn discard_unsaved(&mut self, unsaved: Unsaved) {
+        self.quit.discarded = unsaved;
+    }
+
+    /// 終了をやめた（確認で取りやめた、閉じないまま確認が消えた、更新をやめた）。次に閉じるときは最初から確かめます。
+    /// 「更新せずに止めて閉じる」を取りやめても、更新の待ち合わせは続きます。
+    /// 区切りで止めたエージェントには、このアプリですぐ続きの予約を送り、止めていた受け箱を動かします。
+    pub(crate) fn abandon_quit(&mut self) {
+        // 終了してよいと決めた後は、もうやめられない。
+        if self.quit.leaving {
+            return;
+        }
+        self.quit = Quit::default();
+        self.update_relaunch = false;
+        // このアプリで続けるので、1 回だけの許可はメモリに残したまま（持ち越すと、同じ許可が 2 つになって 2 回通る）。
+        self.schedule_update_resumes(false);
+        self.resume_inbox = true;
     }
 
     /// ウィンドウを閉じるよう画面に頼みます。閉じる要求が届くまで、重ねて頼みません。
@@ -281,20 +307,15 @@ impl Core {
             }
         }
         self.update_resumes = wait.into_stopped();
-        self.abandon_update();
+        self.abandon_quit();
     }
 
-    /// 閉じて入れ替えるのをやめた（閉じる前の確認で取りやめた、など）。区切りで止めたエージェントには、
-    /// このアプリですぐ続きの予約を送り、止めていた受け箱を動かします。
-    pub(crate) fn abandon_update(&mut self) {
-        self.update_relaunch = false;
-        // 「更新せずに止めて閉じる」で閉じに行っていたなら、それも取りやめる（待ち合わせは、そのまま続く）。
-        if std::mem::take(&mut self.quit.plain) {
-            self.quit.busy_ok = false;
+    /// 作業中の確認を出している間に作業が終わり、確認が消えた。更新の待ち合わせか、そこから閉じに行っている途中なら、
+    /// 終了はそのまま進めます。そうでなければ閉じないまま終わるので、終了をやめたことにします。
+    pub(crate) fn busy_ended(&mut self) {
+        if self.update_wait.is_none() && !self.quit.asked {
+            self.abandon_quit();
         }
-        // このアプリで続けるので、1 回だけの許可はメモリに残したまま（持ち越すと、写しが足されて 2 回通る）。
-        self.schedule_update_resumes(false);
-        self.resume_inbox = true;
     }
 
     /// 区切りで止めたエージェントに、アップデートのあとに続ける予約を入れます。予約は未来の時刻しか受けないので、
@@ -379,7 +400,11 @@ impl Core {
         }
         // 閉じるのを待っている間も、裏で消したチャンネルの結果を受け取る（受け取らないと待ちが終わらない）。
         self.finish_archive_deletes();
-        if !self.background_cleaning() || now >= deadline {
+        if !self.background_cleaning() {
+            // 閉じる要求が届くまでに別の片付けが始まったら、それも待つ。
+            self.quit.cleanup_deadline = None;
+            self.ask_close();
+        } else if now >= deadline {
             self.quit.cleanup_sent = true;
             self.ask_close();
         } else {

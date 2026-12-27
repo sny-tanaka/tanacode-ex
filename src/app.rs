@@ -1273,8 +1273,6 @@ pub(crate) struct TanacodeApp {
     day_clock: fn() -> u64,
     /// エディタに保存していない変更があるまま閉じようとしたときの確認を出している。
     quit_dialog: bool,
-    /// 確認で「保存せずに終了」を選んだ。
-    quit_anyway: bool,
     /// 作業中のエージェントがいるまま閉じようとしたときの確認を出している。
     quit_busy_dialog: bool,
     /// 検索のタブ。
@@ -1884,7 +1882,6 @@ impl TanacodeApp {
             licenses_page: None,
             day_clock: store::now_secs,
             quit_dialog: false,
-            quit_anyway: false,
             quit_busy_dialog: false,
             terminal_active: None,
             search: Default::default(),
@@ -13748,17 +13745,19 @@ impl TanacodeApp {
         .show(ui.ctx());
         let quit = match choice {
             Some(ConfirmChoice::Confirm) => self.editor.save_all(),
-            Some(ConfirmChoice::Other) => true,
+            Some(ConfirmChoice::Other) => {
+                self.core.discard_unsaved(self.editor.unsaved());
+                true
+            }
             Some(ConfirmChoice::Close) => {
                 self.quit_dialog = false;
-                self.core.abandon_update();
+                self.core.abandon_quit();
                 false
             }
             None => false,
         };
         if quit {
             self.quit_dialog = false;
-            self.quit_anyway = true;
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -13830,18 +13829,13 @@ impl TanacodeApp {
     /// 窓を閉じる要求を受けます（⌘Q・閉じるボタン・メニュー）。保存していない編集・作業中のエージェント・閉じるときの更新を
     /// 確かめ、閉じてよければ閉じる直前の片付け（`prepare_quit`）をします。`now` は画面の時刻（秒）。
     fn on_close_requested(&mut self, ctx: &egui::Context, now: f64) {
-        // エディタに保存していない変更があれば、閉じるのを止めて聞く。
-        if self.editor.unsaved_count() > 0 && !self.quit_anyway {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.core.quit_blocked();
-            self.quit_dialog = true;
-            return;
-        }
-        match self.on_core(|core| core.request_quit(now)) {
+        let unsaved = self.editor.unsaved();
+        match self.on_core(|core| core.request_quit(now, &unsaved)) {
             QuitAnswer::Ready => self.prepare_quit(),
             QuitAnswer::Leaving => {}
             answer => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.quit_dialog |= answer == QuitAnswer::AskUnsaved;
                 self.quit_busy_dialog |= answer == QuitAnswer::AskBusy;
             }
         }
@@ -13861,6 +13855,7 @@ impl TanacodeApp {
         if count == 0 {
             // 待つ間に終わった。
             self.quit_busy_dialog = false;
+            self.core.busy_ended();
             return;
         }
         let title = self.core.l.t("quit_busy_title");
@@ -13882,7 +13877,7 @@ impl TanacodeApp {
         let quit = choice == Some(ConfirmChoice::Confirm);
         if choice.is_some() && !quit {
             self.quit_busy_dialog = false;
-            self.core.abandon_update();
+            self.core.abandon_quit();
         }
         if quit {
             self.quit_busy_dialog = false;
@@ -38242,6 +38237,159 @@ mod tests {
         assert!(token.pausing());
     }
 
+    /// エディタに保存していない編集を置く。
+    fn leave_unsaved(app: &mut TanacodeApp, text: &str) -> PathBuf {
+        let root = app.agent().workspace.clone().unwrap();
+        let path = root.join("draft.txt");
+        if !path.exists() {
+            std::fs::write(&path, "one\n").unwrap();
+        }
+        app.editor.open(&root, &path);
+        app.editor.replace_text_for_test(0, text);
+        path
+    }
+
+    /// 閉じる要求が届いたことにして、確認のダイアログを描く。
+    fn ask_to_close(harness: &mut Harness<'static, TanacodeApp>, now: f64) {
+        let app = harness.state_mut();
+        let ctx = app.ctx.clone();
+        app.on_close_requested(&ctx, now);
+        if !app.core.quit.leaving {
+            harness.run_steps(2);
+        }
+    }
+
+    fn press(harness: &mut Harness<'static, TanacodeApp>, label: &str) {
+        harness.get_by_label(label).click();
+        harness.run_steps(2);
+    }
+
+    fn quit_harness() -> (Harness<'static, TanacodeApp>, tempfile::TempDir) {
+        let (mut app, _answered, dir) = sample_app(true);
+        app.agent_mut().pending_permission = None;
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        (harness, dir)
+    }
+
+    #[test]
+    fn 保存しないで閉じるを選んでから終了をやめたら_次に閉じるときに未保存をもう一度確認する() {
+        for (edited, cancel) in [("three\n", true), ("two\n", true), ("two\n", false)] {
+            let (mut harness, _dir) = quit_harness();
+            let file = leave_unsaved(harness.state_mut(), "two\n");
+            ask_to_close(&mut harness, 1.0);
+            assert!(harness.state().quit_dialog);
+            press(&mut harness, "保存せずに終了");
+            ask_to_close(&mut harness, 2.0);
+            assert!(!harness.state().quit_dialog && harness.state().quit_busy_dialog);
+            if cancel {
+                press(&mut harness, "閉じる");
+                harness.state_mut().agent_mut().busy = false;
+            } else {
+                // 確認を出している間に作業が終わり、閉じないまま確認が消えた。
+                harness.state_mut().agent_mut().busy = false;
+                harness.run_steps(2);
+            }
+            assert!(!harness.state().quit_busy_dialog);
+            leave_unsaved(harness.state_mut(), edited);
+            ask_to_close(&mut harness, 3.0);
+            let app = harness.state();
+            assert!(app.quit_dialog && !app.core.quit.leaving, "{edited:?}");
+            assert_eq!(app.editor.unsaved_count(), 1);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+        }
+    }
+
+    #[test]
+    fn 保存しないで閉じるの答えは_答えたときの内容にだけ効き_変えていなければ_2_度は確認しない() {
+        for edited in [false, true] {
+            let (mut harness, _dir) = quit_harness();
+            harness.state_mut().agent_mut().busy = false;
+            leave_unsaved(harness.state_mut(), "two\n");
+            ask_to_close(&mut harness, 1.0);
+            press(&mut harness, "保存せずに終了");
+            // 答えた後に、worktree の片付けを待つ。
+            harness
+                .state_mut()
+                .core
+                .cleaning_worktrees
+                .insert("agent".to_owned());
+            ask_to_close(&mut harness, 2.0);
+            assert!(!harness.state().quit_dialog && !harness.state().core.quit.leaving);
+            if edited {
+                leave_unsaved(harness.state_mut(), "three\n");
+            }
+            harness.state_mut().core.cleaning_worktrees.clear();
+            harness.state_mut().close_after_cleanup(3.0);
+            ask_to_close(&mut harness, 4.0);
+            let app = harness.state();
+            assert_eq!(app.quit_dialog, edited);
+            assert_eq!(app.core.quit.leaving, !edited);
+        }
+    }
+
+    #[test]
+    fn 片付けを待った後に終了をやめたら_次に閉じるときも別の片付けを待つ() {
+        for finished in [true, false] {
+            let (mut harness, _dir) = quit_harness();
+            let app = harness.state_mut();
+            app.agent_mut().busy = false;
+            app.core.cleaning_worktrees.insert("agent".to_owned());
+            ask_to_close(&mut harness, 1.0);
+            let app = harness.state_mut();
+            assert!(app.core.quit.cleanup_deadline.is_some());
+            if finished {
+                app.core.cleaning_worktrees.clear();
+            }
+            app.close_after_cleanup(1.0 + CLEANUP_EXIT_WAIT.as_secs_f64());
+            leave_unsaved(app, "two\n");
+            ask_to_close(&mut harness, 40.0);
+            assert!(harness.state().quit_dialog);
+            press(&mut harness, "閉じる");
+            let app = harness.state_mut();
+            app.editor.save_all();
+            app.core.cleaning_worktrees.insert("other".to_owned());
+            ask_to_close(&mut harness, 50.0);
+            let quit = &harness.state().core.quit;
+            assert!(!quit.leaving, "{finished}");
+            assert_eq!(
+                quit.cleanup_deadline,
+                Some(50.0 + CLEANUP_EXIT_WAIT.as_secs_f64())
+            );
+        }
+    }
+
+    #[test]
+    fn 停止して終了を選んでから終了をやめたら_次に閉じるときに作業中をもう一度確認する() {
+        let (mut harness, _dir) = quit_harness();
+        ask_to_close(&mut harness, 1.0);
+        assert!(harness.state().quit_busy_dialog);
+        press(&mut harness, "停止して終了");
+        leave_unsaved(harness.state_mut(), "two\n");
+        ask_to_close(&mut harness, 2.0);
+        assert!(harness.state().quit_dialog);
+        press(&mut harness, "閉じる");
+        harness.state_mut().editor.save_all();
+        ask_to_close(&mut harness, 3.0);
+        let app = harness.state();
+        assert!(app.quit_busy_dialog && !app.core.quit.leaving);
+    }
+
+    #[test]
+    fn 終了を決めた後に読み直した出来事では_スマホからの依頼を始めない() {
+        let (mut app, _answered, _dir) = sample_app(true);
+        app.agent_mut().busy = false;
+        app.agent()
+            .live
+            .fake_waiting_remote(vec!["請求書を見て".to_owned()]);
+        app.agent().tx.send(UiEvent::RemoteRequest).unwrap();
+        app.core.quit.leaving = true;
+        let index = app.current();
+        app.apply_agent_events(index, 1.0, true);
+        assert!(!app.agent().busy);
+        assert!(app.agent().live.waiting_remote().is_some());
+    }
+
     #[test]
     fn 更新せずに止めて閉じるとき_待つ間に頼みを終えたエージェントには途中で止まったの印を付けない()
     {
@@ -38268,7 +38416,7 @@ mod tests {
         app.agent().tx.send(UiEvent::Paused).unwrap();
         app.handle_events(1.0);
         app.on_core(Core::quit_without_update);
-        app.core.abandon_update();
+        app.core.abandon_quit();
         assert!(!app.core.quit.plain);
         assert_eq!(update_resumes_of(&app, &key), 1);
         assert!(!app.agent().stopped_by_quit);
@@ -61270,7 +61418,7 @@ mod tests {
         assert_eq!(RELAUNCHED.load(Ordering::SeqCst), 0);
         // 「保存せずに終了」を選んだ。
         app.quit_dialog = false;
-        app.quit_anyway = true;
+        app.core.discard_unsaved(app.editor.unsaved());
         app.channel_input = "下書き".to_owned();
         for _ in 0..2 {
             assert!(!stopped(&hidden_logic(&mut app, true)));

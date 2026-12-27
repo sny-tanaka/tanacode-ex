@@ -105,6 +105,7 @@ impl Core {
                 let key = self.agents[index].key.clone();
                 let failed_before = self.failed_reads.remove(&key).is_some();
                 self.agents[index].adopt_conversation(read);
+                self.conversations_needed.remove(&self.agents[index].id);
                 // 前に読めなかった会話が読めた（`read_retry` の読み直しなど）。会話を読めずに始められなかった予約を、
                 // すぐ見回り直す（予約は毎秒は見回らない）。
                 if failed_before {
@@ -189,16 +190,18 @@ impl Core {
                 continue;
             }
             if self.needs_conversation(index, open) {
-                self.agents[index].needed_at = Some(now);
+                self.conversations_needed.insert(self.agents[index].id, now);
                 continue;
             }
-            let at = *self.agents[index].needed_at.get_or_insert(now);
+            let id = self.agents[index].id;
+            let at = *self.conversations_needed.entry(id).or_insert(now);
             if now - at >= RELEASE_CONVERSATION_AFTER {
                 if self.store_agent(index) {
                     self.agents[index].release_conversation();
+                    self.conversations_needed.remove(&id);
                 } else {
                     // 保存できなければ外さず、また決めた時間を待ってから試す。
-                    self.agents[index].needed_at = Some(now);
+                    self.conversations_needed.insert(id, now);
                     next = Some(next.map_or(RELEASE_CONVERSATION_AFTER, |next: f64| {
                         next.min(RELEASE_CONVERSATION_AFTER)
                     }));

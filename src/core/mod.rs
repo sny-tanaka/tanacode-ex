@@ -162,7 +162,7 @@ use crate::{
     saved::Saved,
     scheduled::{Message, Origin, Scheduled, ScheduledPost},
     settings::Settings,
-    shared::Kept,
+    shared::{Kept, Tracked},
     status::{Presence, UserStatus},
     store::StoredTemplate,
     thread_name::ThreadNames,
@@ -346,7 +346,7 @@ pub(crate) struct Core {
     usage_resume_bases: HashMap<String, (u64, u64)>,
     usage_resume_seq: u64,
     /// 開いている（アーカイブしていない）チャンネル。
-    pub channels: Vec<Channel>,
+    pub channels: Tracked<Channel>,
     /// 後で見る投稿（`crate::saved`。受信箱の「後で」に並べ、時刻が来たら知らせる）。
     pub saved: Kept<Saved>,
     /// 人がスレッドに付けた名前（`crate::thread_name`。場所の名前・スレッドの見出し・スレッドの行・⌘K に出す）。
@@ -424,12 +424,15 @@ pub(crate) struct Core {
     /// 画面が動いていない間も進む時計。
     pub clock: Clock,
     pub l: L10n,
-    pub agents: Vec<Agent>,
+    pub agents: Tracked<Agent>,
     pub next_agent_id: u64,
     /// アーカイブした（チャンネルから抜けた）エージェント。過去の投稿の名前と、名前の重なりに使います。
     pub archived_agents: Kept<HashMap<String, ArchivedAgent>>,
     /// 作業ごとの、元になった人の依頼の記録。
     pub works: crate::work_words::Works,
+    /// 最後に会話が必要だった（開いていた・動いていた）時刻（エージェントの `id` ごと）。読んだばかりの会話は無く、次の
+    /// 見回りから数え始める（`release_conversations`）。毎回書くので、`Agent` には入れない（全員を比べ直すことになる）。
+    pub conversations_needed: HashMap<u64, f64>,
     /// DB から読めなかった会話（エージェントの鍵と、わけ）。見回り（`release_conversations`）とスマホの写しは読み直さず、
     /// スマホには読めなかったことを返す。開き直す（`select_agent`）と読み直す。
     pub failed_reads: HashMap<String, String>,
@@ -608,7 +611,7 @@ impl Core {
             wakeup_revision: u64::MAX,
             usage_resume_bases: HashMap::new(),
             usage_resume_seq: 0,
-            channels,
+            channels: channels.into(),
             saved: Kept::new(saved),
             thread_names: Kept::new(thread_names),
             post_archive,
@@ -647,9 +650,10 @@ impl Core {
             clock: Clock::default(),
             l,
             next_agent_id: agents.len() as u64 + 1,
-            agents,
+            agents: agents.into(),
             archived_agents: Kept::new(archived_agents),
             works: Default::default(),
+            conversations_needed: HashMap::new(),
             failed_reads: HashMap::new(),
             stalled_inboxes: HashMap::new(),
             queue_ends: VecDeque::new(),

@@ -19033,8 +19033,8 @@ impl TanacodeApp {
             crate::single_instance::bring_to_front(ctx);
         }
         self.hold_close(ctx, close_requested);
-        // 閉じる前に、動いている会話も含めて残す。
-        if let Some(answer) = quit {
+        // 閉じる前に、動いている会話も含めて残す。待たずに終了すると決めた後に届いた答えでは、閉じるのを取り消さない。
+        if let Some(answer) = quit.filter(|_| !self.closing.abandoned) {
             // 答えを待つ間は閉じるのを取り消していたので、閉じてよければもう一度頼む。
             if answer == QuitAnswer::Ready && !close_requested {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -62418,9 +62418,11 @@ mod entry_quote;
 #[path = "composer.rs"]
 mod composer;
 
+/// 人が添えるファイル（入力欄で持つ形・添える道・送るときの置き方・カード）。
 #[path = "attach.rs"]
 mod attach;
-/// 人が添えるファイル（入力欄で持つ形・添える道・送るときの置き方・カード）。
+
+/// 終了の間と、コアが動いていないときの画面。
 #[path = "closing.rs"]
 mod closing;
 

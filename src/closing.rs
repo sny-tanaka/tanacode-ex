@@ -18,9 +18,9 @@ const ABANDONED_WAIT: Duration = Duration::from_secs(2);
 #[derive(Default)]
 pub(super) struct Closing {
     /// コアを待たずに閉じると決めた。
-    abandoned: bool,
+    pub(super) abandoned: bool,
     /// コアが止まった後に、下書きを保存した結果。
-    rescued: Option<Result<(), String>>,
+    pub(super) rescued: Option<Result<(), String>>,
 }
 
 impl TanacodeApp {
@@ -75,6 +75,10 @@ impl TanacodeApp {
     /// コアが panic で止まっていれば、届いていた物を反映し、下書きを保存して真を返します。続きの処理は行いません。
     pub(super) fn settle_crash(&mut self, ctx: &egui::Context, close_requested: bool) -> bool {
         if !self.core.crashed() {
+            if !self.core_lost() {
+                // 作業を続けられるようになった。次にコアを待てなくなったら、下書きを保存し直す。
+                self.closing.rescued = None;
+            }
             return false;
         }
         if self.closing.rescued.is_none() {
@@ -168,14 +172,17 @@ impl TanacodeApp {
             Some(ConfirmChoice::Confirm) if unsaved > 0 && !self.editor.save_all() => {}
             Some(ConfirmChoice::Confirm | ConfirmChoice::Other) => self.abandon_core(ui.ctx()),
             // panic の後は待っても戻らないので、閉じずに出し続ける。
-            Some(ConfirmChoice::Close) if !crashed => self.core.wait_more(),
+            Some(ConfirmChoice::Close) if !crashed => {
+                self.core.wait_more();
+                self.closing.rescued = None;
+            }
             Some(ConfirmChoice::Close) | None => {}
         }
         true
     }
 
     /// コアを待たずに閉じます。
-    fn abandon_core(&mut self, ctx: &egui::Context) {
+    pub(super) fn abandon_core(&mut self, ctx: &egui::Context) {
         if self.closing.rescued.is_none() {
             let rescued = self.rescue_drafts();
             // 保存できなければ理由を出し、もう一度選んでもらう（次は保存せずに閉じる）。

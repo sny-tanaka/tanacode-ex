@@ -509,3 +509,32 @@ fn 答えを待つ間に欄に加わった物も_閉じる前に保存する() {
         window.drafts() == ["書きかけと、後から加わった物"]
     });
 }
+
+#[test]
+fn 待たずに終了すると決めた後に答えが届いても_閉じるのを取り消さない() {
+    let mut window = Window::open(|app| app.core.agents[1].busy = true);
+    let app = window.app();
+    let save = app.last_save();
+    app.core.close(Default::default(), save);
+    crate::test_wait::until("答え", || app.core.answered());
+    let ctx = app.ctx.clone();
+    app.abandon_core(&ctx);
+    let commands = window.frame(true, Vec::new());
+    assert!(!commands.contains(&ViewportCommand::CancelClose));
+    assert!(!window.app().quit_busy_dialog);
+}
+
+#[test]
+fn 下書きを保存できなかった後に待つと_次に終了を選んだときに保存し直す() {
+    let mut window = stuck();
+    window.app().closing.rescued = Some(Err("書けない".to_owned()));
+    let l = window.app().public.l.clone();
+    window.press(&l.t("core_wait"));
+    window.write("続きの書きかけ");
+    window.app().core.pretend_waited(crate::core::CLOSE_WAIT);
+    for _ in 0..3 {
+        window.frame(false, Vec::new());
+    }
+    window.press(&l.t("core_quit"));
+    assert_eq!(window.drafts(), ["続きの書きかけ"]);
+}

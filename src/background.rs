@@ -977,7 +977,7 @@ impl Notice {
         crate::scheduled::background_text(&model_items(&items))
     }
 
-    /// 会話に残した。もう戻しません。
+    /// モデルに届いたか、次の依頼で読む会話に残した。もう戻しません。
     pub(crate) fn delivered(mut self) {
         self.news.clear();
     }

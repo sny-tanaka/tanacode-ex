@@ -98,11 +98,15 @@ struct Window {
 impl Window {
     /// `prepare` は、スレッドに渡す前に行うこと。
     fn open(prepare: impl FnOnce(&mut TanacodeApp)) -> Self {
+        Self::open_in(true, prepare)
+    }
+
+    fn open_in(japanese: bool, prepare: impl FnOnce(&mut TanacodeApp)) -> Self {
         let (small, _, dir) = app();
         let data = tempfile::tempdir().unwrap();
         let settings = Settings::clone(&small.core.settings);
         let place = Some(data.path().to_path_buf());
-        let mut app = TanacodeApp::with_store(&egui::Context::default(), settings, true, place);
+        let mut app = TanacodeApp::with_store(&egui::Context::default(), settings, japanese, place);
         app.invite_new_agent(0, None, Some("a".to_owned()));
         app.select_channel(0);
         app.update_public();
@@ -322,7 +326,11 @@ fn アップデートの区切りを待った後に_コアの頼みで閉じ_起
 
 /// コアが答えない様子にし、答えを待つ上限を過ぎさせる。
 fn stuck() -> Window {
-    let mut window = Window::open(|app| {
+    stuck_in(true)
+}
+
+fn stuck_in(japanese: bool) -> Window {
+    let mut window = Window::open_in(japanese, |app| {
         app.core.relauncher = || {
             loop {
                 std::thread::park();
@@ -539,29 +547,63 @@ fn 下書きを保存できなかった後に待つと_次に終了を選んだ�
     assert_eq!(window.drafts(), ["続きの書きかけ"]);
 }
 
-/// 待つ、終了などのボタンが、重ならずにウィンドウの中に並ぶ。
+/// 日本語でも英語でも、ボタンが重ならずにダイアログの中に並ぶ。
 #[test]
-fn コアを待てないときの画面は_選べるボタンだけを見せる() {
-    let mut late = stuck();
-    let l = late.app().public.l.clone();
-    late.edit_file();
+fn コアが答えないときの画面は_3_つのボタンが収まる() {
+    for japanese in [true, false] {
+        let mut late = stuck_in(japanese);
+        let l = late.app().public.l.clone();
+        late.edit_file();
+        for _ in 0..3 {
+            late.frame(false, Vec::new());
+        }
+        let place = |label: &str| late.harness.get_by_label(&l.t(label)).rect();
+        let row = ["quit_dont_save", "core_wait", "quit_save_all"].map(place);
+        for pair in row.windows(2) {
+            assert!(pair[0].right() < pair[1].left(), "{japanese} {row:?}");
+        }
+        // 見出しの帯は、ダイアログの幅いっぱいにある。
+        let dialog = place("core_late_title").x_range();
+        for button in row {
+            assert!(
+                dialog.contains(button.left()) && dialog.contains(button.right()),
+                "{japanese} {dialog:?} {row:?}"
+            );
+        }
+        assert!(late.harness.query_by_label(&l.t("close")).is_some());
+    }
+}
+
+/// panic の後は待っても戻らない。
+#[test]
+fn panic_の画面は_esc_や外側のクリックでは消えない() {
+    let mut window = Window::open(|_| {});
+    window.crash();
     for _ in 0..3 {
-        late.frame(false, Vec::new());
+        window.frame(false, Vec::new());
     }
-    let button = |label: &str| late.harness.get_by_label(&l.t(label)).rect();
-    let row = ["quit_dont_save", "core_wait", "quit_save_all"].map(button);
-    for pair in row.windows(2) {
-        assert!(pair[0].right() < pair[1].left(), "{row:?}");
-    }
-    assert!(late.harness.query_by_label(&l.t("close")).is_some());
-    // panic の後は待っても戻らない。
-    let mut crashed = Window::open(|_| {});
-    crashed.crash();
-    for _ in 0..3 {
-        crashed.frame(false, Vec::new());
-    }
-    crashed.harness.get_by_label(&l.t("core_quit"));
+    let l = window.app().public.l.clone();
     for gone in ["close", "core_wait"] {
-        assert!(crashed.harness.query_by_label(&l.t(gone)).is_none());
+        assert!(window.harness.query_by_label(&l.t(gone)).is_none());
     }
+    let outside = Pos2::new(5.0, 5.0);
+    let click = |pressed| Event::PointerButton {
+        pos: outside,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    for event in [
+        key(Key::Escape, true),
+        key(Key::Escape, false),
+        Event::PointerMoved(outside),
+        click(true),
+        click(false),
+    ] {
+        let commands = window.frame(false, vec![event]);
+        assert!(!commands.contains(&ViewportCommand::Close));
+    }
+    window.frame(false, Vec::new());
+    window.harness.get_by_label(&l.t("core_crashed_title"));
+    window.harness.get_by_label(&l.t("core_quit"));
 }

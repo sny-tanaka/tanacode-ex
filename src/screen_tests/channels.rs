@@ -6,7 +6,7 @@ use super::*;
 use crate::attachment::Image;
 use crate::notice::NotificationKind;
 use crate::post_window::{BasePrefix, BuildJob, Built};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::{Harness, kittest::Queryable};
 use std::time::Duration;
 
 /// 操作を頼み、画面への依頼もその場で反映する。
@@ -468,6 +468,42 @@ fn 頼んだ投稿がもう範囲に入っていれば_待つのをやめて_未
     assert_eq!(app.range_asked, None);
     assert_eq!(app.pending_thread_line, None);
     assert_eq!(line(&app), expected);
+}
+
+/// 普段は、先に描く左の列が予約の控えを新しくするので、スレッドの行だけを描いて確かめる。
+#[test]
+fn 予約が変わったら_順番待ちの理由を同じフレームで新しくする() {
+    let (mut app, [first, second], _dir) = app();
+    let agent = &mut app.core.agents[1];
+    agent.busy = true;
+    agent.run_id = store::new_id();
+    agent.cancel = Some(runtime::cancel_pair().0);
+    let key = agent.key.clone();
+    agent.origin_post = Some((app.core.channels[0].id.clone(), second));
+    let text = "@a お願いします".to_owned();
+    app.publish(0, Member::User, text, Some(first.clone()), 1.0);
+    app.update_public();
+    let [busy, usage] = ["queue_note_busy", "queue_note_usage"].map(|key| app.public.l.t(key));
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(900.0, 300.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .with_context_setup(theme::apply)
+        .build_ui_state(
+            |ui, app: &mut TanacodeApp| {
+                let channel = Arc::clone(&app.public.channels[0]);
+                app.thread_work_rows(ui, &channel, &first, 1.0);
+            },
+            app,
+        );
+    harness.step();
+    harness.get_by_label_contains(&busy);
+    let now = store::now_secs();
+    let scheduled = &harness.state().core.scheduled;
+    let by = crate::scheduled::By::UsageLimit;
+    scheduled.add(&key, "続けて", now + 3600, by, now).unwrap();
+    harness.step();
+    harness.get_by_label_contains(&usage);
 }
 
 /// 操作を頼んだ後の画面。操作の結果はまだ公開していない。

@@ -3258,6 +3258,8 @@ impl TanacodeApp {
             // 順番待ちの理由と、続けて始まる依頼の有無は、予約の控えも見る。
             self.refresh_schedule_cache();
         }
+        // 控えが変わると公開し直すので、行はその後の状態から描く。
+        let public = self.snapshot();
         let pass = ui.ctx().cumulative_pass_nr();
         let shown = &mut self.thread_work_shown;
         if shown.root != root || shown.rows != work || pass > shown.pass + 1 {

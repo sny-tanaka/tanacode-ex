@@ -121,10 +121,6 @@ pub(crate) struct ReturnedInput {
 
 /// 入力欄の場所。
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "チャンネルとスレッドに戻すのは B の置き換えから")
-)]
 pub(crate) enum InputPlace {
     /// 1 対 1 の会話（エージェントの ID）。下書きは保存しない。
     Agent(String),

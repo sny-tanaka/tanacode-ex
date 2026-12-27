@@ -104,6 +104,7 @@ impl Core {
     }
 
     /// 投稿から届いて順番を待つ依頼が、まだ始まらない理由の文の鍵。`root` は、順番待ちを出すスレッドの根の投稿。
+    #[cfg(test)]
     pub(crate) fn queue_note(&self, index: usize, root: &str) -> Option<&'static str> {
         self.thread_note(index).at(root)
     }

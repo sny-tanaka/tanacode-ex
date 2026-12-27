@@ -350,6 +350,7 @@ fn アーカイブの一覧で押した行は_一覧が新しくなるまで押�
     // 片付けている最中なので断られても、一覧は新しくなる。
     let app = harness.state_mut();
     app.core.cleaning_worktrees.insert(key.clone());
+    app.update_public();
     lists(app, ListsCommand::RestoreAgent { agent: key.clone() });
     app.core.cleaning_worktrees.remove(&key);
     harness.run_steps(2);
@@ -377,6 +378,7 @@ fn コメントの削除は_一覧が変わっていても頼んだ物だけを�
     };
     // 頼むまでに 1 つ目がスマホで外れて、位置がずれた形。
     app.core.review_comments.get_mut(&key).unwrap().remove(0);
+    app.update_public();
     lists(&mut app, remove(0, &first));
     assert_eq!(
         app.core.review_comments[&key],
@@ -460,6 +462,7 @@ fn _1password_の提案に答えると_ほかの登録を残して_1_件だけ�
     let offer = (app.core.browsers).insert_offer_for_test(&agent, link("example.com"));
     // 提案を出している間に、設定で別のサイトが登録された。
     app.core.settings.credential_links = vec![link("example.org")];
+    app.update_public();
     let answer = || ListsCommand::AnswerCredentialOffer {
         agent: agent.clone(),
         offer,

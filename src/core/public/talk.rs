@@ -312,7 +312,6 @@ pub(crate) struct AgentQueue {
 
 impl AgentQueue {
     /// スレッド（根の ID）に出す、順番待ちの依頼がまだ始まらない理由（文言の ID）。`Core::queue_note` と同じです。
-    #[allow(dead_code, reason = "スレッドの作業の行を置き換えるときに読む")]
     pub(crate) fn note(&self, root: &str) -> Option<&'static str> {
         self.note.at(root)
     }

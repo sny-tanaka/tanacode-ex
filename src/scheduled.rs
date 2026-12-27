@@ -423,6 +423,11 @@ impl Scheduled {
         }
     }
 
+    /// 予約した投稿が、ほかの接続（投稿を保存する DB）から書き換えられたかもしれない。読み直させます。
+    pub(crate) fn posts_changed_elsewhere(&self) {
+        self.touch_post();
+    }
+
     fn touch_post(&self) {
         self.post_revision.fetch_add(1, Ordering::Relaxed);
     }

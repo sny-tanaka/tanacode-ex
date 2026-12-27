@@ -753,6 +753,7 @@ fn screen(shown: Shown) -> Screen {
         focused: true,
         bottom: ReadBottom::default(),
         open: OpenConversations::default(),
+        ranges: Default::default(),
         close: None,
     }
 }

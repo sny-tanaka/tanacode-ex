@@ -11,10 +11,10 @@ use super::composer::ComposerKey;
 use super::*;
 use crate::attachment::Image;
 use crate::channel::Attached;
+pub(super) use crate::core::Attachment;
 use crate::core::QUEUE_HEAD;
 use crate::core::SKILL_HEAD;
 use crate::core::card_line;
-pub(super) use crate::core::{Attachment, Placed};
 pub(super) use crate::post_file::Shown;
 use crate::post_file::{self, Copying, State};
 
@@ -203,11 +203,6 @@ impl TanacodeApp {
 }
 
 impl TanacodeApp {
-    /// `Core::place_attachments`。失敗はその場で知らせる。
-    pub(super) fn place_attachments(&mut self, head: &str, items: &[Attachment]) -> Option<Placed> {
-        self.on_core(|core| core.place_attachments(head, items))
-    }
-
     /// ファイルを、入力欄（`key`）の次の依頼・投稿に添えます。フォルダはパスを文に入れます。読めないものは理由を
     /// 知らせます。大きなファイルは裏で写すので、画面を待たせません。
     pub(super) fn attach_files(&mut self, key: ComposerKey, paths: &[PathBuf]) {
@@ -443,6 +438,7 @@ impl TanacodeApp {
     /// 取り消した予約・受け箱の依頼の添付を、入力欄（`key`）の添付の後ろに戻します。画像の写しは消し、ファイルは送る前の
     /// 名前に戻します。戻せなかった物（消えた・読めない）は、名前を知らせます。`image_names` は、写した画像の元の名前
     /// （`names` のうち画像の並び。控えていなければ空で、置き場の名前のまま戻す）。
+    #[cfg(test)]
     pub(super) fn restore_attachments(
         &mut self,
         key: ComposerKey,

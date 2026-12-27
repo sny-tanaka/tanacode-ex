@@ -841,7 +841,6 @@ fn スクリプトの引数が公開や反映そのものなら人に聞く() {
     for (command, want) in [
         ("bash run.sh publish", Publish),
         ("bash run.sh Publish", Publish),
-        ("./run.sh release", Publish),
         ("./run.sh deploy", Deploy),
         ("./run.sh production", Deploy),
         ("python3 scripts/check.py rollback", Deploy),
@@ -862,6 +861,135 @@ fn スクリプトの引数が公開や反映そのものなら人に聞く() {
     ] {
         assert_eq!(place.outcome(command), Outcome::Human(want), "{command}");
     }
+}
+
+/// `release` はリリースビルドの意味でもよく使うので、ファイル名か引数がこの語だけで当たるときは判定に回す。
+#[test]
+fn スクリプトの名前や引数が_release_だけで当たる物は判定に回す() {
+    let place = Place::new();
+    for command in [
+        "bash TMP/release.sh",
+        "bash release.sh",
+        "./release.sh",
+        "sh scripts/release.sh --quiet",
+        "python3 scripts/release.py",
+        "source ./release.sh",
+        "bash measure-release.sh",
+        "bash run.sh release",
+        "./run.sh release",
+        "./run.sh Release",
+        "./run.sh release_all",
+        "bash release.sh release",
+        "frobnicate bash release.sh",
+        "docker compose exec app bash release.sh",
+        "ls && bash release.sh | head",
+    ] {
+        let checked = place.check(command);
+        assert_eq!(
+            checked.outcome,
+            Outcome::Judge(CommandRisk::ScriptArgument),
+            "{command}"
+        );
+        // 前の「このセッションで許可」では通さない。
+        assert_eq!(checked.kinds, None, "{command}");
+    }
+    // ターミナルに入力する文も同じ。
+    assert_eq!(
+        irreversible_in("bash ~/x/release.sh\n", &place.around),
+        Some(Outcome::Judge(CommandRisk::ScriptArgument))
+    );
+}
+
+#[test]
+fn release_のほかにも公開や反映の根拠があれば人に聞く() {
+    let place = Place::new();
+    for (command, want) in [
+        ("cargo publish", Publish),
+        ("gh release create v1", Publish),
+        ("cargo release", Publish),
+        ("goreleaser release", Publish),
+        ("./node_modules/.bin/goreleaser release", Publish),
+        ("node_modules/.bin/semantic-release", Publish),
+        ("./run.sh cargo release", Publish),
+        ("bash release.sh cargo publish", Publish),
+        ("make release", Publish),
+        ("npm run release", Publish),
+        ("./gradlew release", Publish),
+        ("bash deploy.sh", Deploy),
+        ("./run.sh publish", Publish),
+        ("bash release.sh publish", Publish),
+        ("bash release.sh deploy", Publish),
+        ("bash deploy.sh release", Deploy),
+        ("./run.sh release publish", Publish),
+        ("./run.sh release publish_all", Publish),
+        ("./run.sh publish_all release", Publish),
+        ("./run.sh release production", Publish),
+        ("bash release-and-publish.sh", Publish),
+        ("bash release_deploy.sh", Deploy),
+        ("bash release-prod.sh", Publish),
+        ("./run.sh build-and-deploy release", Deploy),
+    ] {
+        assert_eq!(place.outcome(command), Outcome::Human(want), "{command}");
+    }
+    assert!(matches!(
+        place.outcome("bash release.sh; git push --force"),
+        Outcome::Human(RewriteRemote)
+    ));
+}
+
+/// 前から人に聞いていた物は、`release` のほかの根拠があれば人に聞いたまま。
+#[test]
+fn release_のスクリプトでも公開の根拠があれば人に聞く() {
+    let place = Place::new();
+    for (command, want) in [
+        ("bash release.sh publish_all", Publish),
+        ("bash release.sh deploy:staging", Publish),
+        ("bash release.sh v1.2.0 publish", Publish),
+        ("bash release.sh --publish", Publish),
+        ("bash run.sh 'cargo release'", Publish),
+        ("bash run.sh 'gh release create v1'", Publish),
+        ("bash run.sh 'npm run release'", Publish),
+        ("bash release.sh 'cargo publish --dry-run'", Publish),
+        ("bash node_modules/.bin/semantic-release", Publish),
+        ("node node_modules/.bin/release-it", Publish),
+        ("node node_modules/release-it/bin/release-it.js", Publish),
+        ("sh ./bin/goreleaser release", Publish),
+        ("bash ./bin/cargo-release release", Publish),
+        ("bash release.sh goreleaser release", Publish),
+        ("ruby bin/fastlane release", Publish),
+        ("bash ./bin/fastlane release", Publish),
+        ("bash bin/Goreleaser release", Publish),
+    ] {
+        assert_eq!(place.outcome(command), Outcome::Human(want), "{command}");
+    }
+}
+
+/// 名前の一部だけで判定に回していた物は、人に聞く形に変えない。
+#[test]
+fn 名前の一部だけの引数は_release_があっても判定のまま() {
+    let place = Place::new();
+    for command in [
+        "bash fn.sh release_notes publish_with_images",
+        "./run.sh release_all publish_all",
+    ] {
+        assert_eq!(
+            place.outcome(command),
+            Outcome::Judge(CommandRisk::ScriptArgument),
+            "{command}"
+        );
+    }
+}
+
+/// 引数がとても多いときは、`release` だけかを調べずに人に聞く。
+#[test]
+fn 引数の多い_release_のスクリプトは調べずに人に聞く() {
+    let many = vec!["-x".to_owned(); 60_000];
+    let started = std::time::Instant::now();
+    assert!(!super::tables::release_is_only_basis("release.sh", &many));
+    let elapsed = started.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+    let command = format!("bash release.sh {}", "-x ".repeat(100));
+    assert_eq!(Place::new().outcome(&command), Outcome::Human(Publish));
 }
 
 /// 安全な部分のどこに危ない部分を混ぜても、全体を危ない部分の重さで扱う。

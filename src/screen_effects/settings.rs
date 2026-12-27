@@ -15,8 +15,9 @@ impl TanacodeApp {
                 }
             }
             SettingsEffect::TemplateDeleted(id) => {
+                // 直した内容があれば閉じない（`agent_profile_dialog` が下書きとして残す）。
                 let profile = self.agent_profile.as_ref();
-                if profile.is_some_and(|profile| profile.template == id) {
+                if profile.is_some_and(|open| open.template == id && open.editing.is_none()) {
                     self.agent_profile = None;
                 }
             }

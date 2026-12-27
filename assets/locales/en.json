@@ -1902,6 +1902,7 @@
   "name_invalid_or_taken": "Invalid, or used by another agent definition",
   "name_invalid_or_taken_agent": "Invalid, or used by another member of the channel",
   "template_edit_note": "Changes apply to agents you add from now on. Agents already in channels don't change.",
+  "template_gone": "This definition was deleted. Saving adds it as a new definition.",
   "template_delete": "Delete this agent definition",
   "template_icon_note": "Agents added from this definition use the icon you choose. If you don't choose one, icons are picked automatically.",
   "template_instructions": "Instructions",

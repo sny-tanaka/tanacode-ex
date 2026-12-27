@@ -397,3 +397,31 @@ fn エージェント定義を書けなければ_保存したとは知らせな�
     harness.run_steps(3);
     assert!(harness.state().toasts.texts().contains(&saved.as_str()));
 }
+
+#[test]
+fn 変更中のエージェント定義が削除されても_直した内容を残し_新しい定義として保存できる() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::Templates);
+    editing_definition(&mut app);
+    let mut harness = harness(app);
+    // スマホからの削除と同じ。
+    harness.state_mut().delete_template("definition");
+    harness.run_steps(6);
+    // もう一度保存すると新しい定義になることを、押す前に出す。
+    harness.get_by_label("This definition was deleted. Saving adds it as a new definition.");
+    assert!(harness.state().core.templates.is_empty());
+    harness.get_by_label("Create").click();
+    harness.run_steps(3);
+    assert!(harness.state().agent_profile.is_none());
+    let templates = &harness.state().core.templates;
+    assert_eq!(templates.len(), 1);
+    assert_eq!(templates[0].persona_prompt, "Review the code");
+    assert_ne!(templates[0].id, "definition");
+    // 直していなければ、残す物が無いので閉じる。
+    let id = templates[0].id.clone();
+    harness.state_mut().open_agent_profile(&id);
+    harness.run_steps(3);
+    harness.state_mut().delete_template(&id);
+    harness.run_steps(3);
+    assert!(harness.state().agent_profile.is_none());
+}

@@ -964,8 +964,22 @@ struct AgentProfile {
     confirm_delete: bool,
     /// 「＋ エージェント定義を追加」で開いた、まだ作っていないテンプレ。作成を押すまで保存しません。
     draft: Option<StoredTemplate>,
+    /// 元の定義が削除されたことなど、入力の上に出す知らせ。
+    notice: Option<String>,
     /// 下書きに取り込める定義（ホームと各チャンネルの作業フォルダの `.claude/agents` など）。開いたときに読みます。
     imports: Vec<PersonaImport>,
+}
+
+impl AgentProfile {
+    /// 元の定義が削除されていたので、直した内容 `edited` を新しい定義の下書きにします。
+    fn keep_as_new(&mut self, edited: StoredTemplate, notice: String) {
+        let id = store::new_id();
+        self.template.clone_from(&id);
+        self.draft = Some(StoredTemplate { id, ..edited });
+        self.editing = None;
+        self.confirm_delete = false;
+        self.notice = Some(notice);
+    }
 }
 
 /// チャンネルを直すダイアログの中身。保存を押すまでチャンネルには写さない。
@@ -16399,6 +16413,7 @@ impl TanacodeApp {
             editing,
             confirm_delete: false,
             draft: None,
+            notice: None,
             imports: Vec::new(),
         });
     }
@@ -16765,6 +16780,13 @@ impl TanacodeApp {
         let Some(mut profile) = self.agent_profile.take() else {
             return;
         };
+        if profile.draft.is_none() && self.core.template(&profile.template).is_none() {
+            // スマホなどで先に削除された。直した内容があれば、新しい定義の下書きとして残す。
+            let Some(edited) = profile.editing.take() else {
+                return;
+            };
+            profile.keep_as_new(edited, self.public.l.t("template_gone"));
+        }
         let drafting = profile.draft.is_some();
         let Some(template) = profile
             .draft
@@ -16823,6 +16845,10 @@ impl TanacodeApp {
                     });
                 });
                 ui.add_space(tokens::SP_8);
+                if let Some(notice) = &profile.notice {
+                    widgets::form_error(ui, notice);
+                    ui.add_space(tokens::SP_8);
+                }
                 if drafting {
                     // ファイルの定義（.claude/agents など）から取り込む。選ぶと、下の欄をその中身で埋める。
                     widgets::form_label(ui, &self.public.l.t("agent_import"), None);
@@ -60428,6 +60454,7 @@ mod tests {
             editing: None,
             confirm_delete: false,
             draft: None,
+            notice: None,
             imports: Vec::new(),
         });
         // #a をアーカイブして元に戻すと、元の位置に戻り、開いている窓は #b を指したまま。

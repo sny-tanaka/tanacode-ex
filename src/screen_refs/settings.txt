@@ -4,7 +4,7 @@ app.rs add_folder 2 共有
 app.rs add_folder_path 1 共有
 app.rs add_member 1
 app.rs agent_edit_dialog 1 共有
-app.rs agent_profile_dialog 6 共有
+app.rs agent_profile_dialog 7 共有
 app.rs agent_settings_tab 19 共有
 app.rs apply_agent_edit 1
 app.rs apply_channel_edit 1

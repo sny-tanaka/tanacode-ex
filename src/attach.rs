@@ -14,7 +14,7 @@ use crate::channel::Attached;
 use crate::core::QUEUE_HEAD;
 use crate::core::SKILL_HEAD;
 use crate::core::card_line;
-pub(super) use crate::core::{Attachment, Outgoing, Placed};
+pub(super) use crate::core::{Attachment, Outgoing};
 pub(super) use crate::post_file::Shown;
 use crate::post_file::{self, Copying, State};
 
@@ -219,11 +219,6 @@ impl TanacodeApp {
 }
 
 impl TanacodeApp {
-    /// `Core::place_attachments`。失敗はその場で知らせる。
-    pub(super) fn place_attachments(&mut self, head: &str, items: &[Attachment]) -> Option<Placed> {
-        self.on_core(|core| core.place_attachments(head, items))
-    }
-
     /// ファイルを、入力欄（`key`）の次の依頼・投稿に添えます。フォルダはパスを文に入れます。読めないものは理由を
     /// 知らせます。大きなファイルは裏で写すので、画面を待たせません。
     pub(super) fn attach_files(&mut self, key: ComposerKey, paths: &[PathBuf]) {

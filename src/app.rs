@@ -12,10 +12,10 @@ use crate::core::usage::{
 };
 use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
-    Core, Effect, Failure, Followers, Invited, KeptPosts, MAX_TITLE_CHARS, MasterSwapBlock,
-    NewPost, NoticeTarget, OpenConversations, PostChangeError, PostImages, QueueEnd, QuitAnswer,
+    Core, Effect, Failure, Invited, MAX_TITLE_CHARS, MasterSwapBlock,
+    NoticeTarget, OpenConversations, QueueEnd, QuitAnswer,
     RestoreRefusal, SYNC_TICK, ScheduleChange, Screen, SecretCard, Shown, Stored, ToolRow,
-    ToolState, TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, aside_title,
+    ToolState, TurnKind, ViewedPlace, WaitingSkill, WorkflowView, aside_title,
     background_news_text, body_preview, entry, first_line, head_hidden, local_parts,
     master_note_text, one_line, os_locales, permission_title_key, post_clock, settings_workspace,
     short_tokens, work_end_words,
@@ -26,6 +26,7 @@ use crate::core::{
     template_avatar,
 };
 use crate::core::{
+    MentionNotice, ShownRange, ShownRanges, WrittenPost, scheduled_root,
     ChannelsCommand, ChannelsEffect, InputCommand, InputEffect, InputPlace, ListsCommand,
     ListsEffect, ReadBottom, Returned, ReturnedFiles, ReturnedInput, SettingsCommand,
     SettingsEffect, TalkEffect,
@@ -189,6 +190,96 @@ struct Spacer {
     rows: usize,
     /// その幅で測った行の平均から決めたか（偽なら仮の高さで、次のフレームに決め直す）。
     measured: bool,
+}
+
+/// 消したエージェント（名簿）で、同じチャンネルに同じ名前のエージェント（今いるか、アーカイブしたもの）がいるか。
+/// いれば、投稿の書き手を「退出」のマークで見分ける。
+fn departed_name_clash(public: &Public, key: &str) -> bool {
+    let gone = public.archived_agents.get(key);
+    let Some(gone) = gone.filter(|agent| agent.departed) else {
+        return false;
+    };
+    public
+        .agents
+        .iter()
+        .any(|agent| agent.channel == gone.channel && agent.name == gone.name)
+        || public.archived_agents.iter().any(|(other, agent)| {
+            other != key
+                && !agent.departed
+                && agent.channel == gone.channel
+                && agent.name == gone.name
+        })
+}
+
+/// メンションの飛び先（エージェントの保存用 ID から）。消えた・アーカイブしたエージェントの会話は開けないので、
+/// 押せません。
+fn mention_link(public: &Public, key: &str) -> Option<markdown::MentionLink> {
+    let agent = public.agent(key).filter(|agent| !agent.archived)?;
+    Some(markdown::MentionLink {
+        agent: agent.key.clone(),
+        tip: public.l.t("mention_open").replace("{name}", &agent.name),
+    })
+}
+
+/// [`TanacodeApp::member_links`] の中身。
+fn member_links_in(public: &Public, channel: &Channel) -> Vec<MemberLink> {
+    let candidates = public.mention_candidates(channel).into_iter();
+    let links = candidates.filter_map(|(name, member)| {
+        let Member::Agent(key) = member else {
+            return None;
+        };
+        let joined = public.agent(&key)?.threads.created_at;
+        let since = public
+            .archived_agents
+            .iter()
+            .filter(|(other, agent)| {
+                **other != key && agent.channel == channel.id && agent.name == name
+            })
+            .map(|(_, agent)| agent.left_at.max(joined))
+            .max();
+        let link = mention_link(public, &key)?;
+        Some(MemberLink { name, link, since })
+    });
+    links.collect()
+}
+
+/// 投稿の本文のファイルのパスを探す所（書き手で決まる。`post_files`）。
+fn post_place(public: &Public, channel: &Channel, author: &Member) -> crate::post_files::Place {
+    let folder = channel.workspace.clone();
+    let Member::Agent(key) = author else {
+        return crate::post_files::Place {
+            own: folder,
+            ..Default::default()
+        };
+    };
+    let (own, added) = match public.agent(key) {
+        Some(agent) => (agent.workspace.clone(), agent.added_folders.clone()),
+        None => {
+            let gone = public.archived_agents.get(key);
+            gone.map(|agent| agent.folders.clone()).unwrap_or_default()
+        }
+    };
+    crate::post_files::Place {
+        own,
+        added,
+        instead: folder,
+    }
+}
+
+/// 投稿の本文に渡す、パスが実在するかを答える物。
+fn files_of_post<'a>(
+    public: &'a Public,
+    channel: &Channel,
+    post: &Post,
+) -> crate::post_files::PostFiles<'a> {
+    crate::post_files::PostFiles::new(
+        &public.post_files,
+        post_place(public, channel, &post.author),
+        crate::post_files::Notes {
+            channel: public.l.t("post_file_instead"),
+            added: public.l.t("post_file_added"),
+        },
+    )
 }
 
 /// 窓の頭の行の 1 つ前に描く、直下の投稿（窓より前で直下に出る最後の投稿。窓の頭が 0 なら無い）。覚えた投稿が
@@ -888,6 +979,8 @@ struct ThreadNaming {
     text: String,
     /// 開いたときのフォーカスを、もう欄に置いた。
     focused: bool,
+    /// 保存を頼み、結果を待っている。
+    saving: bool,
 }
 
 /// アーカイブの一覧の行で押されたこと。
@@ -986,6 +1079,9 @@ pub(crate) struct TanacodeApp {
     /// 描いている途中か（公開した状態が、コアより 1 フレーム古くてよい間）。
     #[cfg(all(test, debug_assertions))]
     drawing: bool,
+    /// 最後に公開した後に、操作を頼んだか（結果は次に公開するまで読めないので、続けて読む物は 1 フレーム古くてよい）。
+    #[cfg(all(test, debug_assertions))]
+    requested: bool,
     /// 裏から画面を起こす起こし方の札（`crate::wake`）。画面を捨てたら外れます。
     _wake_installed: crate::wake::Installed,
     /// 会話の列に前に出した相手（`drop_selection_on_switch`）。
@@ -1127,10 +1223,8 @@ pub(crate) struct TanacodeApp {
     folder_nudged: HashSet<String>,
     /// 根が窓より前のスレッドを開いたときの、窓を広げ終えてから決めるスレッドの未読の線（根の ID）。
     pending_thread_line: Option<String>,
-    /// 最後のフレームで、捨てる道（集める・頼む・答えを受け取る。`trim_repaint_after`）が頼んだ一番短い描き直しの待ち
-    /// （テストで、ほかの物の待ちと切り分けて見る）。
-    #[cfg(test)]
-    trim_wait: Option<std::time::Duration>,
+    /// 投稿の範囲を広げるよう頼み、まだ結果が届いていないチャンネル（ID）。
+    range_asked: Option<String>,
     /// チャンネルごとの、最後に描いたときに見えていた一番上の投稿と、そこからのずれ（チャンネルを行き来したときの
     /// 戻り・縮めてよい所・頭に足したときの位置合わせ）。
     channel_tops: HashMap<String, TopRow>,
@@ -1663,6 +1757,8 @@ impl TanacodeApp {
             public,
             #[cfg(all(test, debug_assertions))]
             drawing: false,
+            #[cfg(all(test, debug_assertions))]
+            requested: false,
             toasts: {
                 let mut toasts = Toasts::default();
                 if let Some(problem) = status {
@@ -1729,8 +1825,7 @@ impl TanacodeApp {
             pr_results: mpsc::channel(),
             folder_nudged: HashSet::new(),
             pending_thread_line: None,
-            #[cfg(test)]
-            trim_wait: None,
+            range_asked: None,
             channel_tops: HashMap::new(),
             user_scrolled: HashSet::new(),
             spacer_heights: HashMap::new(),
@@ -1893,6 +1988,7 @@ impl TanacodeApp {
             let latest = (0..app.core.channels.len())
                 .max_by_key(|&index| (app.core.channels[index].updated_at, index))
                 .unwrap_or_default();
+            app.update_public();
             app.select_channel(latest);
         }
         app.read_stopped_works();
@@ -2179,8 +2275,8 @@ impl TanacodeApp {
     }
 
     /// 投稿に添えた画像の絵（描く大きさに縮めて、裏の糸で読む）。
-    fn post_image(&self, ui: &Ui, item: &Attached) -> conversation::PostImage {
-        let Some(path) = self.core.attached_path(item) else {
+    fn post_image(&self, public: &Public, ui: &Ui, item: &Attached) -> conversation::PostImage {
+        let Some(path) = public.attached_path(item) else {
             return conversation::PostImage::Failed;
         };
         self.post_image_files.borrow_mut().get(ui, &path, item)
@@ -2192,7 +2288,7 @@ impl TanacodeApp {
             rect,
             stamp,
             &self.stamp_textures,
-            self.core.stamps_dir.as_deref(),
+            self.snapshot().stamps_dir.as_deref(),
         );
     }
 
@@ -2201,16 +2297,13 @@ impl TanacodeApp {
         self.open_thread(root.clone());
         // 窓を広げられずに開けなかったときは、欄も出さない。
         if self.open_thread.as_deref() == Some(root.as_str()) {
-            let text = self
-                .core
-                .thread_names
-                .get(&root)
-                .unwrap_or_default()
-                .to_owned();
+            let public = self.snapshot();
+            let text = public.thread_names.get(&root).unwrap_or_default().to_owned();
             self.naming_thread = Some(ThreadNaming {
                 root,
                 text,
                 focused: false,
+                saving: false,
             });
         }
     }
@@ -2279,6 +2372,10 @@ impl TanacodeApp {
         let mut shown = self.shown_now();
         // 失敗は `Effect` で届く。
         let _ = self.core.run(command, &mut shown);
+        #[cfg(all(test, debug_assertions))]
+        {
+            self.requested = true;
+        }
         self.ctx.request_repaint();
     }
 
@@ -2292,7 +2389,7 @@ impl TanacodeApp {
     /// フレームの外で、公開していない変更があるまま読んでいないかを確かめます（古い内容を確かめるテストにしないため）。
     #[cfg(all(test, debug_assertions))]
     fn check_public(&self) {
-        if !self.drawing {
+        if !self.drawing && !self.requested {
             assert_eq!(
                 self.public.differs(&self.core),
                 None,
@@ -2348,24 +2445,8 @@ impl TanacodeApp {
         self.on_core(|core| core.read_conversation(index))
     }
 
-    fn deliver(&mut self, index: usize, delivery: Delivery, now: f64) -> Option<String> {
-        let shown = self.shown_at(now);
-        self.on_core(|core| core.deliver(index, delivery, &shown))
-    }
-
     fn os_notify(&mut self, subtitle: String, body: String, target: NoticeTarget) {
         self.on_core(|core| core.os_notify(subtitle, body, target));
-    }
-
-    fn publish_with_images(
-        &mut self,
-        index: usize,
-        author: Member,
-        post: NewPost,
-        now: f64,
-    ) -> (String, Vec<Member>) {
-        let shown = self.shown_at(now);
-        self.on_core(|core| core.publish_with_images(index, author, post, &shown))
     }
 
     fn read_retry_in(&mut self, now: f64) -> Option<Duration> {
@@ -2453,14 +2534,6 @@ impl TanacodeApp {
         personas: &[Persona],
     ) -> Result<Invited, String> {
         self.on_core(|core| core.add_choice(channel, choice, personas))
-    }
-
-    fn add_stamp(&mut self, draft: &StampDraft) -> Result<(), String> {
-        self.on_core(|core| core.add_stamp(draft))
-    }
-
-    fn remove_stamp(&mut self, name: &str) {
-        self.on_core(|core| core.remove_stamp(name));
     }
 
     fn set_avatar(&mut self, member: &Member, avatar: Option<Avatar>) {
@@ -2567,28 +2640,6 @@ impl TanacodeApp {
         for quote in self.quotes.values_mut() {
             crate::part::drop_gone(&quote.post, &mut quote.part, |source| source == post);
         }
-    }
-
-    fn react(
-        &mut self,
-        index: usize,
-        post: &str,
-        name: &str,
-        by: Member,
-        on: bool,
-        now: f64,
-    ) -> Result<bool, String> {
-        let shown = self.shown_at(now);
-        self.on_core(|core| core.react(index, post, name, by, on, &shown))
-    }
-
-    fn delete_post(
-        &mut self,
-        index: usize,
-        post: &str,
-        by: &Member,
-    ) -> Result<Result<(), String>, PostChangeError> {
-        self.on_core(|core| core.delete_post(index, post, by))
     }
 
     fn save_outside_files(&mut self, index: usize) {
@@ -2832,6 +2883,10 @@ impl TanacodeApp {
     /// コアの今の状態を公開します。
     fn update_public(&mut self) {
         self.core.update_public(&mut self.public);
+        #[cfg(all(test, debug_assertions))]
+        {
+            self.requested = false;
+        }
     }
 
     /// コアの処理を行い、画面に頼んだことを続けて行います。
@@ -2850,21 +2905,8 @@ impl TanacodeApp {
         self.on_core(|core| core.save_channel(index));
     }
 
-    fn change_post<R>(
-        &mut self,
-        channel: usize,
-        id: &str,
-        change: impl FnOnce(&mut Post) -> (R, bool),
-    ) -> Result<Option<R>, PostChangeError> {
-        self.on_core(|core| core.change_post(channel, id, change))
-    }
-
     fn name_thread(&mut self, index: usize, root: &str, input: &str) -> bool {
         self.on_core(|core| core.name_thread(index, root, input))
-    }
-
-    fn save_saved(&mut self) {
-        self.on_core(Core::save_saved);
     }
 
     /// コアの処理が画面に頼んだことを行い、失敗は返事に入れる 1 行の文にします。
@@ -3057,98 +3099,75 @@ impl TanacodeApp {
     }
 
     /// 投稿の書き手の見分け（名前の右のタグ）。`master` はチャンネルマスターのキー。
-    fn author_tag(&self, member: &Member, master: &str) -> conversation::AuthorTag {
+    fn author_tag(
+        &self,
+        public: &Public,
+        member: &Member,
+        master: &str,
+    ) -> conversation::AuthorTag {
         let Member::Agent(key) = member else {
             return conversation::AuthorTag::default();
         };
-        let connection = self
-            .core
-            .agent_index(key)
-            .and_then(|index| self.core.agent_connection(index))
+        let connection = public
+            .agent(key)
+            .and_then(|agent| public.agent_connection(agent))
             .map(|(profile, model)| {
                 (
                     kind_icon(profile.kind),
-                    runtime::agent_label(profile.kind, &model),
+                    runtime::agent_label(profile.kind, model),
                 )
             });
         conversation::AuthorTag {
             master: key == master,
             connection,
-            departed: self.departed_name_clash(key),
+            departed: departed_name_clash(public, key),
         }
-    }
-
-    /// 消したエージェント（名簿）で、同じチャンネルに同じ名前のエージェント（今いるか、アーカイブしたもの）がいるか。
-    /// いれば、投稿の書き手を「退出」の印で見分ける。
-    fn departed_name_clash(&self, key: &str) -> bool {
-        let Some(gone) = self
-            .core
-            .archived_agents
-            .get(key)
-            .filter(|agent| agent.departed)
-        else {
-            return false;
-        };
-        self.core
-            .agents
-            .iter()
-            .any(|agent| agent.channel == gone.channel && agent.name == gone.name)
-            || self.core.archived_agents.iter().any(|(other, agent)| {
-                other != key
-                    && !agent.departed
-                    && agent.channel == gone.channel
-                    && agent.name == gone.name
-            })
     }
 
     /// チャンネルの始まりの出来事（チャンネルマスターが参加した）。時刻は今のマスターを作った時刻にします
     /// （アーカイブから戻すときにマスターを作り直すと、チャンネルを作った時刻とは合わなくなるため）。
     /// マスターが見つからなければ、チャンネルを作った時刻にします。
-    fn channel_start_event(&self, ui: &mut Ui, channel: &Channel) {
+    fn channel_start_event(&self, public: &Public, ui: &mut Ui, channel: &Channel) {
         let master = Member::Agent(channel.master.clone());
         let paint = |ui: &Ui, rect: Rect| self.paint_avatar(ui, rect, &master);
-        let name = self.core.member_name(&master);
+        let name = public.member_name(&master);
         let event = conversation::ChannelEvent::Joined {
             name: &name,
             master: true,
             avatar: &paint,
         };
-        let joined = self
-            .core
-            .agent_index(&channel.master)
-            .map_or(channel.created_at, |index| {
-                self.core.agents[index].created_at
-            });
+        let joined = public
+            .agent(&channel.master)
+            .map_or(channel.created_at, |agent| agent.threads.created_at);
         let time = post_clock(joined, store::now_secs());
-        conversation::event_row(ui, &event.row(&self.public.l, Some(time)));
+        conversation::event_row(ui, &event.row(&public.l, Some(time)));
     }
 
     /// チャンネルの終わりの出来事: いま作業しているメンバー（作業を始めた）と、アーカイブしたこと。
     /// 開いているスレッドの作業は、スレッドの入力欄の上に出すので（`thread_work_rows`）、ここには出しません。
-    fn channel_end_events(&self, ui: &mut Ui, channel: &Channel) {
+    fn channel_end_events(&self, public: &Public, ui: &mut Ui, channel: &Channel) {
         let in_thread: Vec<usize> = self
             .shown_thread()
-            .filter(|(index, _)| self.core.channels[*index].id == channel.id)
+            .filter(|_| self.open_channel() == Some(channel.id.as_str()))
             .map(|(index, root)| self.thread_workers(index, &root).collect())
             .unwrap_or_default();
-        for (_, agent) in self
-            .core
+        for (_, agent) in public
             .agents
             .iter()
             .enumerate()
             .filter(|(index, _)| !in_thread.contains(index))
             .filter(|(_, agent)| agent.busy && agent.channel == channel.id)
             // マスターがメンバーの確認に答える短いターンは出さない（答えるたびに行が出て消える）。
-            .filter(|(_, agent)| agent.turn != TurnKind::Answering)
+            .filter(|(_, agent)| agent.threads.turn != TurnKind::Answering)
         {
             let name = format!("@{}", agent.name);
             let event = conversation::ChannelEvent::Started { name: &name };
-            conversation::event_row(ui, &event.row(&self.public.l, None));
+            conversation::event_row(ui, &event.row(&public.l, None));
         }
         if channel.archived {
             conversation::event_row(
                 ui,
-                &conversation::ChannelEvent::Archived.row(&self.public.l, None),
+                &conversation::ChannelEvent::Archived.row(&public.l, None),
             );
         }
     }
@@ -3216,7 +3235,10 @@ impl TanacodeApp {
     /// スレッドの入力欄の上の、作業中と順番待ちの行（チャンネルの終わりの行と同じ `event_row`）。作業中の行の右端で
     /// 停止できます。行が出た・並びが変わった直後（`CLICK_SHIELD_SECS`）の停止は、別の物を押そうとしたクリックが
     /// 動いた行に当たったものとして受けません。
-    fn thread_work_rows(&mut self, ui: &mut Ui, index: usize, root: &str, now: f64) {
+    fn thread_work_rows(&mut self, ui: &mut Ui, channel: &Channel, root: &str, now: f64) {
+        let Some(index) = self.core.channel_index(&channel.id) else {
+            return;
+        };
         let work = self.thread_work(index, root);
         if !work.is_empty() {
             // 順番待ちの理由（`queue_note`）と、続けて始まる依頼（`next_waits`）が見る。
@@ -3551,13 +3573,20 @@ impl TanacodeApp {
     }
 
     /// 投稿の行で選んだ操作（スレッドを開く以外）を行います。
-    fn post_action(&mut self, index: usize, action: PostAction, now: f64) {
+    fn act_on_post(&mut self, channel: &str, action: PostAction) {
+        let channel = channel.to_owned();
         match action {
             PostAction::OpenThread(root) => {
                 self.open_thread(root);
                 self.focus_shown_composer();
             }
-            PostAction::AskAgain { post, agent } => self.ask_again(index, &post, &agent, now),
+            PostAction::AskAgain { post, agent } => {
+                self.request(Command::Channels(ChannelsCommand::AskAgain {
+                    channel,
+                    post,
+                    agent,
+                }));
+            }
             // どちらの列で押したかで行き先が変わるので、列の側で受ける（`quote_action`）。
             PostAction::Quote(_) | PostAction::OpenQuoted(_) => {}
             PostAction::OpenAgent(key) => self.open_mentioned(&key),
@@ -3566,17 +3595,24 @@ impl TanacodeApp {
                 if self.openable_or_warn(&path) {
                     self.open_file_link(&path, line);
                 } else {
-                    self.core.post_files.lock().refresh();
+                    self.snapshot().post_files.lock().refresh();
                 }
             }
             PostAction::NameThread(root) => self.start_naming_thread(root),
             PostAction::ClearThreadName(root) => {
-                self.name_thread(index, &root, "");
+                self.request(Command::Channels(ChannelsCommand::NameThread {
+                    channel,
+                    root,
+                    name: String::new(),
+                }));
             }
             PostAction::React { post, stamp, on } => {
-                if let Err(error) = self.react(index, &post, &stamp, Member::User, on, now) {
-                    self.notify_error(error);
-                }
+                self.request(Command::Channels(ChannelsCommand::React {
+                    channel,
+                    post,
+                    stamp,
+                    on,
+                }));
             }
             PostAction::OpenStamps => {
                 if self.stamp_window.is_none() {
@@ -3592,58 +3628,48 @@ impl TanacodeApp {
                     self.notify_error(self.public.l.t("edit_empty"));
                     return;
                 }
-                match self.on_core(|core| core.edit_own_post(index, &post, text)) {
-                    Ok(Some(Ok(_))) => self.editing_post = None,
-                    Ok(Some(Err(error))) => self.notify_error(error),
-                    Ok(None) => {
-                        self.notify_error(format!("投稿 {post} が見つかりません。"));
-                    }
-                    // わけは `change_post` が知らせた。
-                    Err(_) => {}
+                self.request(Command::Channels(ChannelsCommand::EditPost {
+                    channel,
+                    post,
+                    text,
+                }));
+            }
+            PostAction::Delete(post) => self.deleting_post = Some((channel, post)),
+            PostAction::Card { post, reply } => {
+                let public = self.snapshot();
+                let mut channels = public.channels.iter();
+                if let Some(index) = channels.position(|held| held.id == channel) {
+                    self.answer_card(index, &post, reply);
                 }
             }
-            PostAction::Delete(post) => {
-                self.deleting_post = Some((self.core.channels[index].id.clone(), post));
-            }
-            PostAction::Card { post, reply } => self.answer_card(index, &post, reply),
             PostAction::OpenImage { post, image } => {
-                self.viewing_image = Some((self.core.channels[index].id.clone(), post, image));
+                self.viewing_image = Some((channel, post, image));
             }
             PostAction::File { item, click } => self.attachment_click(&item, click),
-            PostAction::Save { post, on } => {
-                let channel = self.core.channels[index].id.clone();
-                if on {
-                    self.core.saved.save(&post, &channel, store::now_secs());
-                    self.notify_ok(self.public.l.t("saved_added"));
-                } else {
-                    self.core.saved.remove(&post);
-                }
-                self.save_saved();
-            }
+            PostAction::Save { post, on } => self.request(if on {
+                Command::Channels(ChannelsCommand::SavePost { channel, post })
+            } else {
+                Command::Lists(ListsCommand::RemoveSaved { post })
+            }),
             PostAction::Remind { post, at } => {
-                let channel = self.core.channels[index].id.clone();
-                let now = store::now_secs();
-                match at {
-                    Some(at) => {
-                        self.core.saved.remind(&post, &channel, at, now);
-                        let text = self
-                            .public
-                            .l
-                            .t("saved_remind_set")
-                            .replace("{time}", &post_clock(at, now));
-                        self.notify_ok(text);
-                    }
-                    None => self.core.saved.cancel_remind(&post),
-                }
-                self.save_saved();
+                self.request(Command::Channels(ChannelsCommand::RemindPost {
+                    channel,
+                    post,
+                    at,
+                }));
             }
         }
     }
 
     /// 拡大の窓に出す画像。元の画像をファイルから裏の糸で読み直し（投稿に出す絵は縮めてあるので）、読み終わるまでは
     /// 投稿に出す縮めた絵を使います。
-    fn viewer_image(&mut self, ui: &Ui, item: &Attached) -> conversation::PostImage {
-        let Some(path) = self.core.attached_path(item) else {
+    fn viewer_image(
+        &mut self,
+        public: &Public,
+        ui: &Ui,
+        item: &Attached,
+    ) -> conversation::PostImage {
+        let Some(path) = public.attached_path(item) else {
             return conversation::PostImage::Failed;
         };
         if self
@@ -3672,7 +3698,7 @@ impl TanacodeApp {
                 conversation::PostImage::Ready(texture, size)
             }
             Some(None) => conversation::PostImage::Failed,
-            None => self.post_image(ui, item),
+            None => self.post_image(public, ui, item),
         }
     }
 
@@ -3685,16 +3711,14 @@ impl TanacodeApp {
             return;
         };
         // 投稿と同じく、絵で出す物だけを並べる（ほかのファイルはカードで出している）。
-        let mut images = self
-            .core
-            .channels
-            .iter()
-            .find(|channel| channel.id == channel_id)
+        let public = self.snapshot();
+        let mut images = public
+            .channel(&channel_id)
             .and_then(|channel| channel.find(&post_id))
             .filter(|post| !post.deleted())
             .map(|post| post.attached().collect::<Vec<_>>())
             .unwrap_or_default();
-        images.retain(|item| self.core.shown(item).picture);
+        images.retain(|item| public.attached(item).picture);
         if images.is_empty() {
             self.viewing_image = None;
             return;
@@ -3705,7 +3729,7 @@ impl TanacodeApp {
         // 何枚目かは、下の操作の間に出す。
         let title = l.t("image_viewer_title");
         let close_label = l.t("close");
-        let texture = self.viewer_image(ui, &images[index]);
+        let texture = self.viewer_image(&public, ui, &images[index]);
         let mut step: Option<usize> = None;
         let response = Dialog::new(
             "post_image_viewer",
@@ -4044,21 +4068,17 @@ impl TanacodeApp {
         });
     }
 
-    /// 自分の投稿を消してよいか確かめる窓。
+    /// 自分の投稿を消してよいか確かめるダイアログ。
     fn delete_post_window(&mut self, ui: &mut Ui) {
-        let Some((channel_id, post)) = self.deleting_post.clone() else {
+        let Some((channel, post)) = self.deleting_post.clone() else {
             return;
         };
-        let Some(index) = self
-            .core
-            .channels
-            .iter()
-            .position(|channel| channel.id == channel_id)
-        else {
+        let public = self.snapshot();
+        let Some(held) = public.channel(&channel) else {
             self.deleting_post = None;
             return;
         };
-        let preview = self.core.channels[index]
+        let preview = held
             .find(&post)
             .map(|post| truncate_chars(first_line(&post.text), 60))
             .unwrap_or_default();
@@ -4083,43 +4103,54 @@ impl TanacodeApp {
         let cancel = choice.is_some() && !confirm;
         if confirm {
             self.deleting_post = None;
-            self.delete_own_post(index, &post);
+            self.request(Command::Channels(ChannelsCommand::DeletePost {
+                channel,
+                post,
+            }));
         } else if cancel {
             self.deleting_post = None;
         }
     }
 
-    /// 自分の投稿を消します（確かめる窓で「削除」を押した）。直している途中なら直すのもやめ、訳と「後で見る」の
-    /// 印も忘れます。
-    fn delete_own_post(&mut self, index: usize, post: &str) {
-        // 読めない・書けないときは、`change_post` がもう知らせている。
-        if let Ok(Err(error)) = self.delete_post(index, post, &Member::User) {
-            self.notify_error(error);
+    /// チャンネル `channel` の投稿 `id` を範囲に入れます。範囲の中か、どこにも無い投稿なら真、読み込みを頼んだら偽。
+    /// 読めなければ、知らせて `Err`（呼んだ側が送る先を外す）。頼めなかったことは、後で `WidenFailed` で届きます。
+    fn want_post(&mut self, channel: &str, id: &str) -> Result<bool, ()> {
+        use crate::channel_counts::MarkPlace;
+        let public = self.snapshot();
+        let Some(held) = public.channel(channel) else {
+            return Ok(true);
+        };
+        if held.posts.first() == 0 || held.find(id).is_some() {
+            return Ok(true);
+        }
+        match held.archive.place(&held.id, id) {
+            MarkPlace::At(at, _) if at < held.posts.first() => {
+                self.range_asked = Some(channel.to_owned());
+                self.request(Command::Channels(ChannelsCommand::WantPost {
+                    channel: channel.to_owned(),
+                    post: id.to_owned(),
+                }));
+                Ok(false)
+            }
+            MarkPlace::Unreadable(_) => {
+                self.notify_failure("post_read_failed", self.public.l.t("posts_unreadable"));
+                Err(())
+            }
+            _ => Ok(true),
         }
     }
 
-    /// チャンネル `channel` の投稿 `id` を範囲に入れます（`Core::want_post`）。読めない・依頼できないときは、知らせて `Err`
-    /// （呼んだ側が送る先を外す）。
-    fn want_post(&mut self, channel: usize, id: &str) -> Result<bool, ()> {
-        self.core.want_post(channel, id).map_err(|error| {
-            let detail = self.public.l.t("posts_unreadable");
-            match error {
-                WantError::Unreadable => self.notify_failure("post_read_failed", detail),
-                WantError::NotSent => self.widen_failed(channel, detail),
-            }
-        })
-    }
-
-    /// 窓を広げられなかった（頼めなかった・読めなかった）: 知らせ、そのチャンネルの待ちと、送る先と、開こうとした
-    /// スレッドを外します（窓の外のまま、読み込み中で残さない）。
+    /// 投稿の範囲を広げられなかった: 知らせ、送る先と、開こうとしたスレッドを外します（範囲の外のまま、読み込み中で
+    /// 残さない）。
     fn widen_failed(&mut self, channel: usize, error: impl std::fmt::Display) {
-        let id = self.core.channels[channel].id.clone();
-        self.core.forget_wants(&id);
-        if self.view() == View::Channel(channel) {
+        let public = self.snapshot();
+        let held = public.channels.get(channel);
+        if let Some(held) = held.filter(|held| self.open_channel() == Some(&held.id)) {
+            self.range_asked = None;
             if self
                 .scroll_to_post
                 .as_deref()
-                .is_some_and(|post| self.core.channels[channel].find(post).is_none())
+                .is_some_and(|post| held.find(post).is_none())
             {
                 self.scroll_to_post = None;
             }
@@ -4132,139 +4163,111 @@ impl TanacodeApp {
         self.notify_failure("post_read_failed", error);
     }
 
-    /// 遠い所を捨てられるか見るチャンネルを集め（`Core::collect_trims`）、次に見る時刻の描き直しを頼みます。
-    fn collect_trims(&mut self) {
-        // スマホが開いているかは、読み足したチャンネルがあるときだけ調べる。
-        let phone: HashSet<String> = self
-            .core
-            .widened
-            .iter()
-            .filter(|id| self.core.phone_reads(id))
-            .cloned()
-            .collect();
-        let shown = self.shown_channel_id();
-        if let Some(wait) = self.core.collect_trims(shown.as_deref(), &phone) {
-            self.trim_repaint_after(wait);
-        }
+    /// 投稿の範囲を縮めても残す物（`Screen::ranges`）。縮める物があるチャンネルの分だけを集めます。
+    fn shown_ranges(&self) -> ShownRanges {
+        let public = &self.public;
+        let resizing = public.threads.resizing.iter();
+        ShownRanges(
+            resizing
+                .map(|id| (id.clone(), self.shown_range(id)))
+                .collect(),
+        )
     }
 
-    /// 捨てる道（`collect_trims`・`request_trims`・`window_built` の捨てる答え）が描き直しを頼む口。捨てる道は、
-    /// 描き直しをいつもここから頼みます（テストで、このフレームに捨てる道が頼んだ一番短い待ちを `trim_wait` に控え、
-    /// ほかの物が頼んだ待ちと切り分けて見る）。
-    fn trim_repaint_after(&mut self, wait: std::time::Duration) {
-        self.ctx.request_repaint_after(wait);
-        #[cfg(test)]
-        {
-            self.trim_wait = Some(self.trim_wait.map_or(wait, |before| before.min(wait)));
-        }
-    }
-
-    /// 遠い所を捨てる要約の作成を依頼します（`Core::request_trim`）。残す投稿は、チャンネルごとにここで集めます。
-    fn request_trims(&mut self) {
-        let wanted: Vec<String> = self.core.trim_wanted.iter().cloned().collect();
-        for id in wanted {
-            let Some(index) = self.on_core(|core| core.trim_ready(&id)) else {
-                continue;
-            };
-            let kept = self.kept_posts(index, true);
-            let shown = self.view() == View::Channel(index);
-            self.core.request_trim(index, &kept, shown);
-        }
-    }
-
-    /// 範囲を縮めても残す投稿（`Core::shrink_limit`）: 見ている一番上の行・開いているスレッドの根・移動する先・編集中の
-    /// 投稿・画像の拡大と削除の確認のダイアログの投稿。遠い所を捨てるとき（`trim`）は、下書きのあるスレッドの根も残します。
-    fn kept_posts(&self, index: usize, trim: bool) -> KeptPosts {
-        let channel = &self.core.channels[index];
-        let viewed = self.view() == View::Channel(index);
-        let mut keep: HashSet<String> = HashSet::new();
+    fn shown_range(&self, channel: &str) -> ShownRange {
+        let viewed = self.open_channel() == Some(channel);
+        let mut posts: HashSet<String> = HashSet::new();
         if viewed {
-            keep.extend(self.open_thread.clone());
-            keep.extend(self.scroll_to_post.clone());
+            posts.extend(self.open_thread.clone());
+            posts.extend(self.scroll_to_post.clone());
         }
-        keep.extend(self.editing_post.clone());
-        for (channel_id, post) in [
-            self.viewing_image
-                .as_ref()
-                .map(|(channel, post, _)| (channel, post)),
+        posts.extend(self.editing_post.clone());
+        let image = self.viewing_image.as_ref();
+        let dialogs = [
+            image.map(|(channel, post, _)| (channel, post)),
             self.deleting_post
                 .as_ref()
                 .map(|(channel, post)| (channel, post)),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if *channel_id == channel.id {
-                keep.insert(post.clone());
+        ];
+        let here = dialogs.into_iter().flatten().filter(|(id, _)| *id == channel);
+        posts.extend(here.map(|(_, post)| post.clone()));
+        let roots = self.drafts.thread_roots(channel).into_iter();
+        ShownRange {
+            viewed,
+            posts,
+            draft_roots: roots.map(str::to_owned).collect(),
+            top: self
+                .channel_tops
+                .get(channel)
+                .map(|top| (top.post.clone(), top.bottom)),
+        }
+    }
+
+    /// 開こうとしたスレッドの未読の線を待つのをやめます（別の所へ移っていたとき）。
+    fn forget_pending_line(&mut self) {
+        if self.open_channel().is_none() || self.open_thread != self.pending_thread_line {
+            self.pending_thread_line = None;
+        }
+    }
+
+    /// チャンネル（ID）の直下を開きます。チャンネルが無くなっていたら何もせず、偽を返します。
+    fn go_to_top(&mut self, channel: &str) -> bool {
+        let public = self.snapshot();
+        let mut channels = public.channels.iter();
+        let Some(index) = channels.position(|held| held.id == channel) else {
+            return false;
+        };
+        self.select_channel(index);
+        true
+    }
+
+    /// 中央のチャンネル（`thread` なら開いているスレッド）の入力欄から、人が投稿する物を取り出します。取り出した物は、
+    /// 断られたときにそのまま戻せるよう、操作と一緒に運びます。下書きは、投稿できてから消します
+    /// （`ChannelsEffect::InputTaken`）。写している途中の添付があるときと、欄が空のときは、取り出しません。
+    fn take_written(&mut self, thread: bool) -> Option<(ComposerKey, WrittenPost)> {
+        let (channel, parent, key) = self.post_target(thread)?;
+        if self.waits_for_copies(&key) {
+            return None;
+        }
+        let body = self.post_input(thread).trim().to_owned();
+        let text = self.with_pastes(&key, &body);
+        if text.is_empty() && self.attachments.get(&key).is_none_or(Vec::is_empty) {
+            return None;
+        }
+        let parts = self.split_input(&key, &text, &[]);
+        let inserted = self.inserted_in(&key);
+        self.inserted_text.remove(&key);
+        self.post_input(thread).clear();
+        let items = self.attachments.remove(&key).unwrap_or_default();
+        for item in &items {
+            if let Attachment::Image(image) = item {
+                composer::forget_thumbnails(&self.ctx, [image]);
             }
         }
-        if trim {
-            keep.extend(
-                self.drafts
-                    .thread_roots(&channel.id)
-                    .into_iter()
-                    .map(str::to_owned),
-            );
-        }
-        // 遠い所を捨てるとき、一番下に付いていれば起動したときと同じ（見えている一番上は見ない。少し上へ戻せば、
-        // 起動したあとと同じに空け場所から読み足す）。見ていないチャンネルも見ない。
-        let top = self
-            .channel_tops
-            .get(&channel.id)
-            .filter(|top| !trim || (viewed && !top.bottom))
-            .map(|top| top.post.clone());
-        KeptPosts { posts: keep, top }
-    }
-
-    /// 表示中のチャンネルの ID（フォーカスによらない）。
-    fn shown_channel_id(&self) -> Option<String> {
-        let View::Channel(index) = self.view() else {
-            return None;
+        let input = ReturnedInput {
+            place: match parent {
+                Some(root) => InputPlace::Thread { channel, root },
+                None => InputPlace::Channel(channel),
+            },
+            at: Returned::Front,
+            text: body,
+            inserted,
+            pastes: self.pastes.remove(&key).unwrap_or_default(),
+            files: ReturnedFiles::Held(items),
+            quote: self.quotes.remove(&key),
         };
-        Some(self.core.channels.get(index)?.id.clone())
+        Some((key, WrittenPost { text, parts, input }))
     }
 
-    /// 見ているチャンネルの窓を広げる・縮める前に、見えている一番上の投稿とずれを、合わせ直す投稿にします（足した・
+    /// 見ているチャンネルの範囲が変わったら、見えていた一番上の投稿とずれを、合わせ直す投稿にします（足した・
     /// 外した行の高さの分だけ見ている物が動かないように。`channel_view` が測り終えるまで合わせ直す）。一番下に
     /// 付いているときは、一番下のまま（egui が下に付けておく）なので合わせない。
-    fn window_shrink_anchor(&mut self, index: usize) {
-        if self.view() != View::Channel(index) {
+    fn anchor_to_top(&mut self, channel: &str) {
+        if self.open_channel() != Some(channel) {
             return;
         }
-        let id = &self.core.channels[index].id;
-        if let Some(top) = self.channel_tops.get(id).filter(|top| !top.bottom) {
-            self.pin = Some((id.clone(), top.clone()));
-        }
-    }
-
-    /// 窓を広げた・縮めた: 窓より前の空け場所の高さを、次に描くときに決め直します（そのフレームは、見ている投稿に
-    /// 合わせ直す。`window_shrink_anchor`）。
-    fn window_changed(&mut self, index: usize) {
-        let id = self.core.channels[index].id.clone();
-        self.spacer_heights.remove(&id);
-    }
-
-    /// 範囲より前の空いた場所が見えたので、範囲を広げます（`Core::widen_for_spacer`）。
-    fn widen_for_spacer(&mut self, index: usize) {
-        if !self.core.widen_for_spacer(index) {
-            self.widen_failed(index, self.public.l.t("posts_unreadable"));
-        }
-    }
-
-    /// 範囲を縮めるための要約の答えを反映し（`Core::window_built`）、縮めたら、見ている投稿に合わせ直します。
-    fn window_built(
-        &mut self,
-        job: &crate::post_window::BuildJob,
-        read: Result<crate::post_window::Built, crate::post_window::ReadError>,
-    ) {
-        let index = self.core.channel_index(&job.channel);
-        let kept = index
-            .map(|index| self.kept_posts(index, job.to.is_some()))
-            .unwrap_or_default();
-        let shrunk = self.on_core(|core| core.window_built(job, read, &kept));
-        if let Some(index) = index.filter(|_| shrunk) {
-            self.window_shrink_anchor(index);
-            self.window_changed(index);
+        if let Some(top) = self.channel_tops.get(channel).filter(|top| !top.bottom) {
+            self.pin = Some((channel.to_owned(), top.clone()));
         }
     }
 
@@ -4273,108 +4276,6 @@ impl TanacodeApp {
     fn request_inbox_bodies(&mut self) {
         let wanted = crate::inbox::far_wanted(&self.core.channels);
         self.core.send_inbox_bodies(wanted);
-    }
-
-    /// 裏の糸の答えを受け取ります（毎フレーム。答えが無ければ何もしない）。窓を広げた答えは、読み始めたときから
-    /// 窓の頭が動いていれば捨てて読み直し、読んでいる間に直した投稿は差し替えます。作り直した区切りは、版が同じときだけ
-    /// 替えます。
-    fn finish_window_jobs(&mut self) {
-        self.forget_unseen_wants();
-        self.refresh_heads();
-        self.on_core(Core::request_builds);
-        // 捨てる道（集める・頼む・答えを受け取る）が頼んだ描き直しは、このフレームの分だけを控える（テスト用）。
-        #[cfg(test)]
-        {
-            self.trim_wait = None;
-        }
-        self.collect_trims();
-        self.request_trims();
-        use crate::post_window::Done;
-        for done in self.core.window.finished() {
-            match done {
-                Done::Widen(job, read) => self.window_widened(&job, *read),
-                Done::Build(job, read) => self.window_built(&job, read),
-                Done::Summarize(job, read) => {
-                    if let Some(error) = self.core.summarized(&job, read) {
-                        let detail = error.detail(|key| self.public.l.t(key));
-                        self.notify_failure("post_read_failed", detail);
-                    }
-                }
-                Done::Head(job, read) => {
-                    if let Some(wait) = self.core.head_read(job, read) {
-                        self.ctx.request_repaint_after(wait);
-                    }
-                }
-                Done::Prefetch(job, read) => {
-                    if let Some(error) = self.core.bodies_read(&job, read) {
-                        let detail = error.detail(|key| self.public.l.t(key));
-                        self.notify_failure("post_read_failed", detail);
-                    }
-                }
-            }
-        }
-        self.core.drop_prefix_edits();
-    }
-
-    fn refresh_heads(&mut self) {
-        if let View::Channel(index) = self.view() {
-            self.on_core(|core| core.refresh_head(index));
-        }
-    }
-
-    /// 見ていないチャンネルの待ち（`Core::forget_unseen_wants`）と、開こうとしたスレッドの未読の線の待ちを外します。
-    fn forget_unseen_wants(&mut self) {
-        let shown = self.shown_channel_id();
-        self.core.forget_unseen_wants(shown.as_deref());
-        if shown.is_none() || self.open_thread != self.pending_thread_line {
-            self.pending_thread_line = None;
-        }
-    }
-
-    /// 範囲を広げる読み込みの答えを反映し（`Core::window_widened`）、画面を合わせ直します。
-    fn window_widened(
-        &mut self,
-        job: &crate::post_window::WidenJob,
-        read: Result<crate::post_window::Widened, crate::post_window::ReadError>,
-    ) {
-        let shown = self.shown_channel_id();
-        let phone = self.core.phone_reads(&job.channel);
-        let widening = self.core.window_widened(job, read, shown.as_deref(), phone);
-        let Some(index) = self.core.channel_index(&job.channel) else {
-            return;
-        };
-        match widening {
-            Widening::Unchanged => {}
-            Widening::NotSent => self.widen_failed(index, self.public.l.t("posts_unreadable")),
-            // 読めなければ知らせ、送る先と、開こうとしたスレッドを外す（範囲の外のまま残さない）。
-            Widening::Unreadable(error) => {
-                let detail = error.detail(|key| self.public.l.t(key));
-                self.widen_failed(index, detail);
-            }
-            Widening::Widened { next } => {
-                // 足した行の高さの分だけ、見ている物が動かないように合わせ直す（飛ぶ先へ送るときは送る道が決める）。
-                // 下の `widen_failed` は送る先を外すことがあるので、必ずその前に決める。
-                if self.scroll_to_post.is_none() {
-                    self.window_shrink_anchor(index);
-                }
-                self.window_changed(index);
-                if !next {
-                    self.widen_failed(index, self.public.l.t("posts_unreadable"));
-                }
-                // 根が範囲より前だったスレッドの未読の線は、広げたあとに決める。
-                if let (View::Channel(view), Some(root)) =
-                    (self.view(), self.pending_thread_line.clone())
-                    && view == index
-                    && self.open_thread.as_deref() == Some(root.as_str())
-                    && let Some(_) = self.core.channels[index].find(&root)
-                {
-                    let held = &self.core.channels[index];
-                    self.thread_line =
-                        UnreadLine::at(&root, held.first_unread(channel::ReadPlace::Thread(&root)));
-                    self.pending_thread_line = None;
-                }
-            }
-        }
     }
 
     /// コアの保存（`save`）に続けて、欄に出している書きかけと、見ていた場所を残します。
@@ -4389,30 +4290,28 @@ impl TanacodeApp {
 
     /// 今見ている場所（次に起動したときに開く）。チャンネルをまだ作っていなければ `None`。
     fn last_place(&self) -> Option<LastPlace> {
-        Some(match self.view() {
-            View::Channel(index) => LastPlace::Channel {
-                channel: self.core.channels.get(index)?.id.clone(),
+        Some(match &self.view {
+            OpenView::Channel(_) => LastPlace::Channel {
+                channel: self.open_channel()?.to_owned(),
                 thread: self.open_thread.clone(),
             },
-            View::Agent(index) => LastPlace::Agent(self.core.agents.get(index)?.key.clone()),
-            View::Inbox => LastPlace::Inbox,
-            View::Threads => LastPlace::Threads,
-            View::Drafts => LastPlace::Drafts,
+            OpenView::Agent(key) => LastPlace::Agent(key.clone()),
+            OpenView::Inbox => LastPlace::Inbox,
+            OpenView::Threads => LastPlace::Threads,
+            OpenView::Drafts => LastPlace::Drafts,
         })
     }
 
     /// 前に閉じたときに見ていた場所を開きます。無くなった・アーカイブした場所なら、いつもの最初のチャンネルのままにします。
     fn restore_last_place(&mut self) {
+        self.update_public();
         let Some(place) = self.core.data_dir.as_deref().and_then(LastPlace::load) else {
             return;
         };
         match place {
             LastPlace::Channel { channel, thread } => {
-                if self
-                    .core
-                    .channels
-                    .iter()
-                    .any(|c| c.id == channel && !c.archived)
+                let public = self.snapshot();
+                if public.channel(&channel).is_some_and(|held| !held.archived)
                 {
                     self.go_to(&channel, thread);
                 }
@@ -4662,61 +4561,38 @@ impl TanacodeApp {
 
     /// 押されたメンションのエージェントを、左の一覧で押したときと同じ道（`select_agent`）で開きます。
     fn open_mentioned(&mut self, key: &str) {
-        if let Some(index) = self
-            .core
-            .agent_index(key)
-            .filter(|&index| !self.core.agents[index].archived)
-        {
+        let public = self.snapshot();
+        let position = public.agents.iter().position(|agent| agent.key == key);
+        if let Some(index) = position.filter(|&index| !public.agents[index].archived) {
             self.show_view(View::Agent(index));
         }
     }
 
-    /// メンションの飛び先（エージェントの保存用 ID から）。消えた・アーカイブしたエージェントの会話は開けないので、
-    /// 押せません。
-    fn mention_link(&self, key: &str) -> Option<markdown::MentionLink> {
-        let agent = &self.core.agents[self.core.agent_index(key)?];
-        (!agent.archived).then(|| markdown::MentionLink {
-            agent: agent.key.clone(),
-            tip: self
-                .public
-                .l
-                .t("mention_open")
-                .replace("{name}", &agent.name),
-        })
-    }
-
     /// 投稿の本文の `@name` を押したときの飛び先。相手はメンションの記録から決め（`channel::mentioned_agent`）、
-    /// 記録と関わりのない名前だけ、そのチャンネルの今のメンバーから探します。`rest` は名前のすぐ後の字です。
+    /// 記録と関わりのない名前だけ、そのチャンネルの今のメンバーから探します。`rest` は名前のすぐ後の文です。
     fn post_mention(
         &self,
-        channel: usize,
+        public: &Public,
+        channel: &Channel,
         post: &Post,
         name: &str,
         rest: &str,
     ) -> Option<markdown::MentionLink> {
         let name_of = |key: &str| {
-            self.core
-                .agent_index(key)
-                .map(|index| self.core.agents[index].name.clone())
-                .or_else(|| {
-                    self.core
-                        .archived_agents
-                        .get(key)
-                        .map(|agent| agent.name.clone())
-                })
+            let agent = public.agent(key).map(|agent| agent.name.clone());
+            agent.or_else(|| Some(public.archived_agents.get(key)?.name.clone()))
         };
         // カードの投稿は、エージェントの名前を文に書いてもメンションに記録しない。頼んだときの名前（チャンネルマスターの
         // 記録では `label`）か今の名前なら、カードが持つ ID で決める（そのあと名前を変えても、頼んだエージェント）。
         if let Some(card) = &post.card
             && (card.label == name || name_of(&card.agent).as_deref() == Some(name))
         {
-            return self.mention_link(&card.agent);
+            return mention_link(public, &card.agent);
         }
-        let past_me = self.core.settings.other_user_names();
-        match channel::mentioned_agent(post, name, self.core.user_name(), &past_me, &name_of) {
-            channel::Mentioned::Agent(key) => self.mention_link(&key),
-            channel::Mentioned::Unrecorded => self
-                .member_links(channel)
+        let past_me = public.settings.other_user_names();
+        match channel::mentioned_agent(post, name, &public.settings.user_name, &past_me, &name_of) {
+            channel::Mentioned::Agent(key) => mention_link(public, &key),
+            channel::Mentioned::Unrecorded => member_links_in(public, channel)
                 .into_iter()
                 .find(|member| member.is(name, rest, post.created_at))
                 .map(|member| member.link),
@@ -4724,73 +4600,14 @@ impl TanacodeApp {
         }
     }
 
-    /// 投稿の本文のファイルのパスを探す所（書き手で決まる。`post_files`）。
-    fn post_place(&self, channel: usize, author: &Member) -> crate::post_files::Place {
-        let folder = self.core.channel_workspace(&self.core.channels[channel]);
-        let Member::Agent(key) = author else {
-            return crate::post_files::Place {
-                own: folder,
-                ..Default::default()
-            };
-        };
-        let (own, added) = match self.core.agent_index(key) {
-            Some(index) => {
-                let agent = &self.core.agents[index];
-                (agent.workspace.clone(), agent.added_folders.clone())
-            }
-            None => self
-                .core
-                .archived_agents
-                .get(key)
-                .map(|agent| agent.folders.clone())
-                .unwrap_or_default(),
-        };
-        crate::post_files::Place {
-            own,
-            added,
-            instead: folder,
-        }
-    }
-
-    /// 投稿の本文に渡す、パスが実在するかを答える口。
-    fn files_of_post(&self, channel: usize, post: &Post) -> crate::post_files::PostFiles<'_> {
-        crate::post_files::PostFiles::new(
-            &self.core.post_files,
-            self.post_place(channel, &post.author),
-            crate::post_files::Notes {
-                channel: self.public.l.t("post_file_instead"),
-                added: self.public.l.t("post_file_added"),
-            },
-        )
-    }
-
     /// チャンネルのメンバーの名前と飛び先（メンションの記録が無い所で、今の名前から探すのに使う。名前はチャンネルの中で
     /// 重なりません）。前に別のエージェントが名乗っていたと分かる名前は、今の人が加わったあとに書かれた文だけを今の人の
     /// ことにします（`MemberLink::since`）。分かるのは、前のエージェントが名簿（アーカイブした・消した）に残っているとき
     /// だけです。名前を変えたことは記録していないので、改名で空いた名前を継いだメンバーは見分けられません。
     fn member_links(&self, channel: usize) -> Vec<MemberLink> {
-        let home = &self.core.channels[channel].id;
-        self.core
-            .mention_candidates(channel)
-            .into_iter()
-            .filter_map(|(name, member)| {
-                let Member::Agent(key) = member else {
-                    return None;
-                };
-                let joined = self.core.agents[self.core.agent_index(&key)?].created_at;
-                let since = self
-                    .core
-                    .archived_agents
-                    .iter()
-                    .filter(|(other, agent)| {
-                        **other != key && agent.channel == *home && agent.name == name
-                    })
-                    .map(|(_, agent)| agent.left_at.max(joined))
-                    .max();
-                let link = self.mention_link(&key)?;
-                Some(MemberLink { name, link, since })
-            })
-            .collect()
+        let public = self.snapshot();
+        let channel = public.channels.get(channel);
+        channel.map_or_else(Vec::new, |channel| member_links_in(&public, channel))
     }
 
     /// エージェント `index` の 1 対 1 の会話の中のメンションの飛び先になる、同じチャンネルのほかのメンバー（名前と
@@ -4931,14 +4748,13 @@ impl TanacodeApp {
                 post,
             } => {
                 self.go_to(channel, root.clone());
-                if let View::Channel(index) = self.view()
-                    && self.core.channels[index].id == *channel
-                {
-                    self.scroll_to(index, post);
+                if self.open_channel() == Some(channel) {
+                    self.scroll_to(channel, post);
                 }
             }
             crate::inbox::Place::Agent(key) => {
-                if let Some(index) = self.core.agent_index(key) {
+                let public = self.snapshot();
+                if let Some(index) = public.agents.iter().position(|agent| agent.key == *key) {
                     self.show_view(View::Agent(index));
                 }
             }
@@ -4947,17 +4763,18 @@ impl TanacodeApp {
 
     /// エージェントの会話に届いた依頼の見出しを押した: 依頼した投稿のスレッドを開きます。返信なら、その返信まで送ります。
     fn open_requested_post(&mut self, channel: &str, post: &str) {
-        let Some(index) = self.core.channel_index(channel) else {
+        let public = self.snapshot();
+        let Some(held) = public.channel(channel) else {
             return;
         };
-        let Some(root) = self.core.channels[index].root_of(post) else {
+        let Some(root) = held.root_of(post) else {
             // 投稿が消えていたら、チャンネルだけを開く。
-            self.select_channel(index);
+            self.go_to_top(channel);
             return;
         };
         self.go_to(channel, Some(root.clone()));
         if post != root {
-            self.scroll_to(index, post);
+            self.scroll_to(channel, post);
         }
     }
 
@@ -5007,20 +4824,17 @@ impl TanacodeApp {
 
     /// 受信箱の行の場所（エージェントの会話か、投稿のあるチャンネルとスレッド）を、いま中央に出しているか。
     fn shows_place(&self, place: &crate::inbox::Place) -> bool {
-        match (place, self.view()) {
-            (crate::inbox::Place::Agent(key), View::Agent(index)) => {
-                self.core.agents[index].key == *key
-            }
-            (crate::inbox::Place::Post { channel, root, .. }, View::Channel(index)) => {
-                self.core.channels[index].id == *channel
+        match place {
+            crate::inbox::Place::Agent(key) => self.open_agent() == Some(key),
+            crate::inbox::Place::Post { channel, root, .. } => {
+                self.open_channel() == Some(channel)
                     && (root.is_none() || self.open_thread == *root)
             }
-            _ => false,
         }
     }
 
-    /// 開いているチャンネル（`index`）か、そのスレッドの中の投稿まで送ります（「ここから未読」の線へは送らない）。
-    fn scroll_to(&mut self, index: usize, post: &str) {
+    /// 開いているチャンネル（`channel`）か、そのスレッドの中の投稿まで送ります（「ここから未読」の線へは送らない）。
+    fn scroll_to(&mut self, channel: &str, post: &str) {
         for line in [&mut self.top_line, &mut self.thread_line]
             .into_iter()
             .flatten()
@@ -5029,7 +4843,7 @@ impl TanacodeApp {
         }
         self.scroll_to_post = Some(post.to_owned());
         // 窓より前の投稿なら、窓をその投稿の前まで広げてから送る（読み終えたフレームから、今の送る道で送る）。
-        if self.want_post(index, post).is_err() {
+        if self.want_post(channel, post).is_err() {
             self.scroll_to_post = None;
         }
     }
@@ -5045,7 +4859,7 @@ impl TanacodeApp {
     fn quote_action(
         &mut self,
         ui: &Ui,
-        index: usize,
+        channel: &Channel,
         root: Option<&str>,
         action: PostAction,
     ) -> Option<PostAction> {
@@ -5054,10 +4868,10 @@ impl TanacodeApp {
                 self.shield_click(ui);
                 let key = match root {
                     Some(root) => ComposerKey::Thread(root.to_owned()),
-                    None => ComposerKey::Channel(self.core.channels[index].id.clone()),
+                    None => ComposerKey::Channel(channel.id.clone()),
                 };
                 // 引用は 1 件だけ。書いた文と添付は残し、引用だけを入れ替える。投稿の中の字を選んでいれば、その所だけを引用する。
-                let part = self.core.channels[index]
+                let part = channel
                     .find_any(&post)
                     .and_then(|post| self.picked_in(PostColumn::of(root), &post));
                 self.quotes.insert(key.clone(), PostQuote { post, part });
@@ -5070,7 +4884,7 @@ impl TanacodeApp {
                     self.scroll_to_post = None;
                     self.scroll_to_root = true;
                 } else {
-                    self.scroll_to(index, &post);
+                    self.scroll_to(&channel.id, &post);
                 }
                 None
             }
@@ -5081,8 +4895,8 @@ impl TanacodeApp {
     /// チャンネルの入力欄に書いた物（文・添付・貼り付け・引用）を、引用した投稿のスレッドの入力欄へ移して開きます。
     /// スレッドに書きかけがあれば、消さずに後ろへ足します。書きかけに引用が付いていれば、予約の取り消しと同じく、
     /// そちらを残します（根への返信なのは、そのスレッドに出ることで分かる）。
-    fn quote_to_thread(&mut self, index: usize) {
-        let from = ComposerKey::Channel(self.core.channels[index].id.clone());
+    fn quote_to_thread(&mut self, channel: &str) {
+        let from = ComposerKey::Channel(channel.to_owned());
         let Some(quote) = self.quotes.get(&from).cloned() else {
             return;
         };
@@ -5133,10 +4947,12 @@ impl TanacodeApp {
     /// 人がチャンネルへ戻ったとき（左の一覧・⌃⌘↑↓・⌘K）。ほかの場所から戻ったなら、最後に開いていたスレッドも
     /// 開き直します。チャンネル直下の投稿へ移る道は、スレッドを開かない `select_channel` を使います。
     fn return_to_channel(&mut self, index: usize) {
-        let moved = self.view() != View::Channel(index);
+        let before = self.open_channel().map(str::to_owned);
         self.select_channel(index);
-        let id = self.core.channels[index].id.clone();
-        if !moved {
+        let Some(id) = self.open_channel().map(str::to_owned) else {
+            return;
+        };
+        if before.as_ref() == Some(&id) {
             return;
         }
         if let Some(root) = self.last_threads.get(&id).cloned() {
@@ -5152,44 +4968,53 @@ impl TanacodeApp {
     /// `select_channel` の中身。`moved` は、今まで見ていた所と違うチャンネルへ移るか。一覧の出し入れ（アーカイブと
     /// 「元に戻す」）のあとは、同じ位置に違うチャンネルが来るので、位置では決めず、呼ぶ側が渡します。
     fn show_channel(&mut self, index: usize, moved: bool) {
-        let unread = self.core.open_channel_top(index);
+        let public = self.snapshot();
+        let held = public.channels.get(index);
+        let unread = held.and_then(|held| held.first_unread(channel::ReadPlace::Top));
+        if let Some(held) = held {
+            self.request(Command::Channels(ChannelsCommand::PlaceOpened {
+                channel: held.id.clone(),
+                root: None,
+            }));
+        }
         self.enter_channel(index, moved, unread);
     }
 
     /// `show_channel` の画面側。`unread` は、移ったときの最初の未読の投稿（ID）。
     fn enter_channel(&mut self, index: usize, moved: bool, unread: Option<String>) {
+        let public = self.snapshot();
+        let Some(held) = public.channels.get(index) else {
+            self.set_view(View::Channel(index));
+            return;
+        };
         if moved {
             self.leave_thread();
+            self.range_asked = None;
             // 開いたときの最初の未読に線を引く（既読はこのあとの描画で進む）。
-            let channel = &self.core.channels[index];
-            self.top_line = UnreadLine::at(&channel.id, unread);
+            self.top_line = UnreadLine::at(&held.id, unread);
             // 戻ったときは、離れたときに見えていた一番上の投稿から位置を出す（離れている間に窓を縮めても、
             // 見ていた所に戻る。egui が覚えたピクセルの位置は、窓が変わると別の行になる）。「ここから未読」の線へ
             // 送るときと、一番下にいたときは、前と同じ動き。
             self.pin = self
                 .channel_tops
-                .get(&channel.id)
+                .get(&held.id)
                 .filter(|top| !top.bottom && self.top_line.is_none())
-                .map(|top| (channel.id.clone(), top.clone()));
-            self.user_scrolled.remove(&channel.id);
+                .map(|top| (held.id.clone(), top.clone()));
+            self.user_scrolled.remove(&held.id);
         }
         self.set_view(View::Channel(index));
-        // 移ったら、見ていないチャンネルの広げる待ちを外す（すぐに戻っても、外した待ちの答えは使わない）。
-        self.forget_unseen_wants();
+        self.request(Command::Channels(ChannelsCommand::ChannelShown {
+            channel: held.id.clone(),
+        }));
         // 見ていない間に遠い所を捨てて、戻る先の投稿が窓より前になった: 広げてから合わせる（広げている間は、合わせる
         // 投稿を外さない。`channel_view`）。広げられなければ（知らせた）、合わせずに開く。
-        if let Some((_, top)) = self
-            .pin
-            .clone()
-            .filter(|(id, _)| *id == self.core.channels[index].id)
-            && self.want_post(index, &top.post).is_err()
+        if let Some((_, top)) = self.pin.clone().filter(|(id, _)| *id == held.id)
+            && self.want_post(&held.id, &top.post).is_err()
         {
             self.pin = None;
         }
-        if let Some(master) = self.core.agent_index(&self.core.channels[index].master) {
-            // 作業台（文脈・エクスプローラー）はマスターの会話を見る。
-            self.read_conversation(master);
-            self.select(master);
+        if public.agent(&held.master).is_some() {
+            self.active = Some(held.master.clone());
         }
         self.nudge_channel_folder(index);
         self.sync_drafts();
@@ -5197,24 +5022,24 @@ impl TanacodeApp {
 
     /// 中央のチャンネルのスレッドを、チャンネルの列の右側に開きます。
     fn open_thread(&mut self, root: String) {
-        if let View::Channel(index) = self.view() {
+        if let Some(id) = self.open_channel().map(str::to_owned) {
             if self.open_thread.as_deref() != Some(root.as_str()) {
                 self.scroll_to_post = None;
                 self.scroll_to_root = false;
                 self.pending_thread_line = None;
                 // 根が窓より前なら、窓を根まで広げてから開く（読み終えるまでは、スレッドの枠に読み込み中を出す）。
-                // 未読の線は、広げたあとに決める（`window_widened`）。
-                match self.want_post(index, &root) {
+                // 未読の線は、広げたあとに決める（`ChannelsEffect::RangeChanged`）。
+                match self.want_post(&id, &root) {
                     Ok(false) => {
                         self.thread_line = None;
                         self.pending_thread_line = Some(root.clone());
                     }
                     Ok(true) => {
-                        let channel = &self.core.channels[index];
-                        self.thread_line = UnreadLine::at(
-                            &root,
-                            channel.first_unread(channel::ReadPlace::Thread(&root)),
-                        );
+                        let public = self.snapshot();
+                        let unread = public.channel(&id).and_then(|channel| {
+                            channel.first_unread(channel::ReadPlace::Thread(&root))
+                        });
+                        self.thread_line = UnreadLine::at(&root, unread);
                     }
                     // 窓を広げられなければ（知らせた）、開かない（見えないスレッドを開いたままにしない）。
                     Err(()) => return,
@@ -5222,10 +5047,10 @@ impl TanacodeApp {
                 // 別のスレッドを開いたら、前のスレッドの打ちかけの名前はやめる。
                 self.naming_thread = None;
             }
-            let id = self.core.channels[index].id.clone();
-            self.core.notices.retain(|notice| {
-                notice.channel != id || notice.root.as_deref() != Some(root.as_str())
-            });
+            self.request(Command::Channels(ChannelsCommand::PlaceOpened {
+                channel: id.clone(),
+                root: Some(root.clone()),
+            }));
             self.last_threads.insert(id, root.clone());
         }
         self.open_thread = Some(root);
@@ -5233,8 +5058,10 @@ impl TanacodeApp {
     }
 
     /// 知らせを押した: その場所（チャンネルか、スレッド）へ移ります。
-    fn open_notice(&mut self, notice: usize) {
-        let notice = self.core.notices.remove(notice);
+    fn follow_notice(&mut self, notice: MentionNotice) {
+        self.request(Command::Channels(ChannelsCommand::DropNotice {
+            id: notice.id,
+        }));
         match (notice.kind, notice.post) {
             // 後で見るの知らせは、その投稿まで送る（受信箱の行を押したときと同じ）。
             (crate::notice::NotificationKind::Reminder, Some(post)) => {
@@ -5250,10 +5077,9 @@ impl TanacodeApp {
 
     /// チャンネル（`root` があればそのスレッド）を開きます。チャンネルが無くなっていたら何もしません。
     fn go_to(&mut self, channel: &str, root: Option<String>) {
-        let Some(index) = self.core.channels.iter().position(|c| c.id == channel) else {
+        if !self.go_to_top(channel) {
             return;
-        };
-        self.select_channel(index);
+        }
         if let Some(root) = root {
             self.open_thread(root);
         }
@@ -5290,43 +5116,12 @@ impl TanacodeApp {
     }
 
     /// 人として、中央のチャンネル（`thread` なら開いているスレッド）に、入力欄の文と添えた画像を投稿します。
-    /// 画像は先に置き場に写し、写せなかったら知らせて、入力欄と添付をそのまま残します（黙って画像を落とさない）。
-    fn post(&mut self, thread: bool, now: f64) {
-        let Some((index, parent, key)) = self.post_target(thread) else {
+    fn publish_input(&mut self, thread: bool) {
+        let Some((key, post)) = self.take_written(thread) else {
             return;
         };
-        if self.waits_for_copies(&key) {
-            return;
-        }
-        let body = self.post_input(thread).trim().to_owned();
-        let text = self.with_pastes(&key, &body);
-        let images = self.attachments.get(&key).cloned().unwrap_or_default();
-        if text.is_empty() && images.is_empty() {
-            return;
-        }
-        let Some(placed) = self.place_attachments("post", &images) else {
-            return;
-        };
-        let quote = self.quotes.get(&key).cloned();
-        let parts = self.split_input(&key, &text, &[]);
-        self.post_input(thread).clear();
-        self.clear_attachments(&key);
-        // 送った場所の下書きは、移る先に関係なくすぐ消す（落ちても二重に送らない）。
-        self.sent_draft(&key);
         self.own_post = Some(key);
-        self.publish_with_images(
-            index,
-            Member::User,
-            NewPost {
-                text,
-                parts,
-                parent,
-                images: PostImages::Saved(placed.names),
-                files: Vec::new(),
-                quote,
-            },
-            now,
-        );
+        self.request(Command::Channels(ChannelsCommand::Publish(Box::new(post))));
     }
 
     /// 人が `key` の場所にいま投稿したか（1 度だけ真）。
@@ -5360,16 +5155,13 @@ impl TanacodeApp {
     }
 
     /// 投稿の入力欄の行き先（チャンネルの位置・スレッドの根・下書きの持ち主）。
-    fn post_target(&self, thread: bool) -> Option<(usize, Option<String>, ComposerKey)> {
-        let View::Channel(index) = self.view() else {
-            return None;
-        };
+    fn post_target(&self, thread: bool) -> Option<(String, Option<String>, ComposerKey)> {
+        let channel = self.open_channel()?.to_owned();
         if thread {
             let root = self.open_thread.clone()?;
-            Some((index, Some(root.clone()), ComposerKey::Thread(root)))
+            Some((channel, Some(root.clone()), ComposerKey::Thread(root)))
         } else {
-            let id = self.core.channels[index].id.clone();
-            Some((index, None, ComposerKey::Channel(id)))
+            Some((channel.clone(), None, ComposerKey::Channel(channel)))
         }
     }
 
@@ -5382,200 +5174,18 @@ impl TanacodeApp {
     }
 
     /// 入力欄の文と添えた画像を、`at`（UNIX 秒）に人の名前で投稿するよう予約します。
-    /// 画像は今のうちに置き場（`post_images/`）に写し、予約には名前だけを持たせます（再起動しても残る）。
-    fn schedule_post(&mut self, thread: bool, at: u64) {
-        let Some((index, parent, key)) = self.post_target(thread) else {
-            return;
-        };
-        if self.waits_for_copies(&key) {
-            return;
-        }
-        let body = self.post_input(thread).trim().to_owned();
-        let text = self.with_pastes(&key, &body);
-        let images = self.attachments.get(&key).cloned().unwrap_or_default();
-        if text.is_empty() && images.is_empty() {
-            return;
-        }
-        let now = store::now_secs();
-        if at <= now {
+    fn schedule_written(&mut self, thread: bool, at: u64) {
+        if at <= store::now_secs() {
             self.notify_error(self.public.l.t("schedule_past"));
             return;
         }
-        let Some(placed) = self.place_attachments("scheduled", &images) else {
+        let Some((_, post)) = self.take_written(thread) else {
             return;
         };
-        let channel = self.core.channels[index].id.clone();
-        let quote = self.quotes.get(&key).cloned();
-        let parts = self.split_input(&key, &text, &[]);
-        match self.core.scheduled.add_post_quoting(
-            &channel,
-            parent.as_deref(),
-            (&text, &placed.names, quote),
+        self.request(Command::Channels(ChannelsCommand::SchedulePost {
+            post: Box::new(post),
             at,
-            now,
-        ) {
-            Ok(post) => {
-                self.core.scheduled.set_post_parts(&post.id, &parts);
-                self.post_input(thread).clear();
-                self.clear_attachments(&key);
-                self.sent_draft(&key);
-                let text = self
-                    .public
-                    .l
-                    .t("schedule_post_added")
-                    .replace("{time}", &post_clock(at, now));
-                self.notify_ok(text);
-            }
-            Err(_) => {
-                self.core.take_back(&placed);
-                self.notify_error(self.public.l.t("schedule_past"));
-            }
-        }
-    }
-
-    /// チャンネル（`parent` があればそのスレッド）に投稿し、メンションした相手にだけ届けます。
-    /// セッションには見出し付きで会話に書き込んで依頼を始め、人には未読の印と知らせを出します。
-    /// メンションの無い投稿は、だれにも届かないメモとして残ります。ただし人の投稿は、スレッドの中なら、そのスレッドで
-    /// 一度でもメンションされたエージェントに届け（`thread_followers`）、「メンション以外にも反応する」チャンネルなら
-    /// チャンネルマスターにも届けます（`unmentioned_listener`）。エージェントのメンションの無い投稿は、どちらにも届けません。
-    /// 投稿の ID とメンションした相手を返します。
-    /// 画像の無い投稿（テストで使う）。
-    #[cfg(test)]
-    fn publish(
-        &mut self,
-        index: usize,
-        author: Member,
-        text: String,
-        parent: Option<String>,
-        now: f64,
-    ) -> (String, Vec<Member>) {
-        self.publish_with_images(
-            index,
-            author,
-            NewPost {
-                parts: UserText::own(&text),
-                text,
-                parent,
-                images: PostImages::New(Vec::new()),
-                files: Vec::new(),
-                quote: None,
-            },
-            now,
-        )
-    }
-
-    /// 投稿 `post` をエージェント `target` にもう一度届けるときの、元と同じ届ける理由。
-    fn reason_of(&self, index: usize, post: &Post, target: usize) -> DeliveryReason {
-        let unmentioned = |thread| DeliveryReason::Unmentioned {
-            posts: vec![post.id.clone()],
-            included: vec![post.id.clone()],
-            thread,
-        };
-        let mut earlier = post
-            .parent
-            .as_deref()
-            .map(|root| self.core.channels[index].thread_any(root))
-            .unwrap_or_default();
-        if let Some(at) = earlier.iter().position(|other| other.id == post.id) {
-            earlier.truncate(at);
-        }
-        match self
-            .core
-            .thread_followers(index, &post.author, &post.mentions, &earlier)
-        {
-            Followers::Direct(agents) if agents.contains(&target) => DeliveryReason::Mention,
-            Followers::Shared(agents) if agents.contains(&target) => unmentioned(true),
-            _ if self
-                .core
-                .unmentioned_listener(index, &post.author, &post.mentions)
-                == Some(target) =>
-            {
-                unmentioned(false)
-            }
-            _ => DeliveryReason::Mention,
-        }
-    }
-
-    /// エラーで停止した作業を、同じ投稿からもう一度依頼します。届いたら投稿の下の「エラーで停止しました」を消し、
-    /// 始められなければ残して理由を添えます。
-    fn ask_again(&mut self, index: usize, post: &str, agent: &str, now: f64) {
-        let Some(target) = self
-            .core
-            .agent_index(agent)
-            .filter(|&target| !self.core.agents[target].archived)
-        else {
-            return;
-        };
-        let marked = self.change_post(index, post, |post| {
-            let marked = post.quiet.iter().any(|mark| mark.agent == agent);
-            ((marked && !post.deleted()).then(|| post.clone()), false)
-        });
-        let Ok(Some(Some(post))) = marked else {
-            return;
-        };
-        let reason = self.reason_of(index, &post, target);
-        let header = self
-            .public
-            .l
-            .t(match &reason {
-                DeliveryReason::Unmentioned { .. } => "unmentioned_header",
-                _ => "mention_header",
-            })
-            .replace(
-                "{place}",
-                &self.core.place_of(index, post.parent.as_deref()),
-            )
-            .replace("{from}", &self.core.member_name(&post.author));
-        let head = format!("[{header}]\n");
-        let prompt = self.core.mention_prompt(
-            index,
-            &post.id,
-            post.parent.as_deref(),
-            &post.text,
-            (&post.images, &post.files),
-        );
-        let quotes = post
-            .quote
-            .iter()
-            .map(|quote| {
-                crate::handover::Quoted::new(quote.post.clone(), post.parent.is_some(), head.len())
-                    .of_part(quote.part)
-            })
-            .collect();
-        // スレッドのここまでの投稿は、前に依頼したときに会話へ入っているので添えない。
-        let delivery = Delivery {
-            header,
-            text: post.text.clone(),
-            // 投稿は、人が打った文と引用の分け方を持たない。人の文としては判定に見せない。
-            parts: UserText::Unknown,
-            prompt: format!("{head}{prompt}"),
-            channel: self.core.channels[index].id.clone(),
-            post: post.id.clone(),
-            images: post.images.clone(),
-            after_update: false,
-            grant: None,
-            skill: None,
-            typed_shown: false,
-            mcp_prompt: None,
-            mcp_resources: Vec::new(),
-            read_posts: vec![post.id.clone()],
-            quotes,
-            reason,
-        };
-        let spot = (post.id.clone(), agent.to_owned());
-        if let Some(refusal) = self.deliver(target, delivery, now) {
-            self.core.ask_refusals.insert(spot, refusal);
-            return;
-        }
-        self.core.ask_refusals.remove(&spot);
-        let cleared = self.change_post(index, &post.id, |post| {
-            let count = post.quiet.len();
-            post.quiet.retain(|mark| mark.agent != agent);
-            ((), post.quiet.len() != count)
-        });
-        if matches!(cleared, Ok(Some(()))) {
-            self.save_channel(index);
-        }
+        }));
     }
 
     /// ユーザーがいま見ているチャンネルと、開いているスレッド。ほかのアプリを使っている間と、チャンネル以外を
@@ -6429,6 +6039,7 @@ impl TanacodeApp {
             focused,
             bottom: self.read_bottom.clone(),
             open: self.open_conversations(),
+            ranges: self.shown_ranges(),
             close: close.then(|| self.editor.unsaved()),
         };
         let stepped = self.on_core(|core| core.step(screen, store::now_secs()));
@@ -6449,7 +6060,7 @@ impl TanacodeApp {
     fn finish_screen_jobs(&mut self, now: f64) {
         self.sync_remote_notices();
         self.refresh_pr_link(now);
-        self.finish_window_jobs();
+        self.forget_pending_line();
         self.refresh_system_stats();
         while let Ok(target) = self.notice_clicks.1.try_recv() {
             match target {
@@ -6457,6 +6068,7 @@ impl TanacodeApp {
                     self.core
                         .notices
                         .retain(|notice| notice.channel != channel || notice.root != root);
+                    self.update_public();
                     self.go_to(&channel, root);
                 }
                 NoticeTarget::Remote => self.open_settings(SettingsPage::Remote),
@@ -6705,9 +6317,8 @@ impl TanacodeApp {
         }
         // 初めての起動ではエージェントがまだ 1 つも無い。
         let Some(folder) = self
-            .core
-            .agents
-            .get(self.current())
+            .current_agent()
+            .and_then(|key| self.public.agent(key))
             .and_then(|agent| agent.workspace.clone())
         else {
             return;
@@ -8579,31 +8190,35 @@ impl TanacodeApp {
     fn channel_view(&mut self, ui: &mut Ui, index: usize, now: f64) {
         // 落とした画像は、落とした列の入力欄が受け取る（スレッドを開いているときは、その右の列を除いた所）。
         let drop_area = ui.max_rect();
-        let channel = &self.core.channels[index];
+        let public = self.snapshot();
+        let Some(channel) = self.open_channel().and_then(|id| public.channel(id)) else {
+            return;
+        };
+        let channel = Arc::clone(channel);
         let title = channel.name.clone();
         let mut people = vec![Member::User];
         people.extend(channel.members.iter().map(|key| Member::Agent(key.clone())));
         let names: Vec<String> = people
             .iter()
-            .map(|member| format!("@{}", self.core.member_name(member)))
+            .map(|member| format!("@{}", public.member_name(member)))
             .collect();
-        let members_label = self.public.l.tn("members_count", people.len());
-        let archive = self.public.l.t("archive");
+        let members_label = public.l.tn("members_count", people.len());
+        let archive = public.l.t("archive");
         // 空のチャンネルの「エージェントを追加」と見分けられるよう、読み上げにはチャンネルの名前を入れる。
         let invite = self
             .public
             .l
             .t("add_agents_title")
             .replace("{name}", &channel.name);
-        let invite_short = self.public.l.t("invite_short");
+        let invite_short = public.l.t("invite_short");
         let mut archive_clicked = false;
         let mut invite_clicked = false;
         let mut members_clicked = false;
         // 予約した投稿（チャンネルとスレッドの全部）。見出しのボタンに数を出し、押すと一覧のポップオーバーを開く。
-        let scheduled = self.core.channel_scheduled_posts(index, None);
+        let scheduled = public.scheduled_posts(&channel, None);
         // 読み上げとツールチップには数も入れる（「予約した投稿 2」）。
         let scheduled_label = match scheduled.len() {
-            0 => self.public.l.t("schedule_posts_title"),
+            0 => public.l.t("schedule_posts_title"),
             count => self
                 .public
                 .l
@@ -8710,12 +8325,12 @@ impl TanacodeApp {
         if let Some(response) = &scheduled_button {
             overlay::popover(response, overlay::POPOVER_MAX_WIDTH, |ui| {
                 if scheduled.is_empty() {
-                    let title = self.public.l.t("schedule_posts_empty");
+                    let title = public.l.t("schedule_posts_empty");
                     status_ui::EmptyState::new(Icon::Schedule, &title)
                         .place(status_ui::EmptyPlace::Section)
                         .show(ui);
                 } else {
-                    self.scheduled_posts_box(ui, index, &scheduled, true);
+                    self.scheduled_posts_box(ui, &channel, &scheduled, true);
                 }
             });
         }
@@ -8726,31 +8341,32 @@ impl TanacodeApp {
             .show_separator_line(false)
             .frame(input_frame())
             .show(ui, |ui| {
-                self.post_composer(ui, index, None, (drop_area, column), now)
+                self.post_composer(ui, &channel, None, (drop_area, column), now)
             });
         let own_post =
-            self.take_own_post(&ComposerKey::Channel(self.core.channels[index].id.clone()));
+            self.take_own_post(&ComposerKey::Channel(channel.id.clone()));
         #[cfg(test)]
         let scroll_to = self.channel_scroll_to.take();
         let mut action = None;
         let editing = self.editing_post.clone();
-        let all_stamps = self.core.stamps();
+        let all_stamps = public.stamps();
         let paint_stamp = |ui: &Ui, rect: Rect, stamp: &Stamp| self.paint_stamp(ui, rect, stamp);
         let avatar = |ui: &Ui, rect: Rect, member: &Member| self.paint_avatar(ui, rect, member);
-        let name_of = |member: &Member| self.core.member_name(member);
-        let post_image = |ui: &Ui, item: &Attached| self.post_image(ui, item);
-        let attached = |item: &Attached| self.core.shown(item);
+        let name_of = |member: &Member| public.member_name(member);
+        let post_image = |ui: &Ui, item: &Attached| self.post_image(&public, ui, item);
+        let attached = |item: &Attached| public.attached(item);
         let card = |ui: &mut Ui, post: &Post| self.card_view(ui, post);
-        let master = self.core.channels[index].master.clone();
-        let tag = |member: &Member| self.author_tag(member, &master);
-        let past_me = self.core.settings.other_user_names();
+                let tag = |member: &Member| self.author_tag(&public, member, &channel.master);
+        let past_me = public.settings.other_user_names();
         let mention =
-            |post: &Post, name: &str, rest: &str| self.post_mention(index, post, name, rest);
-        let files = |post: &Post| self.files_of_post(index, post);
+            |post: &Post, name: &str, rest: &str| {
+            self.post_mention(&public, &channel, post, name, rest)
+        };
+        let files = |post: &Post| files_of_post(&public, &channel, post);
         let seconds = store::now_secs();
         let quote = |post: &Post| {
             let quote = post.quote.as_ref()?;
-            Some(self.core.quote_view(index, quote, seconds))
+            Some(public.quote_view(&channel, quote, seconds))
         };
         let flash = self.flash_at(now);
         if flash.is_some() {
@@ -8761,7 +8377,7 @@ impl TanacodeApp {
             picked: &|post| self.picked_in(PostColumn::Channel, post).is_some(),
             quote: &quote,
             flash,
-            l: &self.public.l,
+            l: &public.l,
             stamps: &all_stamps,
             paint_stamp: &paint_stamp,
             avatar: &avatar,
@@ -8771,12 +8387,12 @@ impl TanacodeApp {
             now: store::now_secs(),
             editing: editing.as_deref(),
             card: &card,
-            me: self.core.user_name(),
+            me: &public.settings.user_name,
             past_me: &past_me,
             mention: &mention,
             files: &files,
             tag: &tag,
-            saved: &self.core.saved,
+            saved: &public.lists.saved,
         };
         let mut open_add = false;
         let mut top_bottom = None;
@@ -8794,12 +8410,11 @@ impl TanacodeApp {
         let mut user_scroll = false;
         let mut top_row: Option<TopRow> = None;
         let mut pin_seen = false;
-        let line_label = self.public.l.t("unread_line");
-        let scroll_line = UnreadLine::pending(&self.top_line, &self.core.channels[index].id);
+        let line_label = public.l.t("unread_line");
+        let scroll_line = UnreadLine::pending(&self.top_line, &channel.id);
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BG_PANEL))
             .show(ui, |ui| {
-                let channel = &self.core.channels[index];
                 let mut latest = JumpToLatest::new(ui, ("channel_posts", &channel.id));
                 if own_post {
                     latest.unpark(ui);
@@ -8861,14 +8476,14 @@ impl TanacodeApp {
                             ui.spacing_mut().item_spacing = Vec2::ZERO;
                             // 窓が空かではなく、チャンネル全体に投稿が無いか。
                             if channel.posts.total() == 0 {
-                                let title = self.public.l.t("channel_empty_title");
+                                let title = public.l.t("channel_empty_title");
                                 // メンション以外にも反応するチャンネルでは、メンションの無い投稿もマスターに届く。
-                                let body = self.public.l.t(if channel.master_hears_all {
+                                let body = public.l.t(if channel.master_hears_all {
                                     "channel_empty_heard"
                                 } else {
                                     "channel_empty"
                                 });
-                                let add = self.public.l.t("invite");
+                                let add = public.l.t("invite");
                                 open_add |= status_ui::EmptyState::new(Icon::Chat, &title)
                                     .body(&body)
                                     .action(Icon::Add, &add, ButtonTone::Normal)
@@ -8877,7 +8492,7 @@ impl TanacodeApp {
                             }
                             // チャンネルの始まりの出来事は、いちばん古い投稿まで手元にあるときだけ一番上に描く。
                             if channel.posts.first() == 0 {
-                                self.channel_start_event(ui, channel);
+                                self.channel_start_event(&public, ui, &channel);
                             } else {
                                 // 窓より前の空け場所（窓より前の直下の行の数 × 測った行の平均の高さの見積もり）。
                                 // つまみは、窓より前も含めたチャンネル全体の中の位置と大きさを出す。空け場所が
@@ -8946,9 +8561,9 @@ impl TanacodeApp {
                                 {
                                     spacer_seen = true;
                                 }
-                                if self.core.window.widening(&channel.id) {
+                                if public.widening(&channel.id) {
                                     // 窓より前を読んでいる間は、窓の頭に読み込み中の行を出す。
-                                    status_ui::loading(ui, &self.public.l.t("posts_loading"));
+                                    status_ui::loading(ui, &public.l.t("posts_loading"));
                                 }
                             }
                             let counts = channel.counts();
@@ -8978,7 +8593,7 @@ impl TanacodeApp {
                             );
                             // 窓の頭の行は、窓より前で直下に出る最後の投稿と比べて決める（全部を持っている
                             // ときと同じ日付の区切り・まとめ）。
-                            let mut previous: Option<&Post> = head_context(channel, &counts);
+                            let mut previous: Option<&Post> = head_context(&channel, &counts);
                             // 前の投稿にスレッドが付いていたか。
                             let mut previous_thread = previous.is_some_and(|post| {
                                 counts.thread(&post.id).is_some_and(|fold| fold.count > 0)
@@ -9004,13 +8619,13 @@ impl TanacodeApp {
                                 let editing = view.editing == Some(post.id.as_str());
                                 let key = post_row_key(
                                     post,
-                                    &self.core.work_ends(post),
+                                    &public.work_ends(post),
                                     (new_day, line, continued),
                                     fold.map(|fold| {
-                                        let name = self.core.thread_names.get(&post.id);
+                                        let name = public.thread_names.get(&post.id);
                                         (fold, counts.thread_unread(&post.id), name)
                                     }),
-                                    &self.core.translations,
+                                    &public.translations,
                                     editing,
                                 );
                                 // 送る先（受信箱から押した投稿・「ここから未読」の線）と、直している最中の行
@@ -9022,7 +8637,7 @@ impl TanacodeApp {
                                         conversation::day_divider(
                                             ui,
                                             &conversation::date_label(
-                                                &self.public.l,
+                                                &public.l,
                                                 post.created_at,
                                                 view.now,
                                             ),
@@ -9031,8 +8646,7 @@ impl TanacodeApp {
                                     let line_rect =
                                         line.then(|| conversation::unread_divider(ui, &line_label));
                                     let thread = ThreadSummary {
-                                        name: self
-                                            .core
+                                        name: public
                                             .thread_names
                                             .get(&post.id)
                                             .map(str::to_owned),
@@ -9040,8 +8654,8 @@ impl TanacodeApp {
                                     };
                                     let row = PostRow {
                                         post,
-                                        author: self.core.member_name(&post.author),
-                                        quiet: self.core.work_ends(post),
+                                        author: public.member_name(&post.author),
+                                        quiet: public.work_ends(post),
                                         continued,
                                         thread: Some(thread),
                                     };
@@ -9050,7 +8664,7 @@ impl TanacodeApp {
                                         ui,
                                         &view,
                                         &row,
-                                        &self.core.translations,
+                                        &public.translations,
                                     );
                                     (line_rect, posted_rect(ui, top), chosen)
                                 });
@@ -9108,38 +8722,24 @@ impl TanacodeApp {
                             // 上の行の高さを測り終えるまでは、送る先の位置がまだ動くので、送り直す。
                             rows_settled = rows.settled();
                             rows.end(ui);
-                            self.channel_end_events(ui, channel);
+                            self.channel_end_events(&public, ui, &channel);
                         });
                     latest.scroll_if_asked(ui);
                 });
-                let count = channel_latest_count(channel);
+                let count = channel_latest_count(&channel);
                 arrived = latest.arrived(ui, &output);
                 let shown = latest.show(ui, &output, count, |n| {
-                    jump_to_latest_label(&self.public.l, n)
+                    jump_to_latest_label(&public.l, n)
                 });
                 // 合わせる投稿をまだ描けていない（窓を広げて待っている）間は、一番下に見えても一番下としない
                 // （既読を進めない。戻る先へ合わせる前の、仮の位置なので）。
                 let waiting_pin = repin.is_some() && !pin_seen;
                 top_bottom = Some((channel.id.clone(), shown.at_bottom && !waiting_pin));
             });
-        if let Some((id, bottom)) = &top_bottom {
-            // 読み足して広がったチャンネルで、一番下に戻った: 遠い所を捨てられるか見る（戻ったフレームだけ）。
-            let was_bottom = self
-                .read_bottom
-                .top
-                .as_ref()
-                .is_some_and(|(was, at)| was == id && *at);
-            // 頼み直してよい時刻を待っている間は見ない（時刻に `collect_trims` が見る）。
-            if *bottom
-                && !was_bottom
-                && self.core.widened.contains(id)
-                && !self.core.trim_retry.contains_key(id)
-            {
-                self.core.trim_wanted.insert(id.clone());
-            }
+        if top_bottom.is_some() {
             self.read_bottom.top = top_bottom;
         }
-        let channel_id = self.core.channels[index].id.clone();
+        let channel_id = channel.id.clone();
         if let Some(spacer) = spacer_height {
             self.spacer_heights.insert(channel_id.clone(), spacer);
         }
@@ -9148,7 +8748,8 @@ impl TanacodeApp {
         // 利用者のスクロールは、この一覧の上でのホイール・つまみか、キーボードのスクロールのキーだけ（ほかの枠の
         // スクロールでは外さない）。
         // 合わせる投稿が窓より前で、窓を広げている間は外さない（戻ったチャンネルの遠い所を捨てていた）。
-        let pin_coming = !pin_seen && self.core.window.widening(&channel_id);
+        let pin_coming = !pin_seen
+            && (public.widening(&channel_id) || self.range_asked.as_ref() == Some(&channel_id));
         if self.pin.as_ref().is_some_and(|(id, _)| *id == channel_id)
             && (user_scroll || (!pin_seen && !pin_coming) || (pin_seen && rows_settled))
         {
@@ -9183,14 +8784,16 @@ impl TanacodeApp {
             // 入るので、そのままの位置で動かない。
             None if self.pin.is_none()
                 && view_settled
-                && self.core.channels[index].posts.first() > 0 =>
+                && channel.posts.first() > 0 =>
             {
                 self.channel_tops.remove(&channel_id);
             }
             _ => {}
         }
         if spacer_seen {
-            self.widen_for_spacer(index);
+            self.request(Command::Channels(ChannelsCommand::WidenAbove {
+                channel: channel.id.clone(),
+            }));
         }
         // 送る先の上の行の高さを測り終えるまでは、次のフレームでも送り直す（見積もりの高さが測った高さに
         // 置き換わると、送る先の位置が動くため）。
@@ -9204,16 +8807,16 @@ impl TanacodeApp {
         {
             line.scroll = false;
         }
-        match action.and_then(|action| self.quote_action(ui, index, None, action)) {
+        match action.and_then(|action| self.quote_action(ui, &channel, None, action)) {
             Some(PostAction::OpenThread(root)) => {
                 self.open_thread(root);
                 self.focus_shown_composer();
             }
-            Some(action) => self.post_action(index, action, now),
+            Some(action) => self.act_on_post(&channel.id, action),
             None => {}
         }
         if members_clicked {
-            self.members_open = Some(self.core.channels[index].id.clone());
+            self.members_open = Some(channel.id.clone());
         }
         if invite_clicked || open_add {
             self.open_add_agents(index);
@@ -9226,20 +8829,24 @@ impl TanacodeApp {
     /// スレッドのタブ: 見出し、根の投稿と返信、返信の入力欄。
     fn thread_view(&mut self, ui: &mut Ui, index: usize, root: &str, now: f64) {
         let drop_area = ui.max_rect();
-        let close = self.public.l.t("close_thread");
+        let public = self.snapshot();
+        let Some(channel) = public.channels.get(index).map(Arc::clone) else {
+            return;
+        };
+        let close = public.l.t("close_thread");
         // 名前が付いていれば、題は名前（無ければ「スレッド」）。
-        let named = self.core.thread_names.get(root).map(str::to_owned);
+        let named = public.thread_names.get(root).map(str::to_owned);
         let title = named
             .clone()
-            .unwrap_or_else(|| self.public.l.t("tab_thread"));
-        let note = format!("#{}", self.core.channels[index].name);
+            .unwrap_or_else(|| public.l.t("tab_thread"));
+        let note = format!("#{}", channel.name);
         let edit = self
             .public
             .l
             .t(conversation::thread_name_key(named.is_some()));
-        let hint = self.public.l.t("thread_name_hint");
-        let done = self.public.l.t("rename_done");
-        let cancel = self.public.l.t("thread_name_cancel");
+        let hint = public.l.t("thread_name_hint");
+        let done = public.l.t("rename_done");
+        let cancel = public.l.t("thread_name_cancel");
         // 名前を付けている最中なら、題の所を欄にする（スレッドから離れる道は `leave_thread` が打ちかけを捨てる。
         // ここでも根を比べ、打った名前をほかのスレッドに付けない）。
         let mut naming = self
@@ -9288,7 +8895,7 @@ impl TanacodeApp {
                             );
                             if let Some(chosen) = conversation::thread_name_menu(
                                 &area,
-                                &self.public.l,
+                                &public.l,
                                 root,
                                 named.is_some(),
                             ) {
@@ -9298,19 +8905,21 @@ impl TanacodeApp {
                     });
                 });
             });
-        // 決めたら保存し、保存できなければ、打った文を残して欄を開いたままにする（もう一度決められるように）。
-        let finished = match &finish {
-            Some(Some(name)) => self.name_thread(index, root, name),
-            Some(None) => true,
-            None => false,
-        };
-        self.naming_thread = naming.filter(|_| !finished).map(|naming| ThreadNaming {
-            // 保存できずに残すときは、欄にフォーカスを戻す。
-            focused: naming.focused && finish.is_none(),
-            ..naming
-        });
+        // 決めたら保存を頼み、保存できたと分かるまで欄を残す（`ChannelsEffect::ThreadNamed`）。保存できなければ、打った文の
+        // まま、もう一度決められる。
+        self.naming_thread = naming.filter(|_| !matches!(finish, Some(None)));
+        if let Some(Some(name)) = finish
+            && let Some(naming) = self.naming_thread.as_mut().filter(|naming| !naming.saving)
+        {
+            naming.saving = true;
+            self.request(Command::Channels(ChannelsCommand::NameThread {
+                channel: channel.id.clone(),
+                root: root.to_owned(),
+                name,
+            }));
+        }
         if let Some(chosen) = name_action {
-            self.post_action(index, chosen, now);
+            self.act_on_post(&channel.id, chosen);
         }
         let column = ui.available_height();
         egui::Panel::bottom("thread_input")
@@ -9319,29 +8928,30 @@ impl TanacodeApp {
             .show_separator_line(false)
             .frame(input_frame())
             .show(ui, |ui| {
-                self.post_composer(ui, index, Some(root), (drop_area, column), now)
+                self.post_composer(ui, &channel, Some(root), (drop_area, column), now)
             });
         self.thread_cards(ui, index, root);
         let own_post = self.take_own_post(&ComposerKey::Thread(root.to_owned()));
         let mut action = None;
         let editing = self.editing_post.clone();
-        let all_stamps = self.core.stamps();
+        let all_stamps = public.stamps();
         let paint_stamp = |ui: &Ui, rect: Rect, stamp: &Stamp| self.paint_stamp(ui, rect, stamp);
         let avatar = |ui: &Ui, rect: Rect, member: &Member| self.paint_avatar(ui, rect, member);
-        let name_of = |member: &Member| self.core.member_name(member);
-        let post_image = |ui: &Ui, item: &Attached| self.post_image(ui, item);
-        let attached = |item: &Attached| self.core.shown(item);
+        let name_of = |member: &Member| public.member_name(member);
+        let post_image = |ui: &Ui, item: &Attached| self.post_image(&public, ui, item);
+        let attached = |item: &Attached| public.attached(item);
         let card = |ui: &mut Ui, post: &Post| self.card_view(ui, post);
-        let master = self.core.channels[index].master.clone();
-        let tag = |member: &Member| self.author_tag(member, &master);
-        let past_me = self.core.settings.other_user_names();
+                let tag = |member: &Member| self.author_tag(&public, member, &channel.master);
+        let past_me = public.settings.other_user_names();
         let mention =
-            |post: &Post, name: &str, rest: &str| self.post_mention(index, post, name, rest);
-        let files = |post: &Post| self.files_of_post(index, post);
+            |post: &Post, name: &str, rest: &str| {
+            self.post_mention(&public, &channel, post, name, rest)
+        };
+        let files = |post: &Post| files_of_post(&public, &channel, post);
         let seconds = store::now_secs();
         let quote = |post: &Post| {
             let quote = post.quote.as_ref()?;
-            Some(self.core.quote_view(index, quote, seconds))
+            Some(public.quote_view(&channel, quote, seconds))
         };
         let flash = self.flash_at(now);
         if flash.is_some() {
@@ -9352,7 +8962,7 @@ impl TanacodeApp {
             picked: &|post| self.picked_in(PostColumn::Thread, post).is_some(),
             quote: &quote,
             flash,
-            l: &self.public.l,
+            l: &public.l,
             stamps: &all_stamps,
             paint_stamp: &paint_stamp,
             avatar: &avatar,
@@ -9362,12 +8972,12 @@ impl TanacodeApp {
             now: store::now_secs(),
             editing: editing.as_deref(),
             card: &card,
-            me: self.core.user_name(),
+            me: &public.settings.user_name,
             past_me: &past_me,
             mention: &mention,
             files: &files,
             tag: &tag,
-            saved: &self.core.saved,
+            saved: &public.lists.saved,
         };
         let mut thread_bottom = None;
         let mut post_scrolled = false;
@@ -9375,12 +8985,11 @@ impl TanacodeApp {
         let mut arrived = true;
         let mut root_scrolled = false;
         let mut rows_settled = true;
-        let line_label = self.public.l.t("unread_line");
+        let line_label = public.l.t("unread_line");
         let scroll_line = UnreadLine::pending(&self.thread_line, root);
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BG_PANEL))
             .show(ui, |ui| {
-                let channel = &self.core.channels[index];
                 let mut latest = JumpToLatest::new(ui, ("thread_posts", root));
                 if own_post {
                     latest.unpark(ui);
@@ -9400,8 +9009,8 @@ impl TanacodeApp {
                                 if let Some(post) = channel.find(root) {
                                     let row = PostRow {
                                         post,
-                                        author: self.core.member_name(&post.author),
-                                        quiet: self.core.work_ends(post),
+                                        author: public.member_name(&post.author),
+                                        quiet: public.work_ends(post),
                                         continued: false,
                                         thread: None,
                                     };
@@ -9410,7 +9019,7 @@ impl TanacodeApp {
                                         ui,
                                         &view,
                                         &row,
-                                        &self.core.translations,
+                                        &public.translations,
                                     ) {
                                         action = Some(chosen);
                                     }
@@ -9426,12 +9035,12 @@ impl TanacodeApp {
                                 let loading = channel.find(root).is_none()
                                     && self.pending_thread_line.as_deref() == Some(root);
                                 if loading {
-                                    status_ui::loading(ui, &self.public.l.t("posts_loading"));
+                                    status_ui::loading(ui, &public.l.t("posts_loading"));
                                 } else {
                                     let count = channel.reply_count(root);
                                     conversation::replies_divider(
                                         ui,
-                                        &self.public.l.replies(count),
+                                        &public.l.replies(count),
                                     );
                                 }
                                 // 返信は、見えている所の行だけを描く（チャンネルと同じ `virtual_rows`）。
@@ -9458,10 +9067,10 @@ impl TanacodeApp {
                                     let editing = view.editing == Some(post.id.as_str());
                                     let key = post_row_key(
                                         post,
-                                        &self.core.work_ends(post),
+                                        &public.work_ends(post),
                                         (new_day, line, continued),
                                         None,
-                                        &self.core.translations,
+                                        &public.translations,
                                         editing,
                                     );
                                     let force = target || (line && scroll_line) || editing;
@@ -9470,7 +9079,7 @@ impl TanacodeApp {
                                             conversation::day_divider(
                                                 ui,
                                                 &conversation::date_label(
-                                                    &self.public.l,
+                                                    &public.l,
                                                     post.created_at,
                                                     view.now,
                                                 ),
@@ -9480,8 +9089,8 @@ impl TanacodeApp {
                                             .then(|| conversation::unread_divider(ui, &line_label));
                                         let row = PostRow {
                                             post,
-                                            author: self.core.member_name(&post.author),
-                                            quiet: self.core.work_ends(post),
+                                            author: public.member_name(&post.author),
+                                            quiet: public.work_ends(post),
                                             continued,
                                             thread: None,
                                         };
@@ -9490,7 +9099,7 @@ impl TanacodeApp {
                                             ui,
                                             &view,
                                             &row,
-                                            &self.core.translations,
+                                            &public.translations,
                                         );
                                         (line_rect, posted_rect(ui, top), chosen)
                                     });
@@ -9520,7 +9129,7 @@ impl TanacodeApp {
                     });
                 arrived = latest.arrived(ui, &output);
                 let shown = latest.show(ui, &output, latest_count(channel.replies(root)), |n| {
-                    jump_to_latest_label(&self.public.l, n)
+                    jump_to_latest_label(&public.l, n)
                 });
                 // 根が窓より前で読み込み中の間は、返信を描いていないので、下まで読んだことにしない（スレッドの印を
                 // 進めない。広げたあとに未読の線を引く）。
@@ -9546,13 +9155,13 @@ impl TanacodeApp {
             self.scroll_to_root = false;
             self.flash = Some((root.to_owned(), now));
         }
-        match action.and_then(|action| self.quote_action(ui, index, Some(root), action)) {
+        match action.and_then(|action| self.quote_action(ui, &channel, Some(root), action)) {
             Some(PostAction::OpenThread(_)) | None => {}
-            Some(action) => self.post_action(index, action, now),
+            Some(action) => self.act_on_post(&channel.id, action),
         }
         if close_clicked {
             // 人が閉じたスレッドは、チャンネルに戻っても開き直さない。
-            self.last_threads.remove(&self.core.channels[index].id);
+            self.last_threads.remove(&channel.id);
             self.close_thread();
         }
     }
@@ -9562,11 +9171,12 @@ impl TanacodeApp {
     fn post_composer(
         &mut self,
         ui: &mut Ui,
-        index: usize,
+        channel: &Channel,
         thread: Option<&str>,
         (drop_area, column): (Rect, f32),
         now: f64,
     ) {
+        let public = self.snapshot();
         let l = self.public.l.clone();
         ui.spacing_mut().item_spacing.y = 0.0;
         let (place, key) = match thread {
@@ -9576,7 +9186,7 @@ impl TanacodeApp {
             ),
             None => (
                 composer::Place::Channel,
-                ComposerKey::Channel(self.core.channels[index].id.clone()),
+                ComposerKey::Channel(channel.id.clone()),
             ),
         };
         let input_id = ui
@@ -9584,17 +9194,17 @@ impl TanacodeApp {
             .with(("post_composer", place == composer::Place::Thread));
         composer::tray(ui, ("post", &key), input_id, column, |ui| {
             if let Some(root) = thread {
-                self.thread_work_rows(ui, index, root, now);
+                self.thread_work_rows(ui, channel, root, now);
             }
-            self.scheduled_posts_list(ui, index, thread);
+            self.scheduled_posts_list(ui, channel, thread);
         });
         let hint = match thread {
             Some(_) => l.t("thread_composer"),
             None => l
                 .t("channel_composer")
-                .replace("{channel}", &self.core.channels[index].name),
+                .replace("{channel}", &channel.name),
         };
-        let candidates = self.core.mention_candidates(index);
+        let candidates = public.mention_candidates(channel);
         let is_thread = thread.is_some();
         let mut input = std::mem::take(self.post_input(is_thread));
         // まだ触っていない欄では、文の終わりにあるとみなす。
@@ -9628,9 +9238,9 @@ impl TanacodeApp {
         self.give_focus(ui, &key, input_id);
         // 引用した投稿の札。「スレッドで返す」はチャンネルの欄だけに出し、もう返信があればその数も書く。
         let quote = self.quotes.get(&key).map(|quote| {
-            let shown = self.core.quote_view(index, quote, store::now_secs());
+            let shown = public.quote_view(channel, quote, store::now_secs());
             let to_thread = (thread.is_none() && shown.clock.is_some()).then(|| {
-                let counts = self.core.channels[index].counts();
+                let counts = channel.counts();
                 match counts.thread(&quote.post).map_or(0, |fold| fold.count) {
                     0 => l.t("quote_to_thread"),
                     count => l.tn("quote_to_thread_count", count),
@@ -9687,10 +9297,10 @@ impl TanacodeApp {
             self.remove_paste(&key, position);
         }
         if events.submit {
-            self.post(is_thread, now);
+            self.publish_input(is_thread);
         }
         if let Some(at) = events.schedule_at {
-            self.schedule_post(is_thread, at);
+            self.schedule_written(is_thread, at);
         }
         // 札が消える・欄が移ると並びが動くので、続けて押した 2 回目がほかの物に当たらないようにする。
         match events.quote {
@@ -9701,19 +9311,19 @@ impl TanacodeApp {
             }
             Some(quote::StripClick::ToThread) => {
                 self.shield_click(ui);
-                self.quote_to_thread(index);
+                self.quote_to_thread(&channel.id);
             }
             None => {}
         }
     }
 
     /// 入力欄の上に、このチャンネル（`thread` があればそのスレッド）に予約した投稿を並べます（ComposerTray の一覧の箱）。
-    fn scheduled_posts_list(&mut self, ui: &mut Ui, index: usize, thread: Option<&str>) {
-        let posts = self.core.channel_scheduled_posts(index, Some(thread));
+    fn scheduled_posts_list(&mut self, ui: &mut Ui, channel: &Channel, thread: Option<&str>) {
+        let posts = self.snapshot().scheduled_posts(channel, Some(thread));
         if posts.is_empty() {
             return;
         }
-        self.scheduled_posts_box(ui, index, &posts, false);
+        self.scheduled_posts_box(ui, channel, &posts, false);
     }
 
     /// 予約した投稿の一覧の箱と、その行の操作（今すぐ送る・時刻を変える・取り消す）。
@@ -9721,7 +9331,7 @@ impl TanacodeApp {
     fn scheduled_posts_box(
         &mut self,
         ui: &mut Ui,
-        index: usize,
+        channel: &Channel,
         posts: &[crate::scheduled::ScheduledPost],
         place: bool,
     ) {
@@ -9742,7 +9352,7 @@ impl TanacodeApp {
                         format!("{text}  {images}")
                     };
                 }
-                if place && self.core.scheduled_post_root(index, post).is_some() {
+                if place && scheduled_root(channel, post).is_some() {
                     text = format!("{}  {text}", l.t("schedule_post_in_thread"));
                 }
                 composer::TrayRow {
@@ -9768,20 +9378,16 @@ impl TanacodeApp {
         match action {
             Some(composer::TrayAction::Button(row, ScheduleButton::SendNow)) => {
                 let id = posts[row].id.clone();
-                let _ = self.command(Command::Channels(ChannelsCommand::SendScheduledPost { id }));
+                self.request(Command::Channels(ChannelsCommand::SendScheduledPost { id }));
             }
             Some(composer::TrayAction::Schedule(row, _, at)) => {
-                if self
-                    .core
-                    .scheduled
-                    .reschedule_post(&posts[row].id, at, now)
-                    .is_err()
-                {
-                    self.notify_error(l.t("schedule_past"));
-                }
+                self.request(Command::Channels(ChannelsCommand::MoveScheduledPost {
+                    id: posts[row].id.clone(),
+                    at,
+                }));
             }
             Some(composer::TrayAction::Button(row, ScheduleButton::Cancel)) => {
-                self.cancel_scheduled_post(index, &posts[row]);
+                self.take_back_scheduled(channel, &posts[row]);
             }
             Some(composer::TrayAction::Button(_, ScheduleButton::Move))
             | Some(composer::TrayAction::Open(_))
@@ -9789,34 +9395,19 @@ impl TanacodeApp {
         }
     }
 
-    /// 予約した投稿を取り消し、書き直して送れるよう、文と画像を入力欄に戻します。
-    /// 入力欄にもう文や添付があれば捨てずに、文は改行で後ろに足し、画像も足します。
-    /// 足すと画像が上限を超えるときは、何も失わないよう予約をそのまま残して知らせます。
-    fn cancel_scheduled_post(&mut self, index: usize, post: &crate::scheduled::ScheduledPost) {
-        let root = self.core.scheduled_post_root(index, post);
-        let key = match root {
-            Some(root) => ComposerKey::Thread(root),
-            None => ComposerKey::Channel(self.core.channels[index].id.clone()),
+    /// 予約した投稿を取り消し、書き直して送れるよう、文と画像を入力欄に戻すよう頼みます。
+    fn take_back_scheduled(&mut self, channel: &Channel, post: &crate::scheduled::ScheduledPost) {
+        let root = scheduled_root(channel, post);
+        let key = match &root {
+            Some(root) => ComposerKey::Thread(root.clone()),
+            None => ComposerKey::Channel(channel.id.clone()),
         };
-        if self.too_many_to_restore(&key, post.images.len()) {
-            return;
-        }
-        let parts = self.core.scheduled.post_parts(&post.id);
-        let Some(post) = self.core.scheduled.remove_post(&post.id) else {
-            return;
-        };
-        self.append_input(&key, &post.text, parts.inserted());
-        // 引用も戻す。欄に別の引用が付いていれば、そちらを残す。
-        if let Some(mut quote) = post.quote {
-            crate::part::drop_gone(&quote.post, &mut quote.part, |post| {
-                self.core.post_gone(post)
-            });
-            self.quotes.entry(key.clone()).or_insert(quote);
-        }
-        self.restore_attachments(key, &post.images, &[]);
-        // 予約の画像はもう消したので、欄に戻した文と画像を、すぐ下書きとして書く（止まるのを待つ間に落ちても
-        // 失わないように）。
-        self.save_drafts();
+        let attached = self.attachments.get(&key).map_or(0, Vec::len);
+        self.request(Command::Channels(ChannelsCommand::CancelScheduledPost {
+            id: post.id.clone(),
+            root,
+            attached,
+        }));
     }
 
     /// このスレッドに投稿した、人に頼むカード（エージェントごと）を、スレッドの入力欄の上に出します。
@@ -11001,16 +10592,14 @@ impl TanacodeApp {
 
     /// 開いているスレッド（チャンネルの位置と根の投稿の ID）。チャンネルの列を分けて、その右側に出します。
     fn shown_thread(&self) -> Option<(usize, String)> {
-        match (self.view(), &self.open_thread) {
-            // 根が窓より前で、窓を広げている間も開く（枠に読み込み中を出す）。
-            (View::Channel(index), Some(root))
-                if self.core.channels[index].find(root).is_some()
-                    || self.pending_thread_line.as_ref() == Some(root) =>
-            {
-                Some((index, root.clone()))
-            }
-            _ => None,
-        }
+        let root = self.open_thread.as_ref()?;
+        let id = self.open_channel()?;
+        let public = self.snapshot();
+        let index = public.channels.iter().position(|channel| channel.id == id)?;
+        // 根が窓より前で、窓を広げている間も開く（枠に読み込み中を出す）。
+        (public.channels[index].find(root).is_some()
+            || self.pending_thread_line.as_ref() == Some(root))
+        .then(|| (index, root.clone()))
     }
 
     /// 会話の列の相手が替わったら、選んだ字を捨てます。チャンネルの始まりの出来事のような、投稿の行の外の選べる字は、
@@ -17539,18 +17128,10 @@ impl TanacodeApp {
 
     /// 今見ているチャンネルの ID（エージェントを見ているなら、その属するチャンネル）。
     fn viewed_channel_id(&self) -> Option<String> {
-        match self.view() {
-            View::Channel(index) => self
-                .core
-                .channels
-                .get(index)
-                .map(|channel| channel.id.clone()),
-            View::Agent(index) => self
-                .core
-                .agents
-                .get(index)
-                .map(|agent| agent.channel.clone()),
-            View::Inbox | View::Threads | View::Drafts => None,
+        match &self.view {
+            OpenView::Channel(_) => self.open_channel().map(str::to_owned),
+            OpenView::Agent(key) => Some(self.snapshot().agent(key)?.channel.clone()),
+            OpenView::Inbox | OpenView::Threads | OpenView::Drafts => None,
         }
     }
 
@@ -18541,25 +18122,25 @@ impl TanacodeApp {
     fn forget_row_heights(&mut self, ui: &Ui) {
         // 時間帯が変わったら、覚えた手元の日付を捨てる（日付の区切りが動き、行の鍵の区切りも変わる）。
         conversation::forget_days_if_timezone_changed();
-        let mut archived: Vec<(&String, &String, bool)> = self
-            .core
+        let public = self.snapshot();
+        let mut archived: Vec<(&String, &String, bool)> = public
             .archived_agents
             .iter()
             .map(|(key, agent)| (key, &agent.name, agent.departed))
             .collect();
         archived.sort();
-        let people: Vec<_> = (0..self.core.agents.len())
-            .map(|index| {
-                let agent = &self.core.agents[index];
-                let connection = self
-                    .core
-                    .agent_connection(index)
-                    .map(|(profile, model)| (profile.id.clone(), profile.kind as u8, model));
+        let people: Vec<_> = public
+            .agents
+            .iter()
+            .map(|agent| {
+                let connection = public
+                    .agent_connection(agent)
+                    .map(|(profile, model)| (&profile.id, profile.kind as u8, model));
                 (&agent.key, &agent.name, &agent.channel, connection)
             })
             .collect();
         let translations = {
-            let translations = self.core.translations.lock();
+            let translations = public.translations.lock();
             (translations.available(), translations.auto())
         };
         let epoch = virtual_rows::key((
@@ -18568,13 +18149,13 @@ impl TanacodeApp {
                 self.public.l.t("inbox"),
                 ui.ctx().pixels_per_point().to_bits(),
             ),
-            (people, archived, self.core.user_name()),
-            self.core
+            (people, archived, &public.settings.user_name),
+            public
                 .channels
                 .iter()
                 .map(|channel| &channel.master)
                 .collect::<Vec<_>>(),
-            self.core
+            public
                 .stamps()
                 .iter()
                 .map(|stamp| stamp.name.clone())
@@ -18585,17 +18166,9 @@ impl TanacodeApp {
             self.row_heights.clear();
             self.row_heights_epoch = epoch;
         }
-        let open_thread = match self.view() {
-            View::Channel(index) => self
-                .core
-                .channels
-                .get(index)
-                .zip(self.open_thread.as_deref())
-                .map(|(channel, root)| (channel.id.as_str(), root)),
-            _ => None,
-        };
-        let channels = &self.core.channels;
-        let agents = &self.core.agents;
+        let open_thread = self.open_channel().zip(self.open_thread.as_deref());
+        let channels = &public.channels;
+        let agents = &public.agents;
         self.row_heights.retain(|list| match list {
             virtual_rows::List::Channel(id) => channels
                 .iter()
@@ -18605,7 +18178,7 @@ impl TanacodeApp {
             }
             virtual_rows::List::Conversation(id) => agents
                 .iter()
-                .any(|agent| agent.id == *id && !agent.archived),
+                .any(|agent| agent.threads.id == *id && !agent.archived),
             #[cfg(test)]
             virtual_rows::List::Test(_) => true,
         });
@@ -19324,10 +18897,11 @@ impl TanacodeApp {
         let Some(mut draft) = self.stamp_window.take() else {
             return;
         };
+        let public = self.snapshot();
         let mut import = false;
         let mut add = false;
         let mut removed: Option<String> = None;
-        let all = self.core.stamps();
+        let all = public.stamps();
         let title = self.public.l.t("stamps_title");
         let close_label = self.public.l.t("close");
         let dirty = draft.image.is_some() || !draft.name.trim().is_empty();
@@ -19444,19 +19018,14 @@ impl TanacodeApp {
         });
         let open = !response.close;
         if let Some(name) = removed {
-            self.remove_stamp(&name);
+            self.request(Command::Channels(ChannelsCommand::RemoveStamp { name }));
         }
         if import {
             self.pick_field(picker::Form::Stamp);
         }
-        if add && self.add_stamp(&draft).is_ok() {
-            let text = self
-                .public
-                .l
-                .t("stamp_added")
-                .replace("{name}", draft.name.trim());
-            self.notify_ok(text);
-            draft = StampDraft::default();
+        if add {
+            // 追加できたら、欄を空にする（`ChannelsEffect::StampAdded`）。できなければ、入力した物を残す。
+            self.request(Command::Channels(ChannelsCommand::AddStamp(draft.clone())));
         }
         if open {
             self.stamp_window = Some(draft);
@@ -19628,7 +19197,7 @@ impl TanacodeApp {
 
     /// 自作のスタンプの画像を取り込みます（アイコンと同じく、正方形に切り抜いて `stamps/` に置きます）。
     fn import_stamp_image(&mut self, draft: &mut StampDraft, source: &Path) {
-        let Some(dir) = self.core.stamps_dir.clone() else {
+        let Some(dir) = self.snapshot().stamps_dir.clone() else {
             self.notify_error(self.public.l.t("avatar_failed"));
             return;
         };
@@ -19640,7 +19209,9 @@ impl TanacodeApp {
 
     /// 右下に重ねる、人への知らせ（Notification）。新しいものを下にして最大 4 つ。押すとその場所へ移り、×で消えます。
     fn notices_area(&mut self, ui: &mut Ui) {
-        if self.core.notices.is_empty() {
+        let public = self.snapshot();
+        let notices = &public.threads.notices;
+        if notices.is_empty() {
             return;
         }
         let dismiss = self.public.l.t("dismiss_notice");
@@ -19656,8 +19227,8 @@ impl TanacodeApp {
             .show(ui.ctx(), |ui| {
                 ui.spacing_mut().item_spacing.y = tokens::SP_8;
                 // 並びは新しいものが先頭なので、逆から積んで新しいものを下にする。
-                for (index, notice) in self.core.notices.iter().enumerate().rev() {
-                    let name = self.core.member_name(&notice.from);
+                for notice in notices.iter().rev() {
+                    let name = public.member_name(&notice.from);
                     let time = post_clock(notice.at, now);
                     let avatar = |ui: &Ui, rect: Rect| self.paint_avatar(ui, rect, &notice.from);
                     let view = status_ui::NotificationView {
@@ -19668,18 +19239,18 @@ impl TanacodeApp {
                         text: &notice.text,
                         avatar: &avatar,
                     };
-                    match status_ui::notification(ui, (index, notice.at), &view, &dismiss) {
-                        Some(status_ui::NotificationAction::Open) => opened = Some(index),
-                        Some(status_ui::NotificationAction::Dismiss) => dismissed = Some(index),
+                    match status_ui::notification(ui, notice.id, &view, &dismiss) {
+                        Some(status_ui::NotificationAction::Open) => opened = Some(notice.clone()),
+                        Some(status_ui::NotificationAction::Dismiss) => dismissed = Some(notice.id),
                         None => {}
                     }
                 }
             });
         overlay::report_lasting(ui.ctx(), area.response.rect);
-        if let Some(index) = opened {
-            self.open_notice(index);
-        } else if let Some(index) = dismissed {
-            self.core.notices.remove(index);
+        if let Some(notice) = opened {
+            self.follow_notice(notice);
+        } else if let Some(id) = dismissed {
+            self.request(Command::Channels(ChannelsCommand::DropNotice { id }));
         }
     }
 }
@@ -24291,6 +23862,7 @@ impl TanacodeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::{NewPost, PostImages};
     use crate::core::gate_allows_delete;
     use crate::core::utc_parts;
     use crate::core::{
@@ -24675,6 +24247,7 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
         long_channel(&mut app, 300);
+        app.update_public();
         app.select_channel(0);
         let mut harness = harness(app);
         harness.run_steps(6);
@@ -24701,6 +24274,7 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
         let ids = long_channel(&mut app, 300);
+        app.update_public();
         app.select_channel(0);
         let mut harness = harness(app);
         harness.run_steps(6);
@@ -24729,6 +24303,7 @@ mod tests {
         let mut app = empty_app(true, dir.path());
         let ids = long_channel(&mut app, count);
         app.select_inbox();
+        app.update_public();
         app.select_channel(0);
         app.scroll_to_post = Some(ids[count / 2].clone());
         let mut harness = harness(app);
@@ -24877,6 +24452,7 @@ mod tests {
             },
             answered: None,
         });
+        app.update_public();
         app.select_channel(0);
         let mut harness = harness(app);
         harness.run_steps(6);
@@ -24899,6 +24475,7 @@ mod tests {
         // 人の投稿（直せる）を、一番下に足す
         let mine =
             app.core.channels[0].post(Member::User, "《300》の投稿です。".to_owned(), None, vec![]);
+        app.update_public();
         app.select_channel(0);
         let mut harness = harness(app);
         harness.run_steps(6);
@@ -24954,6 +24531,7 @@ mod tests {
                 "《5》 二段落目の誤字を直しました。\n\n".repeat(6),
             )]);
         }
+        app.update_public();
         app.select_channel(0);
         let mut harness = harness(app);
         harness.run_steps(6);
@@ -24970,6 +24548,7 @@ mod tests {
         long_channel(&mut app, 300);
         // 文言の長さが言語で変わる行（消した投稿の「この投稿は削除しました」）を見えない所に置く
         app.core.channels[0].posts[5].deleted_at = Some(1);
+        app.update_public();
         app.select_channel(0);
         let mut harness = harness(app);
         harness.run_steps(6);
@@ -24988,6 +24567,7 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
         let ids = long_channel(&mut app, 300);
+        app.update_public();
         app.select_channel(0);
         let mut harness = harness(app);
         harness.run_steps(6);
@@ -25055,6 +24635,7 @@ mod tests {
             .set(channel::ReadPlace::Top, ids[9].clone());
         // 初めの画面はこのチャンネルなので、いったん離れてから開く（開いたときに線を決める）。
         app.select_inbox();
+        app.update_public();
         app.select_channel(0);
         let mut harness = harness(app);
         harness.run_steps(6);
@@ -28458,6 +28039,7 @@ mod tests {
         let chunk = crate::channel_summary::ChunkCounts::scan(0, &channel.posts);
         assert_eq!(chunk.threads[root.as_str()].count, 1);
         // スレッドを開けば読める。
+        app.update_public();
         app.select_channel(0);
         app.open_thread(root);
         let mut harness = harness(app);
@@ -32185,6 +31767,7 @@ mod tests {
                         .collect(),
                 }),
             )));
+        app.update_public();
         app.select_channel(0);
         app.core.channels[0].post(
             Member::User,
@@ -37443,6 +37026,7 @@ mod tests {
         let mut app = ollama_app(dir.path());
         let text = "see src/main.rs and src/new.rs now";
         app.core.channels[0].post(Member::User, text.to_owned(), None, vec![]);
+        app.update_public();
         app.select_channel(0);
         let mut harness = harness(app);
         // 窓には焦点があるままなので、確かめ直すのは操作のときだけ
@@ -37521,6 +37105,7 @@ mod tests {
             vec![],
             Some(PostQuote::whole(source.clone())),
         );
+        app.update_public();
         app.open_thread(source);
         let boxed = app
             .core
@@ -37580,6 +37165,7 @@ mod tests {
             );
             app.core.channels[0].post(Member::User, text, None, vec![]);
         }
+        app.update_public();
         app.select_channel(0);
         let list = virtual_rows::List::Channel(app.core.channels[0].id.clone());
         let mut harness = harness(app);
@@ -37602,7 +37188,7 @@ mod tests {
             app.core.channels[0].find(&id).unwrap().clone()
         };
         let target = |app: &TanacodeApp, post: &Post, name: &str, rest: &str| {
-            app.post_mention(0, post, name, rest)
+            app.post_mention(&Public::of(&app.core), &app.core.channels[0], post, name, rest)
                 .map(|link| (link.agent, link.tip))
         };
         let open = |app: &TanacodeApp, key: &str, name: &str| {
@@ -37691,7 +37277,7 @@ mod tests {
         let (mut app, coder, reviewer) = mention_app(dir.path());
         let master = app.core.channels[0].master.clone();
         let target = |app: &TanacodeApp, post: &Post, name: &str| {
-            app.post_mention(0, post, name, " ").map(|link| link.agent)
+            app.post_mention(&Public::of(&app.core), &app.core.channels[0], post, name, " ").map(|link| link.agent)
         };
         // チャンネルマスターの記録（メンションの記録は無い）を出したあと、前の名前を別のエージェントが名乗る
         let card = crate::card::Card {
@@ -37718,13 +37304,14 @@ mod tests {
         let id = app.core.channels[0].post(Member::User, "@coder へ".to_owned(), None, vec![]);
         let plain = app.core.channels[0].find(&id).unwrap().clone();
         let at = app.core.agent_index(&reviewer).unwrap();
-        let named = |app: &TanacodeApp| {
+        let named = |app: &mut TanacodeApp| {
+            app.update_public();
             app.conversation_mentions(at)
                 .into_iter()
                 .any(|found| found.is("coder", " ", plain.created_at) && found.link.agent == second)
         };
         assert_eq!(target(&app, &plain, "coder"), Some(second.clone()));
-        assert!(named(&app));
+        assert!(named(&mut app));
         let gone = |channel: String| ArchivedAgent {
             name: "coder".to_owned(),
             channel,
@@ -37738,13 +37325,13 @@ mod tests {
         app.core
             .archived_agents
             .insert("gone-1".to_owned(), gone(other));
-        assert!(named(&app));
+        assert!(named(&mut app));
         let home = app.core.channels[0].id.clone();
         app.core
             .archived_agents
             .insert("gone-2".to_owned(), gone(home));
         assert_eq!(target(&app, &plain, "coder"), None);
-        assert!(!named(&app));
+        assert!(!named(&mut app));
     }
 
     /// @coder がいなくなり、同じ名前のエージェントを招き直したとき、前に書いた文は押せず、あとに書いた文は今の人に飛ぶ。
@@ -37801,7 +37388,7 @@ mod tests {
         let second = app.core.agents[find(&app, "coder")].key.clone();
         assert_ne!(second, old_key);
         let target = |app: &TanacodeApp, post: &Post| {
-            app.post_mention(0, post, "coder", " ")
+            app.post_mention(&Public::of(&app.core), &app.core.channels[0], post, "coder", " ")
                 .map(|link| link.agent)
         };
         // 招き直した同じ秒に書いた文は、どちらとも決めない。1 秒でもあとなら今の人
@@ -38200,6 +37787,7 @@ mod tests {
         // 下の試しが空振りでないことの確かめ: 線へも投稿へも送らずに開けば、試しの窓でも最後まで進む。
         let dir = workspace();
         let (mut app, root, _) = long_unread_app(dir.path());
+        app.update_public();
         app.select_channel(0);
         app.open_thread(root.clone());
         app.top_line = None;
@@ -38237,6 +37825,7 @@ mod tests {
             (&targets[0], channel::ReadPlace::Top),
             (&targets[1], channel::ReadPlace::Thread(&root)),
         ] {
+            harness.state_mut().update_public();
             harness.state_mut().open_inbox_item(&item_of(target));
             // （試しの窓は描くだけなので、毎回の描画の前に呼ぶ既読の同期をここで呼ぶ）
             for _ in 0..6 {
@@ -38430,6 +38019,7 @@ mod tests {
         app.create_channel();
         let channel = app.core.channels[1].id.clone();
         let root = app.core.channels[1].post(Member::User, "頼みます".to_owned(), None, vec![]);
+        app.update_public();
         app.go_to(&channel, Some(root.clone()));
         app.save_all();
         drop(app);
@@ -38509,6 +38099,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         let root = app.core.channels[0].post(Member::User, "頼みます".to_owned(), None, vec![]);
+        app.update_public();
         app.select_channel(0);
         let reply = app.core.l.t("reply_in_thread");
         let mut harness = harness(app);
@@ -38531,6 +38122,7 @@ mod tests {
         let mut app = ollama_app(dir.path());
         app.invite_new_agent(0, None, None);
         app.core.agents[1].workspace = Some(own.path().to_path_buf());
+        app.update_public();
         app.select_channel(0);
         let shared = app.core.channels[0].workspace.clone();
         assert_eq!(app.workbench_folder(), shared);
@@ -38561,6 +38153,7 @@ mod tests {
         // 作業中なら、質問はすぐ始めずに入力欄に入る。
         app.core.agents[0].busy = true;
         app.core.agents[1].busy = true;
+        app.update_public();
         app.select_channel(0);
         app.tab = WorkbenchTab::Editor;
         let keys = [
@@ -38613,6 +38206,7 @@ mod tests {
         app.core.agents[1].workspace = Some(own.path().to_path_buf());
         app.core.agents[0].busy = true;
         app.core.agents[1].busy = true;
+        app.update_public();
         app.select_channel(0);
         app.tab = WorkbenchTab::Editor;
         let keys = [
@@ -38727,6 +38321,7 @@ mod tests {
         // 直下にもあれば、チャンネルを開くだけ。
         app.select_agent(0);
         mention(&mut app, None);
+        app.update_public();
         app.next_unread();
         assert_eq!(app.open_thread, None);
     }
@@ -39272,6 +38867,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         let post = saved_post(&mut app, "check later");
+        app.update_public();
         app.select_channel(0);
         let l = app.core.l.clone();
         let mut harness = harness(app);
@@ -39386,6 +38982,7 @@ mod tests {
         assert!(stored[0].notified);
         // 押すと、その投稿の場所を開く
         app.select_inbox();
+        app.update_public();
         app.open_notice(0);
         assert_eq!(app.view(), View::Channel(0));
         assert_eq!(app.scroll_to_post.as_deref(), Some(post.as_str()));
@@ -39515,6 +39112,7 @@ mod tests {
         let thread = ComposerKey::Thread(root.clone());
         app.pastes
             .insert(thread.clone(), vec!["貼った文".to_owned()]);
+        app.update_public();
         app.open_thread(root.clone());
         app.select_drafts();
         assert_eq!(app.view(), View::Drafts);
@@ -39542,6 +39140,7 @@ mod tests {
         let mut app = drafts_app(dir.path(), data.path());
         let root = app.core.channels[0].post(Member::User, "根".to_owned(), None, Vec::new());
         app.channel_input = "チャンネルの書きかけ".to_owned();
+        app.update_public();
         app.open_thread(root.clone());
         app.select_drafts();
         let channel = ComposerKey::Channel(app.core.channels[0].id.clone());
@@ -39785,6 +39384,7 @@ mod tests {
             );
             root
         });
+        app.update_public();
         app.select_channel(0);
         app.start_naming_thread(roots[0].clone());
         app.naming_thread.as_mut().unwrap().text = "打ちかけ".to_owned();
@@ -39979,6 +39579,7 @@ mod tests {
             Some(root.clone()),
             Vec::new(),
         );
+        app.update_public();
         app.select_channel(0);
         let l = app.core.l.clone();
         let mut harness = harness(app);
@@ -40733,6 +40334,7 @@ mod tests {
         app.post(false, 0.0);
         app.select_agent(1);
         app.agent_post(0, "general", None, "@user 報告".to_owned(), Vec::new(), 0.0);
+        app.update_public();
         app.select_channel(0);
         let id = app.core.channels[0].id.clone();
         assert!(UnreadLine::pending(&app.top_line, &id));
@@ -40899,6 +40501,7 @@ mod tests {
             crate::notice::NotificationKind::Mention
         );
         assert!(app.core.attention);
+        app.update_public();
         app.open_notice(0);
         assert_eq!(app.view(), View::Channel(0));
         assert_eq!(app.open_thread.as_deref(), Some(root.as_str()));
@@ -42604,6 +42207,7 @@ mod tests {
                 true
             },
         );
+        app.update_public();
         app.open_thread(root);
         let l = app.core.l.clone();
         let mut harness = harness_sized(app, egui::vec2(1100.0, 900.0));
@@ -42862,6 +42466,7 @@ mod tests {
         let images = store.path().join(crate::post_image::DIR);
         std::fs::create_dir_all(&images).unwrap();
         app.core.post_images_dir = Some(images.clone());
+        app.update_public();
         app.select_channel(0);
         app.core.channels[0].post(Member::User, "資料です".to_owned(), None, Vec::new());
         let names = ["post-1~start.sh", "post-2~app.zip", "post-3~gone.txt"];
@@ -42904,6 +42509,7 @@ mod tests {
         let mut app = ollama_app(dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         app.select_channel(0);
         let key = ComposerKey::Channel(app.core.channels[0].id.clone());
         let copied = dir.path().join("memo.txt");
@@ -42955,6 +42561,7 @@ mod tests {
         assert_eq!(app.attachments[&channel].len(), 1);
         // スレッドを開いていればスレッド（チャンネルの欄には入れない）
         let root = app.core.channels[0].post(Member::User, "根".to_owned(), None, Vec::new());
+        app.update_public();
         app.open_thread(root.clone());
         app.insert_into_input("三", image());
         assert!(app.thread_input.contains("三"));
@@ -43005,6 +42612,7 @@ mod tests {
         assert!(!app.thread_input.contains("TypeError: gone"));
         // スレッドを開いていれば、スレッドの入力欄
         let root = app.core.channels[0].post(Member::User, "根".to_owned(), None, Vec::new());
+        app.update_public();
         app.open_thread(root);
         app.core
             .browsers
@@ -43024,8 +42632,10 @@ mod tests {
         let mut app = ollama_app(dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         app.select_channel(0);
         let root = app.core.channels[0].post(Member::User, "根".to_owned(), None, Vec::new());
+        app.update_public();
         app.open_thread(root.clone());
         let images = crate::post_image::save(
             store.path(),
@@ -43109,6 +42719,7 @@ mod tests {
         let mut app = empty_app(false, dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         app.select_channel(0);
         // 3 枚目は壊れた画像（読めなくても「+n」は出し、拡大の窓から開けること）。
         let names: Vec<String> = (1..=4)
@@ -43184,6 +42795,7 @@ mod tests {
         let mut app = empty_app(false, dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         app.select_channel(0);
         let image = image::RgbImage::from_pixel(1600, 1200, image::Rgb([0x40, 0x80, 0xc0]));
         image.save(store.path().join("big.png")).unwrap();
@@ -43248,6 +42860,7 @@ mod tests {
         let mut app = empty_app(false, dir.path());
         let store = tempfile::tempdir().unwrap();
         app.core.post_images_dir = Some(store.path().to_path_buf());
+        app.update_public();
         app.select_channel(0);
         // エディタのタブの縦横の上限（MAX_IMAGE_SIDE）を超える縦長の画像。投稿では前から出していた。
         let height = crate::image_view::MAX_IMAGE_SIDE + 2000;
@@ -43333,6 +42946,7 @@ mod tests {
         app.select_channel(0);
         app.core.channels[0].name = "invoice-billing-team".to_owned();
         let root = app.core.channels[0].post(Member::User, "root".to_owned(), None, Vec::new());
+        app.update_public();
         app.open_thread(root);
         let l = app.core.l.clone();
         let people = 1 + app.core.channels[0].members.len();
@@ -44129,6 +43743,7 @@ mod tests {
         let front = Member::Agent(app.core.agents[1].key.clone());
         let source = app.core.channels[0].post(front, "引用の元".to_owned(), None, vec![]);
         let other = app.core.channels[0].post(Member::User, "ほかの投稿".to_owned(), None, vec![]);
+        app.update_public();
         app.select_channel(0);
         let mut harness = frame_harness(app);
         harness.input_mut().time = Some(10.0);
@@ -44810,6 +44425,7 @@ mod tests {
                 false => virtual_rows::List::Channel(channel),
             };
             if narrow {
+                app.update_public();
                 app.open_thread(source);
             }
             harness.run_steps(5);
@@ -44930,6 +44546,7 @@ mod tests {
             let parent = thread.then(|| source.clone());
             app.core.channels[0].post(Member::User, body.to_owned(), parent, vec![]);
         }
+        app.update_public();
         app.select_channel(0);
         app.open_thread(source);
         let mut harness = frame_harness(app);
@@ -45201,6 +44818,7 @@ mod tests {
                 });
                 app.core.channels[0].post(Member::User, table.to_owned(), root.clone(), vec![]);
                 if let Some(root) = root {
+                    app.update_public();
                     app.open_thread(root);
                 }
             }
@@ -45281,6 +44899,7 @@ mod tests {
                 });
                 app.core.channels[0].post(Member::User, table.to_owned(), root.clone(), vec![]);
                 if let Some(root) = root {
+                    app.update_public();
                     app.open_thread(root);
                 }
             }
@@ -45368,6 +44987,7 @@ mod tests {
             post(&mut app, format!("{name}の返信"), Some(root.clone()));
             roots.push(root);
         }
+        app.update_public();
         app.select_channel(0);
         let mut harness = frame_harness(app);
         // 投稿の行と、行の外にある始まりの出来事。
@@ -45532,6 +45152,7 @@ mod tests {
                     let parent = Some(source.clone());
                     app.core.channels[0].post(Member::User, text.to_owned(), parent, vec![]);
                 }
+                harness.state_mut().update_public();
                 harness.state_mut().open_thread(source);
                 harness.run_steps(5);
                 ("返信の一", "返信の二")
@@ -45568,6 +45189,7 @@ mod tests {
             let quote = Some(PostQuote::whole(first));
             app.core.channels[0].post_quoting(Member::User, low.to_owned(), parent, vec![], quote);
             if thread {
+                app.update_public();
                 app.open_thread(source);
             }
             harness.run_steps(5);
@@ -45638,6 +45260,7 @@ mod tests {
                         )
                     })
                     .collect();
+                app.update_public();
                 app.select_channel(0);
                 if thread {
                     app.open_thread(root);
@@ -45647,7 +45270,8 @@ mod tests {
                 let mut harness = harness_sized(app, egui::vec2(1440.0, 600.0));
                 harness.run_steps(8);
                 if let Some(number) = landed {
-                    harness.state_mut().scroll_to(0, &ids[number]);
+                    let channel = harness.state().core.channels[0].id.clone();
+                    harness.state_mut().scroll_to(&channel, &ids[number]);
                     harness.run_steps(20);
                 }
                 settle_paths(&mut harness);
@@ -46109,6 +45733,7 @@ mod tests {
             vec![],
         );
         let thread = ComposerKey::Thread(source.clone());
+        app.update_public();
         app.open_thread(source.clone());
         app.thread_input = "返信への書きかけ".to_owned();
         app.quotes.insert(thread.clone(), quote(&reply));
@@ -46116,7 +45741,8 @@ mod tests {
         let key = channel_key(app);
         app.quotes.insert(key.clone(), quote(&source));
         app.channel_input = "移す文".to_owned();
-        app.quote_to_thread(0);
+        let channel = app.core.channels[0].id.clone();
+        app.quote_to_thread(&channel);
         assert_eq!(app.thread_input, "返信への書きかけ\n移す文");
         assert_eq!(quoted_in(app, &thread), Some(reply));
         assert!(app.channel_input.is_empty() && !app.quotes.contains_key(&key));
@@ -46232,6 +45858,7 @@ mod tests {
         app.update_public();
         app.core.channels[0].posts.last_mut().unwrap().quote =
             Some(PostQuote::whole("p-0".to_owned()));
+        app.update_public();
         app.select_channel(0);
         let mut harness = frame_harness(app);
         harness.run_steps(4);
@@ -46274,19 +45901,21 @@ mod tests {
             Some(source.clone()),
             vec![],
         );
+        app.update_public();
         app.open_thread(source.clone());
         let ctx = harness.ctx.clone();
         let ui = &mut egui::Ui::new(ctx, egui::Id::unique("test"), egui::UiBuilder::new());
         let app = harness.state_mut();
+        let channel = Arc::clone(&app.public.channels[0]);
         let action = PostAction::OpenQuoted(source.clone());
-        assert!(app.quote_action(ui, 0, Some(&source), action).is_none());
+        assert!(app.quote_action(ui, &channel, Some(&source), action).is_none());
         assert!(app.scroll_to_root && app.scroll_to_post.is_none());
         harness.run_steps(3);
         let app = harness.state_mut();
         assert!(!app.scroll_to_root);
         assert_eq!(app.flash.as_ref().map(|(post, _)| post), Some(&source));
         let action = PostAction::OpenQuoted(reply.clone());
-        assert!(app.quote_action(ui, 0, Some(&source), action).is_none());
+        assert!(app.quote_action(ui, &channel, Some(&source), action).is_none());
         harness.run_steps(6);
         let app = harness.state();
         assert!(app.scroll_to_post.is_none());
@@ -46571,6 +46200,7 @@ mod tests {
                     app.update_public();
                     app.invite_new_agent(0, None, Some("front".to_owned()));
                     app.core.channels[0].post(Member::User, body.clone(), None, vec![]);
+                    app.update_public();
                     app.select_channel(0);
                     let key = channel_key(&app);
                     let mut harness = frame_harness(app);
@@ -46824,6 +46454,7 @@ mod tests {
                 &author,
                 "根の文 と 続き".to_owned(),
             );
+            harness.state_mut().update_public();
             harness.state_mut().open_thread(source.clone());
             harness.run_steps(5);
             let columns: Vec<egui::Rect> = {
@@ -46988,6 +46619,7 @@ mod tests {
                     app.core.channels[0].post(Member::User, text.to_owned(), parent, vec![]);
                 }
                 let key = if thread {
+                    app.update_public();
                     app.open_thread(source.clone());
                     ComposerKey::Thread(source)
                 } else {
@@ -47130,6 +46762,7 @@ mod tests {
             translations.set_auto(auto);
             app.core.translations = crate::shared::Shared::new(translations);
             app.core.channels[0].post(Member::User, body.to_owned(), None, vec![]);
+            app.update_public();
             app.select_channel(0);
             let mut harness = frame_harness(app);
             harness.input_mut().time = Some(10.0);
@@ -48454,6 +48087,7 @@ mod tests {
         assert_eq!(head(&app), last_shown_before(&posts, 800));
         let id = app.core.channels[0].id.clone();
         // p-504 は窓より前の根。読み終えるまでは窓は動かず、窓の頭に読み込み中を出す。
+        app.update_public();
         app.open_place(&crate::inbox::Place::Post {
             channel: id.clone(),
             root: None,
@@ -48501,6 +48135,7 @@ mod tests {
         let roots = all_roots(&app);
         shrink_app(&mut app, 800);
         let id = app.core.channels[0].id.clone();
+        app.update_public();
         app.open_place(&crate::inbox::Place::Post {
             channel: id.clone(),
             root: None,
@@ -48595,7 +48230,9 @@ mod tests {
         assert!(expected.is_some());
         app.close_thread();
         shrink_app(&mut app, 800);
+        app.update_public();
         app.open_thread("p-504".to_owned());
+        app.update_public();
         assert_eq!(app.shown_thread(), Some((0, "p-504".to_owned())));
         assert!(app.thread_line.is_none());
         assert_eq!(app.pending_thread_line.as_deref(), Some("p-504"));
@@ -48742,6 +48379,7 @@ mod tests {
         assert!(expected.is_some());
         app.close_thread();
         shrink_app(&mut app, 800);
+        app.update_public();
         app.open_thread("p-504".to_owned());
         let mut harness = harness(app);
         harness.step();
@@ -48773,6 +48411,7 @@ mod tests {
         shrink_app(&mut app, 800);
         app.core.window.inline = false;
         let id = app.core.channels[0].id.clone();
+        app.update_public();
         app.open_place(&crate::inbox::Place::Post {
             channel: id.clone(),
             root: None,
@@ -48996,6 +48635,7 @@ mod tests {
             let data = tempfile::tempdir().unwrap();
             let mut app = store_with_mixed(dir.path(), data.path(), 900);
             shrink_app(&mut app, 800);
+            app.update_public();
             app.select_channel(0);
             let id = app.core.channels[0].id.clone();
             app.channel_tops.insert(
@@ -49006,7 +48646,9 @@ mod tests {
                     bottom: false,
                 },
             );
-            assert_eq!(app.want_post(0, "p-504"), Ok(false));
+            app.update_public();
+            let channel = app.core.channels[0].id.clone();
+            assert_eq!(app.want_post(&channel, "p-504"), Ok(false));
             let done = app.core.window.finished().remove(0);
             let crate::post_window::Done::Widen(job, read) = done else {
                 panic!("広げる読みの答えではない");
@@ -49574,7 +49216,7 @@ mod tests {
                 app.core
                     .trim_due
                     .map(|at| at.saturating_duration_since(now)),
-                app.trim_wait,
+                app.core.trim_wait,
                 app.core
                     .trim_retry
                     .values()
@@ -49623,7 +49265,7 @@ mod tests {
             - std::time::Instant::now();
         let wait = harness
             .state()
-            .trim_wait
+            .core.trim_wait
             .unwrap_or_else(|| panic!("{}", dump(&harness, step)));
         assert!(
             wait <= crate::post_window::TRIM_AFTER,
@@ -49644,7 +49286,7 @@ mod tests {
         let step = "時刻を近くしたフレーム";
         let wait = harness
             .state()
-            .trim_wait
+            .core.trim_wait
             .unwrap_or_else(|| panic!("{}", dump(&harness, step)));
         assert!(wait <= Duration::from_secs(5), "{}", dump(&harness, step));
         assert!(repaint_delay(&harness) <= wait, "{}", dump(&harness, step));
@@ -49675,12 +49317,12 @@ mod tests {
             "{}",
             dump(&harness, step)
         );
-        assert_eq!(harness.state().trim_wait, None, "{}", dump(&harness, step));
+        assert_eq!(harness.state().core.trim_wait, None, "{}", dump(&harness, step));
         for frame in 0..12 {
             harness.run_steps(1);
             let step = format!("捨てたあとの {frame} フレーム目");
             let app = harness.state();
-            assert_eq!(app.trim_wait, None, "{}", dump(&harness, &step));
+            assert_eq!(app.core.trim_wait, None, "{}", dump(&harness, &step));
             assert!(
                 app.core.trim_due.is_none() && app.core.trim_retry.is_empty(),
                 "{}",
@@ -49985,6 +49627,7 @@ mod tests {
         app.core.channels[0]
             .read
             .set(channel::ReadPlace::Top, "p-899".to_owned());
+        app.update_public();
         app.select_channel(0);
         let mut harness = frame_harness(app);
         harness.run_steps(3);
@@ -50035,12 +49678,14 @@ mod tests {
         let other = add_channel(&mut app, dir.path(), "other");
         shrink_app(&mut app, 800);
         let id = app.core.channels[0].id.clone();
+        app.update_public();
         app.open_place(&crate::inbox::Place::Post {
             channel: id.clone(),
             root: None,
             post: "p-504".to_owned(),
         });
         // A → B → A と、答えを受け取る前に移って戻る。
+        app.update_public();
         app.select_channel(other);
         app.select_channel(0);
         app.finish_window_jobs();
@@ -50310,6 +49955,7 @@ mod tests {
         shrink_app(&mut app, 800);
         let id = app.core.channels[0].id.clone();
         // p-617 へ飛ぶと、窓は 400 から（区切り 2 から）。
+        app.update_public();
         app.open_place(&crate::inbox::Place::Post {
             channel: id.clone(),
             root: None,
@@ -50338,6 +49984,7 @@ mod tests {
         shrink_app(&mut app, 800);
         let id = app.core.channels[0].id.clone();
         // p-617 へ飛ぶと、窓は 400 から（区切り 2 から）。新しい頭の 1 つ前に描く投稿は p-399（返信のある根）。
+        app.update_public();
         app.open_place(&crate::inbox::Place::Post {
             channel: id.clone(),
             root: None,
@@ -50364,6 +50011,7 @@ mod tests {
         let other = add_channel(&mut app, dir.path(), "other");
         shrink_app(&mut app, 800);
         let id = app.core.channels[0].id.clone();
+        app.update_public();
         app.open_place(&crate::inbox::Place::Post {
             channel: id.clone(),
             root: Some("p-504".to_owned()),
@@ -50393,6 +50041,7 @@ mod tests {
         let full = counted(&app, &roots);
         shrink_app(&mut app, 800);
         let id = app.core.channels[0].id.clone();
+        app.update_public();
         app.open_place(&crate::inbox::Place::Post {
             channel: id.clone(),
             root: None,
@@ -50424,6 +50073,7 @@ mod tests {
         // DB のファイルを持たない（頼めない）裏の糸。
         app.core.window = crate::post_window::Worker::new(None);
         let id = app.core.channels[0].id.clone();
+        app.update_public();
         app.open_place(&crate::inbox::Place::Post {
             channel: id.clone(),
             root: None,
@@ -50449,6 +50099,7 @@ mod tests {
         app.core.window.inline = false;
         app.core.window.stop_thread_for_test();
         // 止まる前に送ってあった頼み（根 p-504 のスレッドを開くための、窓を広げる読み）。
+        app.update_public();
         app.open_thread("p-504".to_owned());
         assert!(app.open_thread.is_none());
         // 送り口を外したので、次に送ると糸を立て直す。もう一度止まった形にする。
@@ -50503,7 +50154,9 @@ mod tests {
             crate::channel_counts::MarkPlace::At(504, None)
         ));
         app.core.db.as_ref().unwrap().hide_posts_for_test(true);
+        app.update_public();
         app.open_thread("p-504".to_owned());
+        app.update_public();
         assert_eq!(app.shown_thread(), Some((0, "p-504".to_owned())));
         app.finish_window_jobs();
         assert!(app.open_thread.is_none());
@@ -50581,6 +50234,7 @@ mod tests {
             crate::channel_counts::MarkPlace::At(504, None)
         ));
         app.core.db.as_ref().unwrap().hide_posts_for_test(true);
+        app.update_public();
         app.open_place(&crate::inbox::Place::Post {
             channel: id.clone(),
             root: None,
@@ -51818,6 +51472,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         app.core.channels[0].post(Member::User, "はじめのメモ".to_owned(), None, vec![]);
+        app.update_public();
         app.select_channel(0);
         let mut harness = harness(app);
         harness.run_steps(3);
@@ -55652,6 +55307,7 @@ mod tests {
         app.select_channel(0);
         assert!(!app.toasts.texts().contains(&text.as_str()));
         app.core.channels[0].workspace = None;
+        app.update_public();
         app.select_channel(0);
         app.select_channel(0);
         let count = app
@@ -59424,6 +59080,7 @@ mod tests {
             };
             app.core.channels[index].post(author, format!("post {number}"), None, vec![]);
         }
+        app.update_public();
         app.select_channel(index);
         index
     }
@@ -59471,6 +59128,7 @@ mod tests {
                 vec![],
             );
         }
+        app.update_public();
         app.open_thread(root.clone());
         let mut harness = harness(app);
         harness.run_steps(4);
@@ -59802,6 +59460,7 @@ mod tests {
                         vec![],
                     ));
                 }
+                app.update_public();
                 app.select_channel(0);
                 if thread {
                     app.open_thread(root);
@@ -59815,7 +59474,8 @@ mod tests {
                     harness.query_all_by_label_contains(&latest).count() > 0
                 };
                 assert!(!away(&harness), "一番下から始める {thread}");
-                harness.state_mut().scroll_to(0, &ids[38]);
+                let channel = harness.state().core.channels[0].id.clone();
+                harness.state_mut().scroll_to(&channel, &ids[38]);
                 harness.run_steps(20);
                 let place = |harness: &Harness<'static, TanacodeApp>| {
                     harness
@@ -60241,6 +59901,7 @@ mod tests {
                 }),
             });
             if in_thread {
+                app.update_public();
                 app.open_thread(root);
             }
             let mut harness = harness_sized(app, egui::vec2(1440.0, 600.0));
@@ -60397,6 +60058,7 @@ mod tests {
         app.select_channel(1);
         app.start_naming_thread(root);
         assert!(app.naming_thread.is_some());
+        app.update_public();
         app.undo(undo[0].clone());
         // 同じ位置に #a が戻り、そこへ移る。#b のスレッドは閉じる。
         assert_eq!(app.view(), View::Channel(1));
@@ -60424,6 +60086,7 @@ mod tests {
         }
         // 前にあるチャンネルをアーカイブしても、#b を見たまま。
         let root = app.core.channels[2].post(Member::User, "件".to_owned(), None, Vec::new());
+        app.update_public();
         app.open_thread(root.clone());
         app.archive_channel(1);
         assert_eq!(shown(&app).as_deref(), Some("b"));
@@ -61249,10 +60912,10 @@ mod tests {
                 .get(&key)
                 .is_some_and(|agent| agent.departed)
         );
-        assert!(!app.departed_name_clash(&key));
+        assert!(!departed_name_clash(&Public::of(&app.core), &key));
         app.invite_new_agent(0, None, Some("reviewer".to_owned()));
-        assert!(app.departed_name_clash(&key));
-        assert!(app.author_tag(&Member::Agent(key.clone()), "").departed);
+        assert!(departed_name_clash(&Public::of(&app.core), &key));
+        assert!(app.author_tag(&Public::of(&app.core), &Member::Agent(key.clone()), "").departed);
         // チャンネルを消すと、名簿も画面から外れる
         app.archive_channel(0);
         drop(app);

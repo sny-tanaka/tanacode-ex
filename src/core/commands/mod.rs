@@ -9,7 +9,7 @@ mod lists;
 mod settings;
 mod talk;
 
-pub(crate) use channels::{ChannelsCommand, ChannelsEffect};
+pub(crate) use channels::{ChannelsCommand, ChannelsEffect, WrittenPost};
 pub(crate) use input::{
     InputCommand, InputEffect, InputPlace, Returned, ReturnedFiles, ReturnedInput,
 };

@@ -7,7 +7,10 @@ use crate::{
     runtime::PostsRead,
     store,
 };
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 /// メモリに持つ範囲より前の投稿を読む依頼を待っている間に、その範囲より前で直した投稿（直した後の形）。
 /// ほかのスレッドの答えは、依頼した時より後の変更を差し替えて使います（捨てて読み直さないので、続けて直されても必ず終わる）。
@@ -133,6 +136,22 @@ impl ThreadSummary {
 
 /// 投稿の下に出す作業の終わり方 1 つ（エージェントの名前・終わり方・「もう一度依頼」で始められなかった理由）。
 pub(crate) type WorkEndRow = (String, channel::WorkEnd, Option<String>);
+
+/// `Core::work_ends` と `Public::work_ends` の中身。
+pub(crate) fn work_ends(
+    post: &Post,
+    refusals: &HashMap<(String, String), String>,
+    name_of: impl Fn(&Member) -> String,
+) -> Vec<WorkEndRow> {
+    let marks = post.quiet.iter();
+    marks
+        .map(|mark| {
+            let name = name_of(&Member::Agent(mark.agent.clone()));
+            let spot = (post.id.clone(), mark.agent.clone());
+            (name, mark.end, refusals.get(&spot).cloned())
+        })
+        .collect()
+}
 
 impl Core {
     /// 投稿をチャンネルに加え、画像を保存先に置きます。投稿の ID と、保存した画像の名前を返します。
@@ -549,14 +568,7 @@ impl Core {
 
     /// 投稿で始めた作業の、投稿からはわからない終わり方（エージェントの名前と、「もう一度依頼」で始められなかった理由と）。
     pub(crate) fn work_ends(&self, post: &Post) -> Vec<WorkEndRow> {
-        post.quiet
-            .iter()
-            .map(|mark| {
-                let name = self.member_name(&Member::Agent(mark.agent.clone()));
-                let spot = (post.id.clone(), mark.agent.clone());
-                (name, mark.end, self.ask_refusals.get(&spot).cloned())
-            })
-            .collect()
+        work_ends(post, &self.ask_refusals, |member| self.member_name(member))
     }
 
     /// 見えているスレッドの行に出す投稿（名前の無いスレッドの根と、最後の返信）のうち、読み込んだ範囲より前の物を、チャンネル

@@ -20,13 +20,6 @@ pub(crate) enum InputEffect {
     /// 予約が変わったので、予約から作った文を捨てる。
     ScheduleChanged(ScheduleChange),
     /// 取り消した物か断った物を、入力欄に戻す。画面は、受け取ったその場で下書きに保存する。
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "使うのは、送信と取り消しを操作に置き換える C2 と B"
-        )
-    )]
     Return(Box<ReturnedInput>),
 }
 
@@ -47,15 +40,12 @@ pub(crate) struct ReturnedInput {
 
 /// 入力欄の場所。
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "使うのは、送信と取り消しを操作に置き換える C2 と B"
-    )
-)]
 pub(crate) enum InputPlace {
     /// 1 対 1 の会話（エージェントの ID）。下書きは保存しない。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "使うのは、送信と取り消しを操作に置き換える C2")
+    )]
     Agent(String),
     /// チャンネルの直下（チャンネルの ID）。
     Channel(String),
@@ -65,13 +55,6 @@ pub(crate) enum InputPlace {
 
 /// 欄に書きかけがあるときに、戻す位置。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "使うのは、送信と取り消しを操作に置き換える C2 と B"
-    )
-)]
 pub(crate) enum Returned {
     /// 断った物。待つ間に書いた文より先に送ろうとした物なので、前に戻す。
     Front,
@@ -81,13 +64,6 @@ pub(crate) enum Returned {
 
 /// 戻す添付。
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "使うのは、送信と取り消しを操作に置き換える C2 と B"
-    )
-)]
 pub(crate) enum ReturnedFiles {
     /// 保存先にある物の名前と、そのうち画像の元の名前（分からなければ空）。画面が開き直す。
     Stored {

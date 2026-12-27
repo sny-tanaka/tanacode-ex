@@ -249,7 +249,7 @@ impl Core {
 }
 
 /// 足しかけの自作スタンプ。
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct StampDraft {
     /// 取り込んだ画像（`stamps/` の中のファイル名）。
     pub image: Option<String>,

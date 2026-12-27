@@ -15,6 +15,7 @@ mod settings;
 mod talk;
 
 pub(crate) use agents::AgentHead;
+pub(crate) use channels::scheduled_root;
 
 use super::{ArchivedAgent, Core};
 use crate::shared::Touched;

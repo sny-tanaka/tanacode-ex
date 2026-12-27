@@ -67,13 +67,14 @@ pub(crate) use archive::{ArchiveKind, Archived};
 #[cfg(test)]
 pub(crate) use archive::{PruneWait, gate_allows_delete};
 pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
-pub(crate) use attached::{card_line, info_line, shown_in};
+pub(crate) use attached::{card_line, info_line, path_in, shown_in};
 pub(crate) use channels::ChannelDraft;
 pub(crate) use clock::{Clock, SYNC_TICK};
+pub(crate) use public::scheduled_root;
 pub(crate) use commands::{
     ChannelsCommand, ChannelsEffect, Command, InputCommand, InputEffect, InputPlace, ListsCommand,
     ListsEffect, Returned, ReturnedFiles, ReturnedInput, SettingsCommand, SettingsEffect,
-    TalkEffect,
+    TalkEffect, WrittenPost,
 };
 #[cfg(test)]
 pub(crate) use config::RestartReply;
@@ -112,7 +113,7 @@ pub(crate) use plugins::{
     plugin_sections, short_folder_name,
 };
 pub(crate) use posts::{
-    AddedPost, PostChangeError, PostImages, PrefixEdit, ThreadSummary, WorkEndRow,
+    AddedPost, PostChangeError, PostImages, PrefixEdit, ThreadSummary, WorkEndRow, work_ends,
 };
 pub(crate) use publish::{
     BODY_PREVIEW_CHARS, Followers, NewPost, PLACE_THREAD_CHARS, body_preview, one_line,
@@ -146,7 +147,9 @@ pub(crate) use timers::{
     IdleFacts, IdleStep, WALL_CLOCK_CHECK, fit_notice, idle_deadline, idle_step,
 };
 pub(crate) use viewing::{OpenConversations, ReadBottom, Screen, Shown, ViewedPlace, Viewing};
-pub(crate) use window::{KeptPosts, WantError, Widening, head_hidden};
+#[cfg(test)]
+pub(crate) use window::KeptPosts;
+pub(crate) use window::{ShownRange, ShownRanges, head_hidden};
 #[cfg(test)]
 pub(crate) use worktrees::{CleanupOutcome, InUseCheck, PrepareEvent};
 pub(crate) use worktrees::{Preparing, WorktreeCleanup, WorktreePrepare};
@@ -368,7 +371,7 @@ pub(crate) struct Core {
     /// そのあとで DB に書けた（`db_written`）。次の `Core::step` で `seen_unsaved` を付け直す。
     pub seen_retry: bool,
     /// 「もう一度依頼」で始められなかった理由（投稿とエージェントの ID ごと）。投稿の下のボタンの後ろに出す。
-    pub ask_refusals: HashMap<(String, String), String>,
+    pub ask_refusals: Kept<HashMap<(String, String), String>>,
     /// メモリに持つ範囲より前の投稿を直すたびに進む通し番号。
     pub edit_seq: u64,
     /// この起動で削除した、メモリに持つ範囲より前の投稿の ID（検索の結果から外すため。毎フレーム DB を読まない）。
@@ -397,6 +400,9 @@ pub(crate) struct Core {
     /// 遠い所を捨てる要約を作れなかった・依頼できなかったチャンネルの、依頼し直してよい時刻（`TRIM_RETRY` 後。見ている・
     /// 見ていないによらず、この時刻より前は依頼しない。読めないまま、描くたびに DB を読み直さないように）。
     pub trim_retry: HashMap<String, Instant>,
+    /// 最後の回に、遠い所を捨てる処理が頼んだ一番短い待ち（テストで確かめる）。
+    #[cfg(test)]
+    pub trim_wait: Option<Duration>,
     /// 受信箱の本文を別のスレッドで読めなかった（続けて読めない間は、知らせを出し直さない）。
     pub inbox_read_failed: bool,
     /// アーカイブしたチャンネルの数（`archived_channel_count`）。`None` なら次に描くときに数え直す。
@@ -447,7 +453,7 @@ pub(crate) struct Core {
     /// プランモードが無くなったことを添えます（`with_plan_mode_note`）。
     pub plan_mode_notes: HashSet<String>,
     /// エージェントから人へのメンションの知らせ（新しい順）。
-    pub notices: Vec<MentionNotice>,
+    pub notices: Kept<Vec<MentionNotice>>,
     /// 人へのメンションが届いたので、ウィンドウに注意を引く。
     pub attention: bool,
     /// スマホへのプッシュ通知を送る係へ知らせを渡す口（遠隔操作が動いている間だけ）。
@@ -621,7 +627,7 @@ impl Core {
             deleted_channels: HashSet::new(),
             seen_unsaved: Vec::new(),
             seen_retry: false,
-            ask_refusals: HashMap::new(),
+            ask_refusals: Kept::default(),
             edit_seq: 0,
             deleted_far: HashSet::new(),
             window,
@@ -635,6 +641,8 @@ impl Core {
             trim_wanted: HashSet::new(),
             trim_due: None,
             trim_retry: HashMap::new(),
+            #[cfg(test)]
+            trim_wait: None,
             inbox_read_failed: false,
             archived_channel_count: None,
             archive_prune_at: None,
@@ -659,7 +667,7 @@ impl Core {
             queue_ends: VecDeque::new(),
             resume_inbox: true,
             plan_mode_notes: HashSet::new(),
-            notices: Vec::new(),
+            notices: Kept::default(),
             attention: false,
             push_sender: None,
             #[cfg(test)]

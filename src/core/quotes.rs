@@ -7,7 +7,7 @@ use super::{
     post_clock, quotable,
 };
 use crate::{
-    channel::{Attached, Member, Post, PostQuote},
+    channel::{Attached, Channel, Member, Post, PostQuote},
     icon_id::Icon,
     l10n::L10n,
     part::{Cited, Part},
@@ -31,6 +31,41 @@ pub(crate) struct QuoteView {
 }
 
 impl QuoteView {
+    /// 引用した投稿の、出す中身。今の元の投稿から作ります（直せば今の中身、消せば消したことだけ）。元が読み込んだ範囲より前でも、
+    /// DB を読むのは初めての 1 度だけです（`Channel::find_any`）。
+    pub(crate) fn of_post(
+        l: &L10n,
+        channel: &Channel,
+        quote: &PostQuote,
+        now: u64,
+        name_of: impl Fn(&Member) -> String,
+    ) -> Self {
+        let gone = |icon: Option<Icon>, head: String| Self {
+            author: Member::User,
+            name: String::new(),
+            icon,
+            tag: None,
+            head,
+            clock: None,
+        };
+        let Some(post) = channel.find_any(&quote.post) else {
+            return gone(None, l.t("quote_unreadable"));
+        };
+        if post.deleted() {
+            return gone(Some(Icon::Trash), l.t("quote_deleted"));
+        }
+        let (icon, head) = quote_head(l, &post);
+        Self {
+            author: post.author.clone(),
+            name: name_of(&post.author),
+            icon,
+            tag: None,
+            head,
+            clock: Some(post_clock(post.created_at, now)),
+        }
+        .cite(l, &crate::part::cited(&post.text, false, quote.part))
+    }
+
     /// 押して元の投稿へ飛べるか。
     pub(crate) fn live(&self) -> bool {
         self.clock.is_some()
@@ -212,72 +247,49 @@ impl Core {
         )
     }
 
-    /// 引用した投稿の、出す中身。今の元の投稿から作ります（直せば今の中身、消せば消したことだけ）。元が読み込んだ範囲より前でも、
-    /// DB を読むのは初めての 1 度だけです（`Channel::find_any`）。
+    /// 引用した投稿の、出す中身（[`QuoteView::of_post`]）。
     pub(crate) fn quote_view(&self, index: usize, quote: &PostQuote, now: u64) -> QuoteView {
-        let gone = |icon: Option<Icon>, head: String| QuoteView {
-            author: Member::User,
-            name: String::new(),
-            icon,
-            tag: None,
-            head,
-            clock: None,
-        };
-        let Some(post) = self.channels[index].find_any(&quote.post) else {
-            return gone(None, self.l.t("quote_unreadable"));
-        };
-        if post.deleted() {
-            return gone(Some(Icon::Trash), self.l.t("quote_deleted"));
-        }
-        let (icon, head) = self.quote_head(&post);
-        QuoteView {
-            author: post.author.clone(),
-            name: self.member_name(&post.author),
-            icon,
-            tag: None,
-            head,
-            clock: Some(post_clock(post.created_at, now)),
-        }
-        .cite(&self.l, &crate::part::cited(&post.text, false, quote.part))
+        let channel = &self.channels[index];
+        QuoteView::of_post(&self.l, channel, quote, now, |member| self.member_name(member))
     }
+}
 
-    /// 引用に出す、投稿の種類の印と書き出し。
-    pub(crate) fn quote_head(&self, post: &Post) -> (Option<Icon>, String) {
-        use crate::card::CardKind;
-        let text = body_preview(&post.text);
-        if let Some(card) = &post.card {
-            let answer = card
-                .answered
-                .as_ref()
-                .map(|answered| format!(" → {}", first_line(&answered.text)))
-                .unwrap_or_default();
-            let (icon, title) = match &card.kind {
-                CardKind::Question { questions } => (
-                    Icon::Question,
-                    questions.first().map(|asked| asked.question.clone()),
-                ),
-                CardKind::Permission { description, .. } => (Icon::Lock, description.clone()),
-                _ => return (None, text),
-            };
-            let title = title.map_or(text, |title| body_preview(&title));
-            return (Some(icon), format!("{title}{answer}"));
-        }
-        if !text.is_empty() {
-            let code = post.text.trim_start().starts_with("```");
-            return (code.then_some(Icon::Code), text);
-        }
-        let files: Vec<String> = post
-            .attached()
-            .filter(|item| match item {
-                Attached::Stored(name) => crate::post_file::is_file(name),
-                Attached::Linked(_) => true,
-            })
-            .map(|item| item.name())
-            .collect();
-        match (inline_images(&post.images), files.is_empty()) {
-            (0, true) => (None, String::new()),
-            (0, false) => (Some(Icon::File), files.join(", ")),
-            (count, _) => (Some(Icon::Image), self.l.tn("quote_images", count)),
-        }
+/// 引用に出す、投稿の種類のアイコンと書き出し。
+fn quote_head(l: &L10n, post: &Post) -> (Option<Icon>, String) {
+    use crate::card::CardKind;
+    let text = body_preview(&post.text);
+    if let Some(card) = &post.card {
+        let answer = card
+            .answered
+            .as_ref()
+            .map(|answered| format!(" → {}", first_line(&answered.text)))
+            .unwrap_or_default();
+        let (icon, title) = match &card.kind {
+            CardKind::Question { questions } => (
+                Icon::Question,
+                questions.first().map(|asked| asked.question.clone()),
+            ),
+            CardKind::Permission { description, .. } => (Icon::Lock, description.clone()),
+            _ => return (None, text),
+        };
+        let title = title.map_or(text, |title| body_preview(&title));
+        return (Some(icon), format!("{title}{answer}"));
+    }
+    if !text.is_empty() {
+        let code = post.text.trim_start().starts_with("```");
+        return (code.then_some(Icon::Code), text);
+    }
+    let files: Vec<String> = post
+        .attached()
+        .filter(|item| match item {
+            Attached::Stored(name) => crate::post_file::is_file(name),
+            Attached::Linked(_) => true,
+        })
+        .map(|item| item.name())
+        .collect();
+    match (inline_images(&post.images), files.is_empty()) {
+        (0, true) => (None, String::new()),
+        (0, false) => (Some(Icon::File), files.join(", ")),
+        (count, _) => (Some(Icon::Image), l.tn("quote_images", count)),
     }
 }

@@ -3,7 +3,6 @@ app.rs cancel_queued 6
 app.rs clear_sent 3
 app.rs command_suggestions 4
 app.rs composer 12
-app.rs deliver 1 共有
 app.rs draft_channel 1 共有
 app.rs file_suggestions 3
 app.rs focus_shown_composer 2 共有
@@ -36,7 +35,6 @@ app.rs sync_drafts_at 1 共有
 app.rs typed_resource_mentions 1
 app.rs usage_resume_times 1 共有
 attach.rs open_stored 1
-attach.rs place_attachments 1 共有
 attach.rs settle_attachments 1 共有
 attach.rs start_copy 1
 entry_quote.rs restore_entry_quote 1 共有

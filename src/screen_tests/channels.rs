@@ -88,3 +88,226 @@ fn 右下の知らせを閉じると_その_1_件だけが消える() {
     let left: Vec<&str> = notices.iter().map(|notice| notice.text.as_str()).collect();
     assert_eq!(left, ["古い知らせ"]);
 }
+
+/// 既存のテストが、チャンネルを位置で指して呼ぶための関数。操作はどれも [`ChannelsCommand`] を通し、頼んだ結果を、フレームを
+/// 進めずにその場で反映します。
+mod by_index {
+    use crate::app::*;
+    use crate::core::{KeptPosts, NewPost, PostChangeError, PostImages};
+    use crate::post_window::{BuildJob, Built, ReadError, WidenJob, Widened};
+
+    impl TanacodeApp {
+        /// 操作を頼み、画面への依頼（`Effect`）もその場で反映します。`now` は画面の時刻。
+        fn run_channels(&mut self, command: ChannelsCommand, now: f64) {
+            let mut shown = self.shown_at(now);
+            let _ = self.on_core(|core| core.run(Command::Channels(command), &mut shown));
+        }
+
+        fn channel_id(&self, index: usize) -> String {
+            self.core.channels[index].id.clone()
+        }
+
+        pub(in crate::app) fn post(&mut self, thread: bool, now: f64) {
+            self.update_public();
+            if let Some((key, post)) = self.take_written(thread) {
+                self.own_post = Some(key);
+                self.run_channels(ChannelsCommand::Publish(Box::new(post)), now);
+            }
+        }
+
+        pub(in crate::app) fn schedule_post(&mut self, thread: bool, at: u64) {
+            self.update_public();
+            self.schedule_written(thread, at);
+            self.show_effects();
+        }
+
+        pub(in crate::app) fn cancel_scheduled_post(
+            &mut self,
+            index: usize,
+            post: &crate::scheduled::ScheduledPost,
+        ) {
+            self.update_public();
+            let channel = Arc::clone(&self.public.channels[index]);
+            self.take_back_scheduled(&channel, post);
+            self.show_effects();
+        }
+
+        pub(in crate::app) fn post_action(&mut self, index: usize, action: PostAction, _now: f64) {
+            self.update_public();
+            self.act_on_post(&self.channel_id(index), action);
+            self.show_effects();
+        }
+
+        pub(in crate::app) fn ask_again(
+            &mut self,
+            index: usize,
+            post: &str,
+            agent: &str,
+            now: f64,
+        ) {
+            let command = ChannelsCommand::AskAgain {
+                channel: self.channel_id(index),
+                post: post.to_owned(),
+                agent: agent.to_owned(),
+            };
+            self.run_channels(command, now);
+        }
+
+        pub(in crate::app) fn delete_own_post(&mut self, index: usize, post: &str) {
+            let command = ChannelsCommand::DeletePost {
+                channel: self.channel_id(index),
+                post: post.to_owned(),
+            };
+            self.run_channels(command, 0.0);
+        }
+
+        pub(in crate::app) fn open_notice(&mut self, position: usize) {
+            self.update_public();
+            self.follow_notice(self.core.notices[position].clone());
+            self.show_effects();
+        }
+
+        pub(in crate::app) fn widen_for_spacer(&mut self, index: usize) {
+            let channel = self.channel_id(index);
+            self.run_channels(ChannelsCommand::WidenAbove { channel }, 0.0);
+        }
+
+        // コアの同じ名前の関数を呼び、画面への依頼をその場で反映する。
+
+        pub(in crate::app) fn change_post<R>(
+            &mut self,
+            channel: usize,
+            id: &str,
+            change: impl FnOnce(&mut Post) -> (R, bool),
+        ) -> Result<Option<R>, PostChangeError> {
+            self.on_core(|core| core.change_post(channel, id, change))
+        }
+
+        pub(in crate::app) fn react(
+            &mut self,
+            index: usize,
+            post: &str,
+            name: &str,
+            by: Member,
+            on: bool,
+            now: f64,
+        ) -> Result<bool, String> {
+            let shown = self.shown_at(now);
+            self.on_core(|core| core.react(index, post, name, by, on, &shown))
+        }
+
+        pub(in crate::app) fn delete_post(
+            &mut self,
+            index: usize,
+            post: &str,
+            by: &Member,
+        ) -> Result<Result<(), String>, PostChangeError> {
+            self.on_core(|core| core.delete_post(index, post, by))
+        }
+
+        pub(in crate::app) fn publish_with_images(
+            &mut self,
+            index: usize,
+            author: Member,
+            post: NewPost,
+            now: f64,
+        ) -> (String, Vec<Member>) {
+            let shown = self.shown_at(now);
+            self.on_core(|core| core.publish_with_images(index, author, post, &shown))
+        }
+
+        /// 画像の無い投稿をします。投稿の ID とメンションした相手を返します。
+        pub(in crate::app) fn publish(
+            &mut self,
+            index: usize,
+            author: Member,
+            text: String,
+            parent: Option<String>,
+            now: f64,
+        ) -> (String, Vec<Member>) {
+            self.publish_with_images(
+                index,
+                author,
+                NewPost {
+                    parts: UserText::own(&text),
+                    text,
+                    parent,
+                    images: PostImages::New(Vec::new()),
+                    files: Vec::new(),
+                    quote: None,
+                },
+                now,
+            )
+        }
+
+        pub(in crate::app) fn save_saved(&mut self) {
+            self.on_core(Core::save_saved);
+        }
+
+        pub(in crate::app) fn add_stamp(&mut self, draft: &StampDraft) -> Result<(), String> {
+            self.on_core(|core| core.add_stamp(draft))
+        }
+
+        pub(in crate::app) fn remove_stamp(&mut self, name: &str) {
+            self.on_core(|core| core.remove_stamp(name));
+        }
+
+        pub(in crate::app) fn deliver(
+            &mut self,
+            index: usize,
+            delivery: Delivery,
+            now: f64,
+        ) -> Option<String> {
+            let shown = self.shown_at(now);
+            self.on_core(|core| core.deliver(index, delivery, &shown))
+        }
+
+        // 投稿の範囲の読み込み。残す物は、縮める物があるかによらず、全部のチャンネルの分を渡す。
+
+        fn all_ranges(&self) -> ShownRanges {
+            let channels = self.core.channels.iter();
+            let ranges = channels.map(|channel| (channel.id.clone(), self.shown_range(&channel.id)));
+            ShownRanges(ranges.collect())
+        }
+
+        pub(in crate::app) fn finish_window_jobs(&mut self) {
+            self.forget_pending_line();
+            let (ranges, bottom) = (self.all_ranges(), self.read_bottom.clone());
+            let shown = self.shown_now();
+            self.on_core(|core| core.sync_ranges(&ranges, &bottom, &shown));
+        }
+
+        pub(in crate::app) fn request_trims(&mut self) {
+            let ranges = self.all_ranges();
+            self.on_core(|core| core.request_trims(&ranges));
+        }
+
+        pub(in crate::app) fn refresh_heads(&mut self) {
+            if let View::Channel(index) = self.view() {
+                self.on_core(|core| core.refresh_head(index));
+            }
+        }
+
+        pub(in crate::app) fn kept_posts(&self, index: usize, trim: bool) -> KeptPosts {
+            self.shown_range(&self.core.channels[index].id).kept(trim)
+        }
+
+        pub(in crate::app) fn window_built(
+            &mut self,
+            job: &BuildJob,
+            read: Result<Built, ReadError>,
+        ) {
+            let ranges = self.all_ranges();
+            self.on_core(|core| core.range_built(job, read, &ranges));
+        }
+
+        pub(in crate::app) fn window_widened(
+            &mut self,
+            job: &WidenJob,
+            read: Result<Widened, ReadError>,
+        ) {
+            let shown = self.shown_now();
+            self.on_core(|core| core.range_widened(job, read, &shown));
+        }
+    }
+}

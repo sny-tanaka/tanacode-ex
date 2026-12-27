@@ -116,13 +116,16 @@ impl Core {
 
     /// 投稿に付いた物の場所。
     pub(crate) fn attached_path(&self, item: &Attached) -> Option<PathBuf> {
-        match item {
-            Attached::Stored(name) => self
-                .post_images_dir
-                .as_deref()
-                .filter(|_| crate::post_image::valid_name(name))
-                .map(|dir| dir.join(name)),
-            Attached::Linked(path) => Some(path.clone()),
-        }
+        path_in(self.post_images_dir.as_deref(), item)
+    }
+}
+
+/// 投稿に付いた物の場所（`dir` は保存先）。
+pub(crate) fn path_in(dir: Option<&Path>, item: &Attached) -> Option<PathBuf> {
+    match item {
+        Attached::Stored(name) => dir
+            .filter(|_| crate::post_image::valid_name(name))
+            .map(|dir| dir.join(name)),
+        Attached::Linked(path) => Some(path.clone()),
     }
 }

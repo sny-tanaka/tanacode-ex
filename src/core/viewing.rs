@@ -75,6 +75,8 @@ pub(crate) struct Screen {
     /// 投稿の一覧が、前の描画で一番下まで表示されていたか。
     pub bottom: ReadBottom,
     pub open: OpenConversations,
+    /// 投稿の範囲を縮めても残す物。
+    pub ranges: super::ShownRanges,
     /// ウィンドウを閉じる要求が届いていれば、エディタで保存していないファイル。
     pub close: Option<super::quit::Unsaved>,
 }

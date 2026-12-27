@@ -536,6 +536,7 @@ impl Core {
         // 保存した物からは、消したことを書くときに DB の側が落とす（`db` の `forget_quoted_parts`）。
         self.forget_quoted_parts(post);
         self.save_channel(index);
+        self.scheduled.posts_changed_elsewhere();
         self.forget_translation(&text);
         self.forget_saved_post(post);
         Ok(Ok(()))

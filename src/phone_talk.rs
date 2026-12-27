@@ -48,7 +48,7 @@ impl TanacodeApp {
         for index in opened {
             let key = self.core.agents[index].key.clone();
             self.refresh_phone_todos(&key);
-            let tasks = self.tasks_of(index, now);
+            let tasks = self.core.tasks_of(index, now);
             let rows: Vec<Value> = tasks
                 .iter()
                 .filter(|task| task.state == tasks::TaskState::Running)
@@ -127,7 +127,7 @@ impl TanacodeApp {
     pub(super) fn phone_talk_head(&self, index: usize) -> Value {
         let agent = &self.core.agents[index];
         let kept = |found: Option<&Value>| found.cloned().unwrap_or_else(|| json!([]));
-        let (tokens, window) = self.context_usage_of(index);
+        let (tokens, window) = self.core.context_usage_of(index);
         json!({
             "todos": kept(self.phone_talk.todos.get(&agent.key).map(|(_, rows)| rows)),
             "tasks": kept(self.phone_talk.tasks.get(&agent.key)),
@@ -138,7 +138,7 @@ impl TanacodeApp {
 
     /// エージェントの画面に出す、会話の様子（コンテキストの量・オンライン・追加フォルダ）。
     pub(super) fn talk_info(&mut self, index: usize, now: f64) -> Value {
-        let tasks: Vec<Value> = (self.tasks_of(index, now).iter())
+        let tasks: Vec<Value> = (self.core.tasks_of(index, now).iter())
             .map(|task| {
                 let mut row = self.phone_task(task);
                 if task.state != tasks::TaskState::Running {
@@ -148,7 +148,7 @@ impl TanacodeApp {
             })
             .collect();
         let agent = &self.core.agents[index];
-        let (tokens, window) = self.context_usage_of(index);
+        let (tokens, window) = self.core.context_usage_of(index);
         let connecting = agent.live.transition() == Some(crate::provider::Transition::Warming);
         let online = self.core.supports_live(index).then(|| {
             json!({
@@ -284,7 +284,7 @@ impl TanacodeApp {
 
     /// タスク 1 つの中身: 裏のコマンドは出力の終わり、ワークフローは段ごとのエージェント。
     fn phone_task_detail(&self, index: usize, id: &str, now: f64) -> Value {
-        let Some(task) = (self.tasks_of(index, now))
+        let Some(task) = (self.core.tasks_of(index, now))
             .into_iter()
             .find(|task| task.id.id == id)
         else {

@@ -3,7 +3,6 @@
 //!
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
-use crate::core::QuoteView;
 use crate::core::tasks::flow_state;
 use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
@@ -13,10 +12,11 @@ use crate::core::{
     ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind, ViewedPlace,
     WaitingSkill, WantError, Widening, WorkflowView, aside_title, background_news_text,
     body_preview, elicitation_id, entry, find_persona, first_line, head_hidden, is_aside_like,
-    local_parts, master_note_text, one_line, os_locales, permission_plain, permission_summary,
-    permission_title_key, post_clock, remote_card_id, sent_files_notice, settings_workspace,
-    short_tokens, this_run, work_end_words,
+    local_parts, master_note_text, one_line, os_locales, permission_plain, permission_title_key,
+    post_clock, remote_card_id, sent_files_notice, settings_workspace, short_tokens, this_run,
+    work_end_words,
 };
+use crate::core::{QuoteView, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon};
 // テストが、コアの処理を直接確かめるのに使う。
 use crate::judge::{InsertedText, Task, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
@@ -1282,8 +1282,6 @@ pub(crate) struct TanacodeApp {
     walk_view: crate::walkthrough_view::WalkView,
     /// 入力欄ごと（エージェント・チャンネル・スレッド）の、次の依頼・投稿に添える画像とファイル。
     attachments: HashMap<ComposerKey, Vec<Attachment>>,
-    /// 置き場のファイルの、画面に出す中身の覚え（置き場の名前ごと。`attached`）。
-    attached_shown: std::cell::RefCell<HashMap<String, attach::Shown>>,
     /// 添えたファイルの「保存」の結果（保存した名前か、わけ）。裏の糸が送り、`settle_attachments` が受け取る。
     attached_saves: (Sender<attach::SaveResult>, Receiver<attach::SaveResult>),
     /// 入力欄ごとの、貼り付けた長い文（チップ）。送る・予約するときに本文へ戻します（`composer::with_pastes`）。
@@ -1376,8 +1374,6 @@ pub(crate) struct TanacodeApp {
     todo_cache: Option<(String, u64, Vec<memo::TodoProgress>)>,
     /// やることのトレイで開いているリスト（メモのリストの ID）。既定は畳む。
     todo_open: HashSet<i64>,
-    /// 止めるを押して、終わるのを待っている裏のコマンド（作業の ID）。終わったら外す。
-    task_stopping: HashSet<String>,
     /// このフレームに組み立てたタスクの一覧（フレームの番号・エージェントのキー・一覧）。アイコンバー・パネル・
     /// トレイで使い回し、1 フレームに 1 回だけ組み立てる。
     task_cache: Option<(u64, String, std::rc::Rc<Vec<tasks::Task>>)>,
@@ -1400,8 +1396,6 @@ pub(crate) struct TanacodeApp {
     /// 描いている間だけ、`active` の代わりに入力や送信の対象にするセッション。
     focus: Option<usize>,
     explorer: Explorer,
-    /// 投稿の中のファイルのパスが、実在するかの覚え（`translations` と同じく、描く間に頼めるよう `RefCell` に入れる）。
-    post_files: std::cell::RefCell<crate::post_files::Store>,
     editor: Editor,
     /// タイトルバーのアイコン（初めて描くときに読み込みます）。
     /// ロゴの絵。出す大きさ（画面の画素）ごとに 1 枚作ります。
@@ -1871,7 +1865,6 @@ impl TanacodeApp {
             walk_view: Default::default(),
             avatar_textures: avatar::Textures::default(),
             post_image_files: Default::default(),
-            attached_shown: Default::default(),
             attached_saves: mpsc::channel(),
             viewing_image_file: None,
             explorer_marks: (None, HashMap::new()),
@@ -1910,7 +1903,6 @@ impl TanacodeApp {
             task_open: None,
             todo_cache: None,
             todo_open: HashSet::new(),
-            task_stopping: HashSet::new(),
             task_cache: None,
             browser_address: String::new(),
             #[cfg(test)]
@@ -1923,7 +1915,6 @@ impl TanacodeApp {
             browser_pick_at: None,
             focus: None,
             explorer: Explorer::default(),
-            post_files: std::cell::RefCell::new(crate::post_files::Store::new(repaint_of(ctx))),
             editor: Editor::default(),
             logo: HashMap::new(),
             logo_text: HashMap::new(),
@@ -1982,6 +1973,8 @@ impl TanacodeApp {
         app.remote_form.url = app.core.settings.remote_url.clone();
         app.remote_form.port = app.core.settings.remote_port.to_string();
         app.apply_remote();
+        app.core.post_files =
+            std::cell::RefCell::new(crate::post_files::Store::new(repaint_of(ctx)));
         app.core.load_translations(is_ja);
         if !app.core.channels.is_empty() {
             // 最後に動きのあったチャンネルを開く。
@@ -2271,41 +2264,9 @@ impl TanacodeApp {
         self.core.refresh_models();
     }
 
-    /// メンバーのアイコンと、画像が読めないときに代わりに使うテンプレート。
-    fn avatar_of(&self, member: &Member) -> (Avatar, usize) {
-        let (chosen, key) = match member {
-            Member::User => (
-                self.core
-                    .settings
-                    .user_icon
-                    .as_deref()
-                    .and_then(Avatar::from_id),
-                "user",
-            ),
-            // 画面に読み込んでいないアーカイブしたエージェントと、消したエージェント（名簿）の顔も出す。
-            Member::Agent(key) => (
-                match self.core.agent_index(key) {
-                    Some(index) => self.core.agents[index].icon.clone(),
-                    None => self
-                        .core
-                        .archived_agents
-                        .get(key)
-                        .and_then(|agent| agent.icon.as_deref())
-                        .and_then(Avatar::from_id),
-                },
-                key.as_str(),
-            ),
-        };
-        let fallback = match Avatar::default_for(key) {
-            Avatar::Template(index) => index,
-            Avatar::Image(_) => 0,
-        };
-        (chosen.unwrap_or(Avatar::Template(fallback)), fallback)
-    }
-
     /// メンバーのアイコンを描きます。
     fn paint_avatar(&self, ui: &Ui, rect: Rect, member: &Member) {
-        let (avatar, fallback) = self.avatar_of(member);
+        let (avatar, fallback) = self.core.avatar_of(member);
         avatar::paint(
             ui,
             rect,
@@ -2318,19 +2279,10 @@ impl TanacodeApp {
 
     /// 投稿に添えた画像の絵（描く大きさに縮めて、裏の糸で読む）。
     fn post_image(&self, ui: &Ui, item: &Attached) -> conversation::PostImage {
-        let Some(path) = self.attached_path(item) else {
+        let Some(path) = self.core.attached_path(item) else {
             return conversation::PostImage::Failed;
         };
         self.post_image_files.borrow_mut().get(ui, &path, item)
-    }
-
-    /// 同梱と自作を合わせたスタンプ。
-    /// 選べるスタンプ（同梱と自作）。消すのを待っている自作のスタンプは隠します。
-    fn stamps(&self) -> Vec<Stamp> {
-        stamp::all(&self.core.settings.stamps)
-            .into_iter()
-            .filter(|stamp| !self.core.stamp_removing(&stamp.name))
-            .collect()
     }
 
     fn paint_stamp(&self, ui: &Ui, rect: Rect, stamp: &Stamp) {
@@ -2739,7 +2691,7 @@ impl TanacodeApp {
                 Effect::ChannelDeleted(id) => self.forget_channel_drafts(&id),
                 Effect::ArchivesChanged => self.post_search.forget_archived(),
                 Effect::ArchiveListChanged => self.reread_archive_list(),
-                Effect::FileLinksChanged => self.post_files.get_mut().refresh(),
+                Effect::FileLinksChanged => self.core.post_files.get_mut().refresh(),
                 Effect::OsNotice {
                     subtitle,
                     body,
@@ -3254,17 +3206,6 @@ impl TanacodeApp {
         }
     }
 
-    /// エージェントのいまの依頼が、`channel` のスレッド `root` の投稿から始まったか。まとめた依頼では、まとめた投稿の
-    /// どれかがそのスレッドにあれば真です。
-    fn started_in_thread(agent: &Agent, channel: &Channel, root: &str) -> bool {
-        agent.origin_post.as_ref().is_some_and(|(id, post)| {
-            *id == channel.id
-                && std::iter::once(post)
-                    .chain(&agent.origin_bundle)
-                    .any(|post| channel.root_of(post).as_deref() == Some(root))
-        })
-    }
-
     /// チャンネル（位置）のスレッド `root` の依頼で、いま作業しているエージェント（位置）。
     fn thread_workers<'a>(
         &'a self,
@@ -3274,9 +3215,7 @@ impl TanacodeApp {
         let channel = &self.core.channels[channel];
         (0..self.core.agents.len()).filter(move |&index| {
             let agent = &self.core.agents[index];
-            agent.busy
-                && agent.turn == TurnKind::Work
-                && Self::started_in_thread(agent, channel, root)
+            agent.busy && agent.turn == TurnKind::Work && started_in_thread(agent, channel, root)
         })
     }
 
@@ -3376,7 +3315,7 @@ impl TanacodeApp {
                                 conversation::ChannelEvent::Stopping { name: &name },
                                 "thread_stop_now_tip",
                             )
-                        } else if !self.next_waits(at) {
+                        } else if !self.core.next_waits(at) {
                             (
                                 conversation::ChannelEvent::Working { name: &name },
                                 "thread_stop",
@@ -3416,7 +3355,7 @@ impl TanacodeApp {
                         }
                     }
                     ThreadWorkState::Queued => {
-                        let note = self.queue_note(at, root).map(|key| l.t(key));
+                        let note = self.core.queue_note(at, root).map(|key| l.t(key));
                         let mut event =
                             conversation::ChannelEvent::Queued { name: &name }.row(l, note);
                         event.indent = false;
@@ -3432,18 +3371,6 @@ impl TanacodeApp {
             self.cancel_agent(at);
             ui.ctx().request_repaint();
         }
-    }
-
-    /// 投稿で始めた作業の、投稿からはわからない終わり方（エージェントの名前と、「もう一度依頼」で始められなかった理由と）。
-    fn work_ends(&self, post: &Post) -> Vec<WorkEndRow> {
-        post.quiet
-            .iter()
-            .map(|mark| {
-                let name = self.core.member_name(&Member::Agent(mark.agent.clone()));
-                let spot = (post.id.clone(), mark.agent.clone());
-                (name, mark.end, self.core.ask_refusals.get(&spot).cloned())
-            })
-            .collect()
     }
 
     /// 新しいチャンネルを、今の作業フォルダ（選んでいるエージェントか、前回のフォルダ）と、何も設定しない
@@ -3796,15 +3723,6 @@ impl TanacodeApp {
         }
     }
 
-    /// チャンネル（ID）の、アーカイブしたエージェントの数。
-    fn archived_agent_count(&self, channel: &str) -> usize {
-        self.core
-            .archived_agents
-            .values()
-            .filter(|agent| !agent.departed && agent.channel == channel)
-            .count()
-    }
-
     /// アーカイブしたチャンネルを一覧に戻します。開いているチャンネルと名前が重なれば、番号を付けます。
     /// 一緒にアーカイブしたエージェント（チャンネルを閉じたときのメンバー）も戻します。
     /// 消している最中で断ったときは、待つよう知らせます（知らせは 1 つだけ）。
@@ -3859,7 +3777,7 @@ impl TanacodeApp {
                 if self.openable_or_warn(&path) {
                     self.open_file_link(&path, line);
                 } else {
-                    self.post_files.get_mut().refresh();
+                    self.core.post_files.get_mut().refresh();
                 }
             }
             PostAction::NameThread(root) => self.start_naming_thread(root),
@@ -3936,7 +3854,7 @@ impl TanacodeApp {
     /// 拡大の窓に出す画像。元の画像をファイルから裏の糸で読み直し（投稿に出す絵は縮めてあるので）、読み終わるまでは
     /// 投稿に出す縮めた絵を使います。
     fn viewer_image(&mut self, ui: &Ui, item: &Attached) -> conversation::PostImage {
-        let Some(path) = self.attached_path(item) else {
+        let Some(path) = self.core.attached_path(item) else {
             return conversation::PostImage::Failed;
         };
         if self
@@ -3987,7 +3905,7 @@ impl TanacodeApp {
             .filter(|post| !post.deleted())
             .map(|post| post.attached().collect::<Vec<_>>())
             .unwrap_or_default();
-        images.retain(|item| self.shown(item).picture);
+        images.retain(|item| self.core.shown(item).picture);
         if images.is_empty() {
             self.viewing_image = None;
             return;
@@ -5120,7 +5038,7 @@ impl TanacodeApp {
     /// 投稿の本文に渡す、パスが実在するかを答える口。
     fn files_of_post(&self, channel: usize, post: &Post) -> crate::post_files::PostFiles<'_> {
         crate::post_files::PostFiles::new(
-            &self.post_files,
+            &self.core.post_files,
             self.post_place(channel, &post.author),
             crate::post_files::Notes {
                 channel: self.core.l.t("post_file_instead"),
@@ -5330,8 +5248,8 @@ impl TanacodeApp {
     fn next_await(&mut self, ctx: &egui::Context) {
         let places: Vec<crate::inbox::Place> = crate::inbox::collect_all(
             &self.core.channels,
-            &|key: &str| self.agent_live(key),
-            self.agent_awaits(),
+            &|key: &str| self.core.agent_live(key),
+            self.core.agent_awaits(),
         )
         .items
         .into_iter()
@@ -5488,79 +5406,6 @@ impl TanacodeApp {
     fn flash_at(&self, now: f64) -> Option<(&str, f32)> {
         let (post, since) = self.flash.as_ref()?;
         Some((post.as_str(), entry_quote::flash_strength(*since, now)?))
-    }
-
-    /// カードを出したエージェント（保存用 ID）が、アーカイブも消しもされずにいるか（受信箱の対応待ちに入れるか）。
-    fn agent_live(&self, key: &str) -> bool {
-        self.core
-            .agent_index(key)
-            .is_some_and(|index| !self.core.agents[index].archived)
-    }
-
-    /// 人の答えを待っているエージェント（受信箱の対応待ち）。判定は `Agent::waits_for_human` に任せ、アーカイブした
-    /// エージェントは入れません。数を数える所（一覧の行）と中身を作る所（`agent_awaits`）は、ここだけを使います。
-    fn awaiting_agents(&self) -> impl Iterator<Item = &Agent> {
-        self.core
-            .agents
-            .iter()
-            .filter(|agent| !agent.archived && agent.waits_for_human())
-    }
-
-    /// エージェントの会話で人の答えを待っている物（受信箱の対応待ち）。本文は待っている物の要約（`await_summary`）。
-    fn agent_awaits(&self) -> Vec<crate::inbox::Item> {
-        self.awaiting_agents()
-            .map(|agent| crate::inbox::Item::agent_await(&agent.key, self.await_summary(agent)))
-            .collect()
-    }
-
-    /// エージェントが人に待っている物の要約（受信箱の行の本文）。許可は説明か対象（コマンド・パスなど）、質問は
-    /// 最初の問い、MCP の質問は文、ログインとキーはサーバーの名前、ブラウザでの操作は頼みの文。
-    /// 見る順は、会話の下に出すカードの順（許可 → 質問 → MCP の質問 → ログイン → キー → ブラウザ）。
-    fn await_summary(&self, agent: &Agent) -> String {
-        if let Some(pending) = &agent.pending_permission {
-            // 説明が無ければ、知らせの要約（`permission_summary`）と同じ決まった名前にする。ただしコマンドは全文を
-            // 出さず、決まった名前だけにする（ターミナルへ打つ字は、`permission_summary` でも名前だけ）。
-            return pending
-                .description
-                .clone()
-                .unwrap_or_else(|| match pending.detail {
-                    PermissionDetail::Command { .. } => {
-                        self.core.l.t(permission_title_key(&pending.detail))
-                    }
-                    _ => permission_summary(&pending.detail, &self.core.l),
-                });
-        }
-        if let Some(question) = agent
-            .pending_question
-            .as_ref()
-            .and_then(|pending| pending.request.questions.first())
-        {
-            return question.question.clone();
-        }
-        if let Some(pending) = &agent.pending_elicitation {
-            return pending.request.message.clone();
-        }
-        if let Some(server) = agent.login_cards.first() {
-            return self
-                .core
-                .l
-                .t("inbox_await_login")
-                .replace("{server}", server);
-        }
-        if let Some(card) = agent.secret_cards.first() {
-            return self
-                .core
-                .l
-                .t("inbox_await_secret")
-                .replace("{server}", &card.server);
-        }
-        // 頼みの文が取れない（ブラウザの側で終わった直後など）か空なら、種類に合った決まった文にする（空の行にしない）。
-        self.core
-            .browsers
-            .ask(&agent.key)
-            .map(|ask| ask.message)
-            .filter(|message| !message.trim().is_empty())
-            .unwrap_or_else(|| self.core.l.t("inbox_await_browser"))
     }
 
     /// チャンネルを中央に出します。作業台（エクスプローラーなど）はチャンネルの作業フォルダを見ます（`workbench_folder`）。
@@ -6979,16 +6824,7 @@ impl TanacodeApp {
 
     /// 選んでいるエージェントのコンテキストの量（トークンの見積もり）と、コンテキストの大きさ。
     fn context_usage(&self) -> (usize, usize) {
-        self.context_usage_of(self.current())
-    }
-
-    /// エージェント（`index`）のコンテキストの量と大きさ。
-    fn context_usage_of(&self, index: usize) -> (usize, usize) {
-        let agent = &self.core.agents[index];
-        let tokens = agent
-            .context_tokens
-            .unwrap_or_else(|| compact::estimate_history(&agent.history));
-        (tokens, self.core.compact_config(index).window)
+        self.core.context_usage_of(self.current())
     }
 
     /// エージェントの人格の定義で決まる、使ってよいツール（定義が無ければ、すべて）。
@@ -7144,7 +6980,7 @@ impl TanacodeApp {
         if files_changed {
             self.explorer.refresh();
             self.editor.reload();
-            self.post_files.get_mut().refresh();
+            self.core.post_files.get_mut().refresh();
         }
         self.drop_stale_drafts();
         // スマホの画面の頼みを受け、出来事を反映したあとの様子を出す
@@ -7715,7 +7551,7 @@ impl TanacodeApp {
                 let status = self.core.presence.status();
                 let clock = store::now_secs();
                 let sub = status_line(&self.core.l, status, self.core.presence.until(), clock);
-                let lgtm = self.stamps().remove(0);
+                let lgtm = self.core.stamps().remove(0);
                 let settings_label = format!(
                     "{} ({})",
                     self.core.l.t("settings"),
@@ -7804,10 +7640,10 @@ impl TanacodeApp {
                 // チャンネルの未読と受信箱の数は、チャンネルが覚えた物（`Channel::counts`。投稿か既読の印が
                 // 変わったときだけ数え直す）から出す。描くたびに全部の投稿はなめない。
                 // エージェントの対応待ちは `awaiting_agents` の 1 か所の決まりで数える（中身は作らない）。
-                let agent_awaits = self.awaiting_agents().count();
+                let agent_awaits = self.core.awaiting_agents().count();
                 let inbox = crate::inbox::counts(
                     &self.core.channels,
-                    &|key: &str| self.agent_live(key),
+                    &|key: &str| self.core.agent_live(key),
                     agent_awaits,
                 );
                 let inbox_note = inbox_speak(&self.core.l, inbox);
@@ -8121,7 +7957,7 @@ impl TanacodeApp {
                             }
                         });
                     }
-                    let archived_agents = self.archived_agent_count(&channel.id);
+                    let archived_agents = self.core.archived_agent_count(&channel.id);
                     if archived_agents > 0 {
                         let kind = ArchiveKind::Agents(channel.id.clone());
                         if archived_row(
@@ -8287,7 +8123,7 @@ impl TanacodeApp {
                     list::RowKind::Triple.height(),
                     rows.len(),
                     |ui, range| {
-                        self.prefetch_thread_rows(&rows[range.clone()]);
+                        self.core.prefetch_thread_rows(&rows[range.clone()]);
                         for row in &rows[range] {
                             if let Some(action) = self.thread_row(ui, row, now) {
                                 picked = Some((row.channel.clone(), action));
@@ -8318,34 +8154,6 @@ impl TanacodeApp {
                 }
             }
             _ => {}
-        }
-    }
-
-    /// 見えているスレッドの行に出す投稿（名前の無いスレッドの根と、最後の返信）のうち、窓より前の物を、チャンネル
-    /// ごとにまとめて 1 度で読んで覚えます（覚えた物はもう読まない）。
-    fn prefetch_thread_rows(&self, rows: &[crate::thread_list::ThreadRow]) {
-        for channel in self
-            .core
-            .channels
-            .iter()
-            .filter(|channel| channel.posts.first() > 0)
-        {
-            let counts = channel.counts();
-            let mut wanted: Vec<&str> = Vec::new();
-            for row in rows.iter().filter(|row| *row.channel == *channel.id) {
-                if self.core.thread_names.get(&row.root).is_none() {
-                    wanted.push(&row.root);
-                }
-                // 窓の中の返信は ID を持たない（位置で手元から引ける）。
-                wanted.extend(
-                    counts
-                        .thread(&row.root)
-                        .and_then(|fold| fold.last.as_ref()?.id.as_deref()),
-                );
-            }
-            if !wanted.is_empty() {
-                channel.prefetch_far(wanted);
-            }
         }
     }
 
@@ -8498,8 +8306,8 @@ impl TanacodeApp {
         }
         let collected = crate::inbox::collect_all(
             &self.core.channels,
-            &|key: &str| self.agent_live(key),
-            self.agent_awaits(),
+            &|key: &str| self.core.agent_live(key),
+            self.core.agent_awaits(),
         );
         let items: Vec<crate::inbox::Item> = collected
             .items
@@ -9008,8 +8816,11 @@ impl TanacodeApp {
                 let translations = &self.core.translations;
                 let sent_textures = &self.sent_file_textures;
                 let row_heights = &self.row_heights;
-                let (dir, seen) = (self.core.post_images_dir.as_deref(), &self.attached_shown);
-                let attached = |name: &str| attach::shown_in(dir, seen, name);
+                let (dir, seen) = (
+                    self.core.post_images_dir.as_deref(),
+                    &self.core.attached_shown,
+                );
+                let attached = |name: &str| shown_in(dir, seen, name);
                 let members = self.conversation_mentions(index);
                 let mention = |at: u64, name: &str, rest: &str| {
                     members
@@ -9021,7 +8832,7 @@ impl TanacodeApp {
                 let past_me = self.past_names_in_conversation();
                 let people = self.core.people(index);
                 let faces = [&people.user, &people.agent]
-                    .map(|(member, _)| (member.clone(), self.avatar_of(member)));
+                    .map(|(member, _)| (member.clone(), self.core.avatar_of(member)));
                 let (textures, avatars_dir) =
                     (&self.avatar_textures, self.core.avatars_dir.as_deref());
                 let avatar = |ui: &Ui, rect: Rect, member: &Member| {
@@ -9452,12 +9263,12 @@ impl TanacodeApp {
         let scroll_to = self.channel_scroll_to.take();
         let mut action = None;
         let editing = self.editing_post.clone();
-        let all_stamps = self.stamps();
+        let all_stamps = self.core.stamps();
         let paint_stamp = |ui: &Ui, rect: Rect, stamp: &Stamp| self.paint_stamp(ui, rect, stamp);
         let avatar = |ui: &Ui, rect: Rect, member: &Member| self.paint_avatar(ui, rect, member);
         let name_of = |member: &Member| self.core.member_name(member);
         let post_image = |ui: &Ui, item: &Attached| self.post_image(ui, item);
-        let attached = |item: &Attached| self.shown(item);
+        let attached = |item: &Attached| self.core.shown(item);
         let card = |ui: &mut Ui, post: &Post| self.card_view(ui, post);
         let master = self.core.channels[index].master.clone();
         let tag = |member: &Member| self.author_tag(member, &master);
@@ -9726,7 +9537,7 @@ impl TanacodeApp {
                                 let editing = view.editing == Some(post.id.as_str());
                                 let key = post_row_key(
                                     post,
-                                    &self.work_ends(post),
+                                    &self.core.work_ends(post),
                                     (new_day, line, continued),
                                     fold.map(|fold| {
                                         let name = self.core.thread_names.get(&post.id);
@@ -9763,7 +9574,7 @@ impl TanacodeApp {
                                     let row = PostRow {
                                         post,
                                         author: self.core.member_name(&post.author),
-                                        quiet: self.work_ends(post),
+                                        quiet: self.core.work_ends(post),
                                         continued,
                                         thread: Some(thread),
                                     };
@@ -10049,12 +9860,12 @@ impl TanacodeApp {
         let own_post = self.take_own_post(&ComposerKey::Thread(root.to_owned()));
         let mut action = None;
         let editing = self.editing_post.clone();
-        let all_stamps = self.stamps();
+        let all_stamps = self.core.stamps();
         let paint_stamp = |ui: &Ui, rect: Rect, stamp: &Stamp| self.paint_stamp(ui, rect, stamp);
         let avatar = |ui: &Ui, rect: Rect, member: &Member| self.paint_avatar(ui, rect, member);
         let name_of = |member: &Member| self.core.member_name(member);
         let post_image = |ui: &Ui, item: &Attached| self.post_image(ui, item);
-        let attached = |item: &Attached| self.shown(item);
+        let attached = |item: &Attached| self.core.shown(item);
         let card = |ui: &mut Ui, post: &Post| self.card_view(ui, post);
         let master = self.core.channels[index].master.clone();
         let tag = |member: &Member| self.author_tag(member, &master);
@@ -10125,7 +9936,7 @@ impl TanacodeApp {
                                     let row = PostRow {
                                         post,
                                         author: self.core.member_name(&post.author),
-                                        quiet: self.work_ends(post),
+                                        quiet: self.core.work_ends(post),
                                         continued: false,
                                         thread: None,
                                     };
@@ -10179,7 +9990,7 @@ impl TanacodeApp {
                                     let editing = view.editing == Some(post.id.as_str());
                                     let key = post_row_key(
                                         post,
-                                        &self.work_ends(post),
+                                        &self.core.work_ends(post),
                                         (new_day, line, continued),
                                         None,
                                         &self.core.translations,
@@ -10202,7 +10013,7 @@ impl TanacodeApp {
                                         let row = PostRow {
                                             post,
                                             author: self.core.member_name(&post.author),
-                                            quiet: self.work_ends(post),
+                                            quiet: self.core.work_ends(post),
                                             continued,
                                             thread: None,
                                         };
@@ -10892,7 +10703,7 @@ impl TanacodeApp {
         let can_schedule = !self.agent_view(current).input.trim().is_empty() || !pastes.is_empty();
         let can_send = (can_schedule || has_comments) && !self.attachments_copying(&key);
         self.refresh_schedule_cache();
-        let next_waits = self.next_waits(current);
+        let next_waits = self.core.next_waits(current);
         let no_avatar = |_: &Ui, _: Rect, _: &Member| {};
         self.give_focus(ui, &key, input_id);
         let quote = self
@@ -11577,7 +11388,7 @@ impl TanacodeApp {
             .queue_rows()
             .filter_map(|(delivery, unsure)| {
                 let typed = delivery.typed()?;
-                let text = self.queued_text(delivery);
+                let text = self.core.queued_text(delivery);
                 let quote = entry_quote::of_delivery(delivery);
                 // 引用した行は、乗せると出る全文の頭に書く（取り消すと一緒に戻る物が分かるように）。
                 let tip = match &quote {
@@ -11647,7 +11458,7 @@ impl TanacodeApp {
         // 見出しに、何を待っているかを出す。
         let current = self.current();
         self.refresh_schedule_cache();
-        let head = self.queue_head(current);
+        let head = self.core.queue_head(current);
         let start = head.start.map(|_| l.t("queue_start"));
         let (action, started) = composer::tray_list_with_start(
             ui,
@@ -12511,32 +12322,22 @@ impl TanacodeApp {
         let now = ui.input(|input| input.time);
         // 終わった（止まった）ものは「止めている途中」から外す。
         let background = &self.core.background;
-        self.task_stopping.retain(|id| background.is_running(id));
-        let list = std::rc::Rc::new(self.tasks_of(self.current(), now));
+        self.core
+            .task_stopping
+            .retain(|id| background.is_running(id));
+        let list = std::rc::Rc::new(self.core.tasks_of(self.current(), now));
         self.task_cache = Some((pass, key, list.clone()));
         list
-    }
-
-    /// エージェント（`index`）のタスクの一覧。
-    fn tasks_of(&self, index: usize, now: f64) -> Vec<tasks::Task> {
-        let agent = &self.core.agents[index];
-        tasks::collect(
-            &agent.items,
-            &agent.workflows,
-            &self.core.background.brief(&agent.key),
-            &self.task_stopping,
-            now,
-        )
     }
 
     /// タスクを止めます（今は裏のコマンドだけ。ほかは止める口が無いので何もしない）。止める頼みを送れたら、
     /// 終わるまで「止めている途中」にして、ボタンを押せなくします。
     fn stop_task(&mut self, id: &tasks::TaskId) {
-        if id.kind != tasks::TaskKind::Command || self.task_stopping.contains(&id.id) {
+        if id.kind != tasks::TaskKind::Command || self.core.task_stopping.contains(&id.id) {
             return;
         }
         if self.core.background.stop(&id.id) {
-            self.task_stopping.insert(id.id.clone());
+            self.core.task_stopping.insert(id.id.clone());
             self.task_cache = None;
         } else {
             // 押したときにはもう終わっていた。一覧は次の描画で終わったものに移る。
@@ -12863,58 +12664,6 @@ impl TanacodeApp {
         self.post_search = search;
     }
 
-    /// 投稿の検索の結果が、探したあとで消した投稿か（結果から外す。新しい投稿は追いかけない）。毎フレームの道なので
-    /// DB は読まない: 窓の中の投稿は手元で、窓より前の投稿は探したあとに消した物（`deleted_far`）で見る。
-    fn search_hit_deleted(&self, hit: &crate::db::Hit) -> bool {
-        self.core.deleted_far.contains(&hit.post.id)
-            || self
-                .core
-                .channels
-                .iter()
-                .find(|channel| channel.id == hit.channel)
-                .and_then(|channel| channel.find(&hit.post.id))
-                .is_some_and(|post| post.deleted())
-    }
-
-    /// 語 `query` で、チャンネル `ids` の投稿を探し始めます（Mac の「検索」のタブと、スマホの検索で同じ）。
-    fn start_post_search(
-        &mut self,
-        search: &mut crate::post_search::PostSearch,
-        query: String,
-        ids: Vec<String>,
-        author: Option<Member>,
-    ) {
-        use crate::post_search::MAX_HITS;
-        let (generation, slot) = search.begin();
-        match self.core.db.as_ref().map(|db| (db.file_path(), db)) {
-            // ふつうは、データベースのファイルを読むだけのつながりで、裏の糸で探す。
-            Some((Some(path), _)) => {
-                let ctx = self.ctx.clone();
-                std::thread::spawn(move || {
-                    let hits = Db::open_reader(&path)
-                        .and_then(|db| db.search(&query, &ids, author.as_ref(), MAX_HITS))
-                        .unwrap_or_default();
-                    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                        Some((generation, hits));
-                    ctx.request_repaint();
-                });
-            }
-            // ファイルの無いデータベース（メモリの上。テストと画面の写真）は、その場で探す。
-            Some((None, db)) => match db.search(&query, &ids, author.as_ref(), MAX_HITS) {
-                Ok(hits) => {
-                    search.finish(generation, Some(hits));
-                }
-                Err(error) => {
-                    search.finish(generation, Some(Vec::new()));
-                    self.notify_failure("post_search_failed", error);
-                }
-            },
-            None => {
-                search.finish(generation, Some(Vec::new()));
-            }
-        }
-    }
-
     fn post_search_body(&mut self, ui: &mut Ui, search: &mut crate::post_search::PostSearch) {
         use crate::post_search::{AuthorFilter, ChannelFilter, MAX_HITS};
         let now = ui.input(|input| input.time);
@@ -13066,7 +12815,7 @@ impl TanacodeApp {
                         archived.iter().map(|(id, _)| id.clone()).collect();
                     let ids = search.channel_ids(&open_ids, &archived_ids);
                     let author = search.author.member();
-                    self.start_post_search(search, query, ids, author);
+                    self.core.start_post_search(search, query, ids, author);
                 }
             }
             Ok(false) => {}
@@ -13075,7 +12824,7 @@ impl TanacodeApp {
                 .request_repaint_after(std::time::Duration::from_secs_f64(wait.max(0.0))),
         }
         search.receive();
-        let deleted = |hit: &crate::db::Hit| self.search_hit_deleted(hit);
+        let deleted = |hit: &crate::db::Hit| self.core.search_hit_deleted(hit);
         // 結果の場所の名前（スレッドの根の頭）に使う、窓より前の根を、チャンネルごとにまとめて 1 度だけ読んで覚える
         // （毎フレームの道なので、結果の件数ぶん 1 件ずつ読まない。覚えた物はもう読まない）。
         if let Some(hits) = search.hits.as_ref() {
@@ -13487,11 +13236,11 @@ impl TanacodeApp {
             Action::Created(path) => {
                 self.editor.open(root, &path);
                 self.tab = WorkbenchTab::Editor;
-                self.post_files.get_mut().refresh();
+                self.core.post_files.get_mut().refresh();
             }
             Action::Renamed(from, to) => {
                 self.editor.renamed(root, &from, &to);
-                self.post_files.get_mut().refresh();
+                self.core.post_files.get_mut().refresh();
             }
             Action::Trash(path) => self.trash_confirm = Some(path),
         }
@@ -13501,7 +13250,7 @@ impl TanacodeApp {
     fn trashed(&mut self, path: &Path) {
         self.editor.removed(path);
         self.explorer.trashed(path);
-        self.post_files.get_mut().refresh();
+        self.core.post_files.get_mut().refresh();
     }
 
     fn trash_dialog(&mut self, ui: &mut Ui) {
@@ -13743,65 +13492,7 @@ impl TanacodeApp {
         &self,
         channel: Option<usize>,
     ) -> (String, Vec<crate::terminal_view::Place>, Vec<usize>) {
-        self.terminal_places_for(channel, self.current())
-    }
-
-    /// `terminal_places` の、チャンネルが無いときに使うエージェントを選べるもの。
-    fn terminal_places_for(
-        &self,
-        channel: Option<usize>,
-        agent: usize,
-    ) -> (String, Vec<crate::terminal_view::Place>, Vec<usize>) {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
-        match channel {
-            Some(index) => {
-                let channel = &self.core.channels[index];
-                let folder = self.core.channel_workspace(channel).unwrap_or(home.clone());
-                let mut places = vec![crate::terminal_view::Place {
-                    tag: None,
-                    label: self
-                        .core
-                        .l
-                        .t("terminal_in_channel")
-                        .replace("{name}", &channel.name),
-                    cwd: folder.clone(),
-                }];
-                let members: Vec<usize> = channel
-                    .members
-                    .iter()
-                    .filter_map(|key| self.core.agent_index(key))
-                    .filter(|&agent| !self.core.agents[agent].archived)
-                    .collect();
-                for &agent in &members {
-                    // チャンネルの作業フォルダと同じフォルダ（worktree を持たないマスターなど）は並べない。
-                    if let Some(workspace) = &self.core.agents[agent].workspace
-                        && workspace != &folder
-                    {
-                        let name = format!("@{}", self.core.agents[agent].name);
-                        places.push(crate::terminal_view::Place {
-                            label: self.core.l.t("terminal_in_agent").replace("{name}", &name),
-                            tag: Some(name),
-                            cwd: workspace.clone(),
-                        });
-                    }
-                }
-                (channel.id.clone(), places, members)
-            }
-            None => {
-                let place = crate::terminal_view::Place {
-                    tag: None,
-                    label: self.core.l.t("terminal_new"),
-                    cwd: self.core.agents[agent].workspace.clone().unwrap_or(home),
-                };
-                (
-                    self.core.agents[agent].key.clone(),
-                    vec![place],
-                    vec![agent],
-                )
-            }
-        }
+        self.core.terminal_places_for(channel, self.current())
     }
 
     fn terminal_tab_with(
@@ -14707,29 +14398,8 @@ impl TanacodeApp {
     /// ブラウザのタブを持てるもの: 見ているチャンネルのメンバーのエージェントと、最後にチャンネルの人のタブの持ち主。
     /// チャンネルが無ければ、見ているエージェントだけ。
     fn browser_owners(&self) -> Vec<(String, Member)> {
-        self.browser_owners_for(self.terminal_channel(), self.current())
-    }
-
-    /// ブラウザのタブの持ち主（チャンネルのメンバーのエージェントと、人）。チャンネルが無ければ `agent` だけ。
-    /// Mac のブラウザのタブと、スマホの画面のブラウザの映しで同じものを使います。
-    fn browser_owners_for(&self, channel: Option<usize>, agent: usize) -> Vec<(String, Member)> {
-        let Some(index) = channel else {
-            let agent = &self.core.agents[agent];
-            return vec![(agent.key.clone(), Member::Agent(agent.key.clone()))];
-        };
-        let channel = &self.core.channels[index];
-        let mut owners: Vec<(String, Member)> = channel
-            .members
-            .iter()
-            .filter(|key| {
-                self.core
-                    .agent_index(key)
-                    .is_some_and(|agent| !self.core.agents[agent].archived)
-            })
-            .map(|key| (key.clone(), Member::Agent(key.clone())))
-            .collect();
-        owners.push((format!("channel:{}", channel.id), Member::User));
-        owners
+        self.core
+            .browser_owners_for(self.terminal_channel(), self.current())
     }
 
     fn context_tab(&mut self, ui: &mut Ui) {
@@ -15219,7 +14889,7 @@ impl TanacodeApp {
         if reload {
             self.explorer.refresh();
             self.editor.reload();
-            self.post_files.get_mut().refresh();
+            self.core.post_files.get_mut().refresh();
             self.claude_settings.forget();
         }
         if choose {
@@ -16556,7 +16226,7 @@ impl TanacodeApp {
                 {
                     self.editor.renamed(root, from, to);
                 }
-                self.post_files.get_mut().refresh();
+                self.core.post_files.get_mut().refresh();
                 // 作業台が見ているフォルダ（チャンネルを見ている間はチャンネルのフォルダ）と、正規化して比べる。
                 let shown = self.workbench_folder();
                 if !same_folder(folder.as_deref(), shown.as_deref()) {
@@ -16577,7 +16247,7 @@ impl TanacodeApp {
 
     /// スマホへ出す自分のアイコン（小さくした画像の data URL。作れなければ空）。
     fn remote_user_icon(&self) -> Arc<str> {
-        let (avatar, fallback) = self.avatar_of(&Member::User);
+        let (avatar, fallback) = self.core.avatar_of(&Member::User);
         let id = avatar.id();
         let mut kept = self.remote_user_icon.borrow_mut();
         if let Some((kept_id, url)) = kept.as_ref()
@@ -16627,7 +16297,7 @@ impl TanacodeApp {
                     "mentions": unread.mentions,
                     "unread": unread.mentions > 0 || unread.new_posts,
                     "master": channel.master,
-                    "archived": self.archived_agent_count(&channel.id),
+                    "archived": self.core.archived_agent_count(&channel.id),
                     "hears_all": channel.master_hears_all,
                     "agents": live
                         .iter()
@@ -16753,7 +16423,7 @@ impl TanacodeApp {
         let terminals = desks
             .iter()
             .map(|(key, channel, agent)| {
-                let (owner, places, _) = self.terminal_places_for(*channel, *agent);
+                let (owner, places, _) = self.core.terminal_places_for(*channel, *agent);
                 (
                     key.clone(),
                     crate::remote_terminal::TerminalPlaces { owner, places },
@@ -16765,6 +16435,7 @@ impl TanacodeApp {
             .iter()
             .map(|(key, channel, agent)| {
                 let owners = self
+                    .core
                     .browser_owners_for(*channel, *agent)
                     .into_iter()
                     .map(|(key, member)| crate::remote_browser::Owner {
@@ -16874,7 +16545,9 @@ impl TanacodeApp {
                     &files,
                 )
             }
-            ChatItem::AttachedFiles(names) => ra::files_item("", "", &self.files_for_phone(names)),
+            ChatItem::AttachedFiles(names) => {
+                ra::files_item("", "", &self.core.files_for_phone(names))
+            }
             // 補足は下でまとめるので、ここには来ない。
             ChatItem::Thinking(text) => ra::thinking_item(text),
             ChatItem::Aside(_) => serde_json::Value::Null,
@@ -20386,7 +20059,8 @@ impl TanacodeApp {
                 .iter()
                 .map(|channel| &channel.master)
                 .collect::<Vec<_>>(),
-            self.stamps()
+            self.core
+                .stamps()
                 .iter()
                 .map(|stamp| stamp.name.clone())
                 .collect::<Vec<_>>(),
@@ -21131,7 +20805,7 @@ impl TanacodeApp {
         let mut import = false;
         let mut add = false;
         let mut removed: Option<String> = None;
-        let all = self.stamps();
+        let all = self.core.stamps();
         let title = self.core.l.t("stamps_title");
         let close_label = self.core.l.t("close");
         let dirty = draft.image.is_some() || !draft.name.trim().is_empty();
@@ -21824,7 +21498,7 @@ impl TanacodeApp {
         }
         // ほかのアプリで作成・削除したファイルは、ウィンドウに戻ったときに投稿のリンクへ反映する。
         if focused && !self.core.viewing.focused {
-            self.post_files.get_mut().refresh();
+            self.core.post_files.get_mut().refresh();
         }
         let (place, open) = (self.shown_place(), self.open_conversations());
         self.on_core(|core| core.settle(now, focused, place, &open));
@@ -21880,9 +21554,9 @@ impl TanacodeApp {
     /// 時刻と、ほかのスレッドの結果で進む仕事のうち、画面の部品に関わる物と予約（`advance` から毎回呼ぶ）。
     pub(crate) fn tick(&mut self, now: f64) {
         if self.scm.take_files_changed() {
-            self.post_files.get_mut().refresh();
+            self.core.post_files.get_mut().refresh();
         }
-        self.post_files.get_mut().poll(home_dir);
+        self.core.post_files.get_mut().poll(home_dir);
         if !self.core.channels.is_empty() {
             // エクスプローラーとエディタは、見ているチャンネルかセッションのフォルダを見る（`workbench_folder`）。
             let workspace = self.workbench_folder();
@@ -23647,9 +23321,6 @@ impl ThreadSummary {
     }
 }
 
-/// 投稿の下に出す作業の終わり方 1 つ（エージェントの名前・終わり方・「もう一度依頼」で始められなかった理由）。
-type WorkEndRow = (String, channel::WorkEnd, Option<String>);
-
 /// 1 行に出す投稿。
 struct PostRow<'a> {
     post: &'a Post,
@@ -23724,16 +23395,6 @@ enum QueuedButton {
     Cancel,
     /// 届いたか分からない依頼を、もう一度送る。
     Resend,
-}
-
-/// 待ち合わせの種類の印。入れ替えるもの（更新）はアップデートの印、入れ替えずに起動し直すものは読み込み直しの印。
-fn wait_icon(after: crate::update_wait::AfterWait) -> Icon {
-    match after {
-        crate::update_wait::AfterWait::Relaunch | crate::update_wait::AfterWait::Quit => {
-            Icon::Download
-        }
-        crate::update_wait::AfterWait::Restart => Icon::Reload,
-    }
 }
 
 /// 待ち合わせの帯の文（1 人と複数で言い方を分ける）。
@@ -28741,7 +28402,7 @@ mod tests {
         harness.state_mut().tab = WorkbenchTab::Tasks;
         harness.run_steps(2);
         assert_eq!(harness.get_all_by_label("停止しています").count(), 2);
-        assert!(harness.state().task_stopping.contains(&id));
+        assert!(harness.state().core.task_stopping.contains(&id));
         assert!(
             harness
                 .query_by_label_contains("既に終了していました")
@@ -30835,7 +30496,7 @@ mod tests {
         tx.send(UiEvent::Failed("上限".to_owned())).unwrap();
         app.handle_events(1.0);
         let post = app.core.channels[0].find(&root).unwrap();
-        let [(name, end, _)] = &app.work_ends(post)[..] else {
+        let [(name, end, _)] = &app.core.work_ends(post)[..] else {
             panic!("{:?}", post.quiet);
         };
         let channel::WorkEnd::UsageLimit {
@@ -32547,7 +32208,7 @@ mod tests {
         let top = format!("channel:{}", app.core.channels[0].id);
         let (mine, _) = app.publish(0, Member::User, "書いた".to_owned(), None, 0.0);
         let (theirs, _) = app.publish(0, agent, "答えた".to_owned(), None, 1.0);
-        let stamp = app.stamps()[1].name.clone();
+        let stamp = app.core.stamps()[1].name.clone();
         let stamped = |app: &TanacodeApp| {
             app.core.channels[0]
                 .find(&theirs)
@@ -39405,7 +39066,7 @@ mod tests {
     fn settle_paths(harness: &mut Harness<'static, TanacodeApp>) {
         let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
         harness.run_steps(2);
-        while !harness.state().post_files.borrow().idle() {
+        while !harness.state().core.post_files.borrow().idle() {
             assert!(
                 std::time::Instant::now() < limit,
                 "パスの確かめが終わらない"
@@ -39518,7 +39179,7 @@ mod tests {
         // チャンネルのフォルダにも無ければ、追加したフォルダの物を、どのフォルダかを添えて開く
         std::fs::remove_file(&path).unwrap();
         harness.state_mut().editor.close_all();
-        harness.state_mut().post_files.get_mut().refresh();
+        harness.state_mut().core.post_files.get_mut().refresh();
         settle_paths(&mut harness);
         let spots = hand_spots(&mut harness, text);
         assert_eq!(spots.len(), 1, "{spots:?}");
@@ -39637,7 +39298,7 @@ mod tests {
             "引用の箱が出ていない"
         );
         // 引用した人（チャンネルのフォルダ）の分は確かめず、元の投稿の 1 つだけ
-        assert_eq!(harness.state().post_files.borrow().checked, 1);
+        assert_eq!(harness.state().core.post_files.borrow().checked, 1);
         let path = dir.path().join("src/main.rs");
         let tip = format!("{}:1", path.display());
         for column in 0..2 {
@@ -39684,11 +39345,11 @@ mod tests {
         harness.step();
         let before = harness.state().row_heights.total(&list);
         settle_paths(&mut harness);
-        let checked = harness.state().post_files.borrow().checked;
+        let checked = harness.state().core.post_files.borrow().checked;
         assert!((1..40).contains(&checked), "{checked}");
         assert_eq!(harness.state().row_heights.total(&list), before);
         harness.run_steps(20);
-        assert_eq!(harness.state().post_files.borrow().checked, checked);
+        assert_eq!(harness.state().core.post_files.borrow().checked, checked);
     }
 
     #[test]
@@ -40434,8 +40095,8 @@ mod tests {
     fn inbox_counts(app: &TanacodeApp) -> crate::inbox::Counts {
         crate::inbox::counts(
             &app.core.channels,
-            &|key: &str| app.agent_live(key),
-            app.awaiting_agents().count(),
+            &|key: &str| app.core.agent_live(key),
+            app.core.awaiting_agents().count(),
         )
     }
 
@@ -40443,8 +40104,8 @@ mod tests {
     fn inbox_items(app: &TanacodeApp) -> Vec<crate::inbox::Item> {
         crate::inbox::collect(
             &app.core.channels,
-            &|key: &str| app.agent_live(key),
-            app.agent_awaits(),
+            &|key: &str| app.core.agent_live(key),
+            app.core.agent_awaits(),
         )
     }
 
@@ -44490,7 +44151,7 @@ mod tests {
         assert_eq!(conversation["items"].as_array().unwrap().len(), 1);
         assert_eq!(conversation["items"][0]["kind"], "files");
         // スマホの会話には、押すと開けるカードで出す
-        let cards = app.files_for_phone(&names);
+        let cards = app.core.files_for_phone(&names);
         assert_eq!(cards[0].name, "data.csv");
         assert_eq!(
             cards[0].path,
@@ -44636,10 +44297,10 @@ mod tests {
                 .is_none()
         );
         // 描くだけなら、もうディスクを確かめない。
-        let checked = harness.state().post_files.borrow().checked;
+        let checked = harness.state().core.post_files.borrow().checked;
         assert_eq!(checked, names.len());
         harness.run_steps(5);
-        assert_eq!(harness.state().post_files.borrow().checked, checked);
+        assert_eq!(harness.state().core.post_files.borrow().checked, checked);
 
         let mut press = |key: &str, name: &str| {
             harness.get_by_label(&label(key, name)).click();
@@ -44905,8 +44566,8 @@ mod tests {
         assert!(shown(&app).iter().all(|file| file["note"] == ""));
         let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
         while {
-            app.post_files.get_mut().poll(|| None);
-            !app.post_files.borrow().idle()
+            app.core.post_files.get_mut().poll(|| None);
+            !app.core.post_files.borrow().idle()
         } {
             assert!(std::time::Instant::now() < limit);
             std::thread::sleep(Duration::from_millis(1));
@@ -44925,11 +44586,11 @@ mod tests {
         }
         // 同じ名前で撮り直した画像は、違う値を付けて送る。あとからできた画像も出す。
         let settle = |app: &mut TanacodeApp| {
-            app.post_files.get_mut().refresh();
+            app.core.post_files.get_mut().refresh();
             shown(app);
             crate::test_wait::until("ファイルの確認", || {
-                app.post_files.get_mut().poll(|| None);
-                app.post_files.borrow().idle()
+                app.core.post_files.get_mut().poll(|| None);
+                app.core.post_files.borrow().idle()
             });
             shown(app)
         };
@@ -45918,10 +45579,10 @@ mod tests {
         app.invite_new_agent(0, None, None);
         let agent = Member::Agent(app.core.agents[1].key.clone());
         // 選ぶまでは ID から決まるテンプレート。
-        let (before, fallback) = app.avatar_of(&agent);
+        let (before, fallback) = app.core.avatar_of(&agent);
         assert_eq!(before, Avatar::Template(fallback));
         app.set_avatar(&agent, Some(Avatar::Template(7)));
-        assert_eq!(app.avatar_of(&agent).0, Avatar::Template(7));
+        assert_eq!(app.core.avatar_of(&agent).0, Avatar::Template(7));
         assert_eq!(
             app.core.agents[1].to_stored().icon.as_deref(),
             Some("template:7")
@@ -45932,7 +45593,7 @@ mod tests {
             .save(&source)
             .unwrap();
         app.import_avatar(&Member::User, &source);
-        let Avatar::Image(file) = app.avatar_of(&Member::User).0 else {
+        let Avatar::Image(file) = app.core.avatar_of(&Member::User).0 else {
             panic!("画像になっていない");
         };
         assert!(crate::image_dirs::avatars(data.path()).join(&file).exists());
@@ -45940,7 +45601,7 @@ mod tests {
         // 既定に戻せる。
         app.set_avatar(&Member::User, None);
         assert!(matches!(
-            app.avatar_of(&Member::User).0,
+            app.core.avatar_of(&Member::User).0,
             Avatar::Template(_)
         ));
     }
@@ -47117,7 +46778,7 @@ mod tests {
                         // スタンプ選びが開き、選ぶと付く。
                         let hint = harness.state().core.l.t("stamp_add_menu");
                         assert_eq!(harness.query_all_by_label(&hint).count(), 1);
-                        let name = harness.state().stamps()[0].name.clone();
+                        let name = harness.state().core.stamps()[0].name.clone();
                         let stamp = harness.get_by_label(&name).rect().center();
                         harness.input_mut().time = Some(40.0);
                         click_at(&mut harness, stamp);
@@ -47216,7 +46877,7 @@ mod tests {
             assert!(bar_has_stamp(&harness), "まだリンクでないので、畳まない");
             let key = open_bar_window(&mut harness, stamps);
             std::fs::write(dir.path().join("src/zz.rs"), "x\n").unwrap();
-            harness.state_mut().post_files.borrow_mut().refresh();
+            harness.state_mut().core.post_files.borrow_mut().refresh();
             settle_paths(&mut harness);
             harness.run_steps(5);
             assert_eq!(labels_at(&harness, key).len(), 1, "{stamps}");
@@ -47298,7 +46959,7 @@ mod tests {
             let mut harness = harness(app);
             harness.run_steps(5);
             settle_paths(&mut harness);
-            let checked = harness.state().post_files.borrow().checked;
+            let checked = harness.state().core.post_files.borrow().checked;
             // 同じパスは 1 回（行番号は除く）。1 対 1 は、描くときに見る今までの道のまま。
             assert_eq!(checked, if place == "一対一" { 0 } else { 2 }, "{place}");
             let path = dir.path().join("src/main.rs");
@@ -47311,7 +46972,7 @@ mod tests {
                 assert_eq!(opened, Some(path.as_path()), "{place} {cell}");
             }
             assert!(hand_spots(&mut harness, "src/none.rs").is_empty());
-            assert_eq!(harness.state().post_files.borrow().checked, checked);
+            assert_eq!(harness.state().core.post_files.borrow().checked, checked);
             // 押すまでの間に消えたら、開かずに知らせる。
             let spot = hand_spots(&mut harness, "src/main.rs:1")[0];
             harness.state_mut().editor.close_all();
@@ -52906,7 +52567,7 @@ mod tests {
         // スタンプを付けたときに届ける・知らせるのは、全部を持っていたとき（窓の頭 0）と同じ。人がエージェントの古い
         // 投稿（p-1）に付けると、そのエージェントに届き、エージェントが人の古い投稿（p-0）に付けたときの知らせの数も同じ。
         let effects = |app: &mut TanacodeApp, agent: usize| {
-            let stamp = app.stamps()[0].name.clone();
+            let stamp = app.core.stamps()[0].name.clone();
             app.core.agents[agent].busy = true;
             assert_eq!(
                 app.react(0, "p-1", &stamp, Member::User, true, 0.0),
@@ -52993,7 +52654,7 @@ mod tests {
         assert_eq!(archive.reads(), 1);
         assert!(archive.retry_in().is_some());
         // 直す道は、見つからない・保存できないと取り違えず、読めなかったと返して知らせる。
-        let stamp = app.stamps()[0].name.clone();
+        let stamp = app.core.stamps()[0].name.clone();
         let reacted = app.react(0, "p-0", &stamp, Member::User, true, 0.0);
         assert!(
             reacted
@@ -53029,7 +52690,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let (mut app, agent) = store_with_window(dir.path(), data.path(), 6);
-        let stamp = app.stamps()[0].name.clone();
+        let stamp = app.core.stamps()[0].name.clone();
         app.core.db.as_ref().unwrap().set_read_only_for_test(true);
         let reacted = app.react(0, "p-0", &stamp, Member::User, true, 0.0);
         assert!(
@@ -53100,7 +52761,7 @@ mod tests {
             .unwrap();
         let shown = |app: &TanacodeApp| {
             hits.iter()
-                .filter(|hit| !app.search_hit_deleted(hit))
+                .filter(|hit| !app.core.search_hit_deleted(hit))
                 .count()
         };
         assert_eq!(shown(&app), 1);
@@ -53140,7 +52801,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let (mut app, agent) = store_with_window(dir.path(), data.path(), 6);
         let by = Member::Agent(app.core.agents[agent].key.clone());
-        let stamp = app.stamps()[0].name.clone();
+        let stamp = app.core.stamps()[0].name.clone();
         assert_eq!(app.react(0, "p-0", &stamp, by.clone(), true, 0.0), Ok(true));
         let saved = |app: &TanacodeApp, id: &str| {
             app.core
@@ -53649,7 +53310,7 @@ mod tests {
         };
         // 消しても、トーストが出ている間は隠すだけで、保存先には残る。
         app.remove_stamp("急ぎ");
-        assert_eq!(app.stamps().len(), stamp::BUILTIN.len() + 1);
+        assert_eq!(app.core.stamps().len(), stamp::BUILTIN.len() + 1);
         assert_eq!(app.core.settings.stamps.len(), 2);
         frame(&mut app, 0.0);
         frame(&mut app, 1.0);
@@ -53712,13 +53373,13 @@ mod tests {
         assert!(app.add_stamp(&draft).is_err());
         draft.name = "急ぎ".to_owned();
         assert!(app.add_stamp(&draft).is_ok());
-        assert_eq!(app.stamps().len(), stamp::BUILTIN.len() + 1);
+        assert_eq!(app.core.stamps().len(), stamp::BUILTIN.len() + 1);
         app.react(0, &post, "急ぎ", Member::User, true, 0.0)
             .unwrap();
         assert_eq!(app.core.agents[1].inbox[0].text, "急ぎ: 先にこれをやって");
         // 消しても、付いているものは残る（名前の頭の字で描く）。
         app.remove_stamp("急ぎ");
-        assert_eq!(app.stamps().len(), stamp::BUILTIN.len());
+        assert_eq!(app.core.stamps().len(), stamp::BUILTIN.len());
         assert_eq!(app.core.channels[0].posts[0].reactions[0].stamp, "急ぎ");
     }
 
@@ -54186,7 +53847,7 @@ mod tests {
         assert_eq!(before.0, "user");
         assert!(before.1.starts_with("data:image/png;base64,"));
         assert!(app.rename_user("hanako"));
-        let (_, now) = app.avatar_of(&Member::User);
+        let (_, now) = app.core.avatar_of(&Member::User);
         app.set_avatar(
             &Member::User,
             Some(Avatar::Template((now + 1) % avatar::TEMPLATES)),
@@ -54815,7 +54476,10 @@ mod tests {
         let picture = picture.as_str();
         let sent = ask(&mut app, "me_picture", json!({ "data": picture }));
         assert_eq!(sent, done);
-        assert!(matches!(app.avatar_of(&Member::User).0, Avatar::Image(_)));
+        assert!(matches!(
+            app.core.avatar_of(&Member::User).0,
+            Avatar::Image(_)
+        ));
         let broken = ask(&mut app, "me_picture", json!({ "data": "AAAA" }));
         assert_eq!(broken["field"], "icon");
 
@@ -61850,7 +61514,7 @@ mod tests {
         let mut harness = held();
         let app = harness.state_mut();
         let index = app.current();
-        let id = app.queue_head(index).start.clone().unwrap();
+        let id = app.core.queue_head(index).start.clone().unwrap();
         app.answer_queue_request(index, &crate::remote_app::QueueAction::Start { id });
         harness.run_steps(40);
         assert!(!away(&harness), "「始める」（スマホ）");
@@ -62859,9 +62523,9 @@ mod tests {
         app.archive_agent(index);
         drop(app);
         let mut app = open_store(dir.path(), data.path());
-        assert_eq!(app.archived_agent_count(&channel), 1);
+        assert_eq!(app.core.archived_agent_count(&channel), 1);
         // 読み込んでいないアーカイブしたエージェントも、顔を出す（前は既定の顔だった）
-        assert_eq!(app.avatar_of(&author).0, Avatar::Template(5));
+        assert_eq!(app.core.avatar_of(&author).0, Avatar::Template(5));
         app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(store::now_secs() + 31 * DAY);
         // 消している最中は戻さない
@@ -62887,16 +62551,16 @@ mod tests {
         );
         // 書き手は残した名前と顔で出る。戻せず、アーカイブの数にも入らず、名前は新しいエージェントに使える
         assert_eq!(app.core.member_name(&author), "@reviewer");
-        assert_eq!(app.avatar_of(&author).0, Avatar::Template(5));
+        assert_eq!(app.core.avatar_of(&author).0, Avatar::Template(5));
         assert!(!app.restore_agent(&key));
-        assert_eq!(app.archived_agent_count(&channel), 0);
+        assert_eq!(app.core.archived_agent_count(&channel), 0);
         assert!(!app.core.name_taken("reviewer", &channel, None));
         // 開き直しても、名簿から同じ名前と顔で出る
         drop(app);
         let app = open_store(dir.path(), data.path());
         assert_eq!(app.core.member_name(&author), "@reviewer");
-        assert_eq!(app.avatar_of(&author).0, Avatar::Template(5));
-        assert_eq!(app.archived_agent_count(&channel), 0);
+        assert_eq!(app.core.avatar_of(&author).0, Avatar::Template(5));
+        assert_eq!(app.core.archived_agent_count(&channel), 0);
     }
 
     #[test]
@@ -63584,7 +63248,7 @@ mod tests {
         assert!(app.core.agent_index(&reviewer).is_none());
         assert!(!app.restore_channel(&old));
         // 先に 1 人で閉じたエージェントは、そのチャンネルのアーカイブに並ぶ。
-        assert!(app.archived_agent_count(&old) > 0);
+        assert!(app.core.archived_agent_count(&old) > 0);
         let list = app.archived(&ArchiveKind::Agents(old.clone()));
         assert_eq!(list.agents, vec![(reviewer.clone(), "reviewer".to_owned())]);
         assert!(
@@ -63603,7 +63267,7 @@ mod tests {
         let restored = app.core.agent_index(&reviewer).unwrap();
         assert_eq!(app.core.agents[restored].name, "reviewer");
         assert!(app.core.channels[index].members.contains(&reviewer));
-        assert_eq!(app.archived_agent_count(&old), 0);
+        assert_eq!(app.core.archived_agent_count(&old), 0);
         assert!(app.archived(&ArchiveKind::Channels).channels.is_empty());
         // 戻したものは、開き直しても一覧にある。
         drop(app);

@@ -10,7 +10,7 @@
 
 use super::*;
 pub(super) use crate::core::tasks::{
-    Task, TaskId, TaskKind, TaskState, collect, progress_text, running_count,
+    Task, TaskId, TaskKind, TaskState, progress_text, running_count,
 };
 use crate::workflow::RunState;
 
@@ -311,7 +311,7 @@ pub(super) fn workflow_flow(view: &WorkflowView, run: RunState) -> Detail {
 mod tests {
     use super::*;
     use crate::background::{JobState, JobView};
-    use crate::core::tasks::{MAX_FINISHED, TaskProgress, flow_state};
+    use crate::core::tasks::{MAX_FINISHED, TaskProgress, collect, flow_state};
     use crate::workflow::AgentRun;
     use std::time::Duration;
 

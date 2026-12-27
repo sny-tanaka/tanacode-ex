@@ -4,7 +4,7 @@
 //! 委任）を 1 つの形（`Task`）にまとめます。正本はそれぞれの持ち主（コマンドは `Background`、ワークフローと委任は会話のツールの
 //! 行と `WorkflowView`）にあり、ここは毎回作り直すコピーです。種類と状態は enum で持ち、画面の文字では判定しません。
 
-use super::{ChatItem, ToolRow, ToolState, WorkflowView};
+use super::{ChatItem, Core, ToolRow, ToolState, WorkflowView};
 use crate::{
     icon_id::Icon,
     l10n::L10n,
@@ -316,4 +316,18 @@ pub(crate) fn progress_text(progress: &TaskProgress, l: &L10n) -> Option<String>
 /// 会話のツールの行から見た、ワークフローの状態（正本は `workflow::RunState::of`）。
 pub(crate) fn flow_state(view: &WorkflowView, row: &ToolRow) -> RunState {
     RunState::of(&view.status, row.state == ToolState::Running)
+}
+
+impl Core {
+    /// エージェント（`index`）のタスクの一覧。
+    pub(crate) fn tasks_of(&self, index: usize, now: f64) -> Vec<Task> {
+        let agent = &self.agents[index];
+        collect(
+            &agent.items,
+            &agent.workflows,
+            &self.background.brief(&agent.key),
+            &self.task_stopping,
+            now,
+        )
+    }
 }

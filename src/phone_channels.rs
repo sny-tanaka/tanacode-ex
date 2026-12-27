@@ -133,8 +133,8 @@ impl TanacodeApp {
             PhonePlace::Inbox => {
                 let collected = crate::inbox::collect_all(
                     &self.core.channels,
-                    &|key: &str| self.agent_live(key),
-                    self.agent_awaits(),
+                    &|key: &str| self.core.agent_live(key),
+                    self.core.agent_awaits(),
                 );
                 self.core.send_inbox_bodies(collected.wanted);
                 self.phone.inbox = collected.items;
@@ -227,7 +227,8 @@ impl TanacodeApp {
                 channel_memo::USER => Member::User,
                 key => Member::Agent(key.to_owned()),
             });
-            self.start_post_search(&mut search, wanted.text.clone(), channels, author);
+            self.core
+                .start_post_search(&mut search, wanted.text.clone(), channels, author);
             self.phone.searches.insert(wanted.clone(), search);
         }
     }
@@ -272,8 +273,8 @@ impl TanacodeApp {
     pub(super) fn phone_unread(&self) -> Value {
         let inbox = crate::inbox::counts(
             &self.core.channels,
-            &|key: &str| self.agent_live(key),
-            self.awaiting_agents().count(),
+            &|key: &str| self.core.agent_live(key),
+            self.core.awaiting_agents().count(),
         );
         let threads = self
             .core
@@ -391,7 +392,7 @@ impl TanacodeApp {
             .agents
             .iter()
             .filter(|agent| agent.busy && !agent.archived && agent.channel == channel.id)
-            .filter(|agent| root.is_none_or(|root| Self::started_in_thread(agent, channel, root)))
+            .filter(|agent| root.is_none_or(|root| started_in_thread(agent, channel, root)))
             .map(|agent| agent.name.as_str())
             .collect();
         // スレッドでは、Mac のスレッドの入力欄の上に出すカード（MCP の質問・ブラウザの操作の頼み）も出す。
@@ -487,8 +488,8 @@ impl TanacodeApp {
             item["files"] = files
                 .iter()
                 .map(|attached| {
-                    let file = self.file_for_phone(attached);
-                    let shown = self.shown(attached);
+                    let file = self.core.file_for_phone(attached);
+                    let shown = self.core.shown(attached);
                     // スマホで開ける大きさの画像は、その場に絵で出す（種類を調べない貼った画像と、確かめている間は `picture`）。
                     let image = shown.info.map_or(shown.picture, |info| {
                         info.kind == crate::post_file::Kind::Image
@@ -516,7 +517,7 @@ impl TanacodeApp {
         {
             item["card"] = card;
         }
-        let quiet = self.work_ends(post);
+        let quiet = self.core.work_ends(post);
         if !quiet.is_empty() {
             item["quiet"] = quiet
                 .iter()
@@ -627,7 +628,7 @@ impl TanacodeApp {
     fn phone_threads(&self, depth: usize) -> Conversation {
         let rows = self.phone.threads.rows();
         let shown = &rows[..rows.len().min(depth)];
-        self.prefetch_thread_rows(shown);
+        self.core.prefetch_thread_rows(shown);
         let items: Vec<Value> = shown
             .iter()
             .filter_map(|row| {
@@ -765,7 +766,7 @@ impl TanacodeApp {
             .and_then(|search| search.hits.as_ref())
             .into_iter()
             .flatten()
-            .filter(|hit| !self.search_hit_deleted(hit))
+            .filter(|hit| !self.core.search_hit_deleted(hit))
             .collect();
         let items: Vec<Value> = hits
             .iter()
@@ -854,11 +855,11 @@ impl TanacodeApp {
             .into_iter()
             .filter(|key| key != USER_KEY)
             .map(|key| {
-                let (avatar, fallback) = self.avatar_of(&Member::Agent(key.clone()));
+                let (avatar, fallback) = self.core.avatar_of(&Member::Agent(key.clone()));
                 (key, avatar, fallback)
             })
             .collect();
-        let stamps = self.stamps();
+        let stamps = self.core.stamps();
         let mut parts: Vec<String> = people
             .iter()
             .map(|(key, avatar, _)| format!("{key} {}", avatar.id()))

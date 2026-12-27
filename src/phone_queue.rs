@@ -14,124 +14,7 @@ use super::*;
 use crate::remote_app::QueueAction;
 use serde_json::{Value, json};
 
-/// 順番待ちの一覧の見出し。
-pub(super) struct QueueHead {
-    pub icon: Icon,
-    pub title: String,
-    /// 何を待っているか。
-    pub note: Option<String>,
-    /// 前の作業が失敗して止めていて、「始める」を出すなら、先頭の依頼の ID。
-    pub start: Option<String>,
-}
-
 impl TanacodeApp {
-    /// エージェントの順番待ちの見出し。予約の控えを見るので、呼ぶ側が先に `refresh_schedule_cache` を呼びます。
-    pub(super) fn queue_head(&self, index: usize) -> QueueHead {
-        let agent = &self.core.agents[index];
-        if self.core.update_holds() {
-            let after = self.core.hold_after();
-            return QueueHead {
-                icon: wait_icon(after),
-                title: self.core.l.t(after.texts().queue_title),
-                note: None,
-                start: None,
-            };
-        }
-        let held = agent
-            .inbox
-            .iter()
-            .filter_map(Delivery::typed)
-            .find(|typed| typed.held)
-            .map(|typed| typed.id.clone());
-        let mut start = None;
-        // 止めている人の依頼にだけ当たる理由（帯の答え待ち・前の失敗）は、`queue_note` の 2 つの組の間に入る。
-        let note = if let Some(note) = self.queue_note_first(index) {
-            Some(note)
-        } else if agent.resume_offer {
-            // 帯は、作業中は出ない。
-            Some(if agent.busy {
-                "queue_note_offer_later"
-            } else {
-                "queue_note_offer"
-            })
-        } else if held.is_some() {
-            start = held;
-            Some("queue_note_failed")
-        } else if agent.waiting().any(|delivery| delivery.typed().is_some()) {
-            self.queue_note_last(index, None)
-        } else {
-            // 届いたか分からない依頼だけなら、待っている物は無い。
-            None
-        };
-        QueueHead {
-            icon: Icon::ListView,
-            title: self.core.l.t("queue_title"),
-            note: note.map(|key| self.core.l.t(key)),
-            start,
-        }
-    }
-
-    /// 投稿から届いて順番を待つ依頼が、まだ始まらない理由の文の鍵。人の 1 対 1 の依頼を止めていても（`Agent::holds_typed`）、
-    /// 投稿の依頼は続けて始まるので、その理由は出しません。`queue_head` と同じく、予約の控えを先に新しくしておきます。
-    /// `root` は、順番待ちを出すスレッドの根の投稿。
-    pub(super) fn queue_note(&self, index: usize, root: &str) -> Option<&'static str> {
-        if self.core.update_holds() {
-            return None;
-        }
-        self.queue_note_first(index)
-            .or_else(|| self.queue_note_last(index, Some(root)))
-    }
-
-    /// どの依頼も始められない理由（worktree の用意・先に送る予約）。
-    fn queue_note_first(&self, index: usize) -> Option<&'static str> {
-        if self
-            .core
-            .preparing_worktrees
-            .contains(&self.core.agents[index].key)
-        {
-            Some("queue_note_worktree")
-        } else if self
-            .core
-            .scheduled_ahead(&self.core.agents[index].key, &[By::UsageLimit])
-        {
-            Some("queue_note_usage")
-        } else if self
-            .core
-            .scheduled_ahead(&self.core.agents[index].key, &[By::Update, By::Resume])
-        {
-            Some("queue_note_resume")
-        } else {
-            None
-        }
-    }
-
-    /// `queue_note_first` のほかの理由（前のアプリの片付け・始められない設定・いまの作業）。
-    fn queue_note_last(&self, index: usize, root: Option<&str>) -> Option<&'static str> {
-        let agent = &self.core.agents[index];
-        if (self.core.reaping)() {
-            Some("queue_note_reaping")
-        } else if self.core.stalled_inboxes.contains_key(&agent.key) {
-            Some("queue_note_stalled")
-        } else if agent.busy && self.core.steers_next(index, root) {
-            Some("queue_note_step")
-        } else {
-            agent.busy.then_some("queue_note_busy")
-        }
-    }
-
-    /// 今の作業を止めると、続けて始まる依頼があるか（止めている人の依頼は始まらない。許しのあとに始め直す `/名前` は、止めると
-    /// 捨てる。`cancel_agent`）。`queue_head` と同じく、予約の控えを先に新しくしておきます。
-    pub(super) fn next_waits(&self, index: usize) -> bool {
-        let agent = &self.core.agents[index];
-        let held = agent.holds_typed();
-        !self.core.inbox_held_now(index)
-            // 渡している途中の依頼も、届く前に止めれば次の作業として始まる。
-            && agent.waiting().any(|delivery| match delivery.typed() {
-                Some(typed) => !held && typed.leaving.is_none(),
-                None => delivery.skill.is_none(),
-            })
-    }
-
     /// スマホの会話に出す、順番待ちまわりの欄（`head` に足す物）。
     pub(super) fn queue_for_phone(&self, index: usize) -> Value {
         let agent = &self.core.agents[index];
@@ -147,7 +30,7 @@ impl TanacodeApp {
                     "quote": quote.as_ref().map(|view| truncate_chars(&label(view), 200)),
                     "quote_tag": quote.as_ref().and_then(|view| view.tag.as_ref()),
                     "id": typed.id,
-                    "text": truncate_chars(first_line(&self.queued_text(delivery)), 200),
+                    "text": truncate_chars(first_line(&self.core.queued_text(delivery)), 200),
                     "attached": !delivery.images.is_empty(),
                     "leaving": typed.leaving.is_some(),
                     // 接続に渡したので、もう取り消せない。
@@ -158,7 +41,7 @@ impl TanacodeApp {
             })
             .collect();
         let queue = (!rows.is_empty()).then(|| {
-            let head = self.queue_head(index);
+            let head = self.core.queue_head(index);
             json!({
                 "title": head.title,
                 "note": head.note,
@@ -170,7 +53,7 @@ impl TanacodeApp {
             // 今の作業の印（中断が、押したときに見えていた作業だけに効くように）。
             "run": agent.busy.then_some(&agent.run_id),
             "stopping": agent.stopping(),
-            "next_waits": agent.busy && self.next_waits(index),
+            "next_waits": agent.busy && self.core.next_waits(index),
             "offer": agent.resume_offer && !agent.busy,
             "queue": queue,
             "queue_seq": agent.queue_seq,
@@ -187,7 +70,7 @@ impl TanacodeApp {
             QueueAction::QuoteRow { row, pick } => return self.quote_phone_row(index, row, *pick),
             QueueAction::RowText { row } => return self.phone_row_text(index, row),
             QueueAction::Start { id } => {
-                if self.queue_head(index).start.as_ref() == Some(id) {
+                if self.core.queue_head(index).start.as_ref() == Some(id) {
                     self.core.agents[index].latest += 1;
                     self.release_typed(index);
                 }

@@ -607,7 +607,7 @@ fn 英語の画面では_スタンプとメモの履歴を英語で出す() {
         assert!(!has_japanese(&app.last_error), "{}", app.last_error);
     }
     let l = app.core.l.clone();
-    for stamp in app.stamps() {
+    for stamp in app.core.stamps() {
         let (label, meaning) = (stamp.label(&l), stamp.shown_meaning(&l));
         assert!(
             !has_japanese(&label) && !label.starts_with("stamp_"),

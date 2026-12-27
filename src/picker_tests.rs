@@ -274,13 +274,19 @@ fn アイコンとスタンプの画像は_開いているダイアログにだ�
     app.open_profile(member.clone());
     app.pick_field(Form::ProfileDialog);
     answer(&mut app, std::slice::from_ref(&source));
-    assert!(matches!(app.avatar_of(&member).0, Avatar::Image(_)));
-    assert!(!matches!(app.avatar_of(&Member::User).0, Avatar::Image(_)));
+    assert!(matches!(app.core.avatar_of(&member).0, Avatar::Image(_)));
+    assert!(!matches!(
+        app.core.avatar_of(&Member::User).0,
+        Avatar::Image(_)
+    ));
     app.open_profile(Member::User);
     app.pick_field(Form::ProfileDialog);
     app.profile = None;
     answer(&mut app, std::slice::from_ref(&source));
-    assert!(!matches!(app.avatar_of(&Member::User).0, Avatar::Image(_)));
+    assert!(!matches!(
+        app.core.avatar_of(&Member::User).0,
+        Avatar::Image(_)
+    ));
     // スタンプ。
     app.stamp_window = Some(StampDraft::default());
     app.pick_field(Form::Stamp);

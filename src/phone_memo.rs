@@ -235,7 +235,7 @@ impl TanacodeApp {
         if by_size {
             items.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.order.cmp(&b.order)));
         }
-        let (tokens, window) = self.context_usage_of(index);
+        let (tokens, window) = self.core.context_usage_of(index);
         let count = items.len();
         let largest = items.iter().map(|item| item.tokens).max().unwrap_or(1);
         let rows: Vec<Value> = items

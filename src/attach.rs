@@ -12,6 +12,7 @@ use super::*;
 use crate::attachment::Image;
 use crate::channel::Attached;
 use crate::core::SKILL_HEAD;
+use crate::core::card_line;
 pub(super) use crate::post_file::Shown;
 use crate::post_file::{self, Copying, State};
 use crate::remote_app::{PhoneFile, SendOutcome};
@@ -136,24 +137,6 @@ pub(super) enum FileClick {
     Open,
     /// 選んだ場所に保存する。
     Save,
-}
-
-/// 種類と大きさの 1 行（「PDF · 1.2 MB」）。
-pub(super) fn info_line(l: &L10n, info: &post_file::Info) -> String {
-    format!(
-        "{} · {}",
-        l.t(info.kind.label_key()),
-        crate::image_view::file_size_text(info.size)
-    )
-}
-
-/// カードの名前の下の 1 行。まだ確かめていなければ空です。
-fn card_line(l: &L10n, shown: &Shown) -> String {
-    match shown.info {
-        Some(info) => info_line(l, &info),
-        None if shown.checking => String::new(),
-        None => l.t("attached_missing"),
-    }
 }
 
 /// ファイルのカード（幅 `FILE_CARD_W` まで・高さ 56・地 `BG_SURFACE`・枠 `BORDER_STRONG`・`R_MD`）: 種類のアイコン 20・
@@ -411,7 +394,7 @@ impl TanacodeApp {
             match saved {
                 Ok(name) => {
                     // 作業フォルダの中に保存したかもしれない。
-                    self.post_files.get_mut().refresh();
+                    self.core.post_files.get_mut().refresh();
                     self.notify_ok(self.core.l.t("attached_saved").replace("{name}", &name));
                 }
                 Err(error) => self.notify_failure("attached_save_failed", error),
@@ -642,21 +625,6 @@ impl TanacodeApp {
         Some((names, originals))
     }
 
-    /// 順番待ちの依頼の、一覧に出す文（添えた画像とファイルの名前の一言つき。取り消すと一緒に戻る物が分かるように）。
-    pub(super) fn queued_text(&self, delivery: &Delivery) -> String {
-        let images: Vec<&str> = delivery.typed().map_or_else(Vec::new, |typed| {
-            typed.image_names.iter().map(String::as_str).collect()
-        });
-        let files: Vec<String> = delivery
-            .images
-            .iter()
-            .filter(|name| post_file::is_file(name))
-            .cloned()
-            .collect();
-        let text = crate::attachment::with_note(&delivery.text, &images);
-        self.core.with_files_note(&text, &files)
-    }
-
     /// スマホから届いたファイルを、送る物の形にします（送ったあとに捨てる写しも返す。小さな画像は中身を取り出すので、写しは
     /// 要らなくなる）。1 つでも写しが消えていれば、送らずに断ります。
     pub(super) fn phone_attachments(
@@ -805,66 +773,6 @@ impl TanacodeApp {
         }
     }
 
-    /// スマホの会話に出す、添えたファイルのカードの中身。
-    pub(super) fn files_for_phone(&self, names: &[String]) -> Vec<crate::remote_app::FileShown> {
-        let shown = |name: &String| self.file_for_phone(&Attached::Stored(name.clone()));
-        names.iter().map(shown).collect()
-    }
-
-    /// スマホに出す、付いた物 1 つのカードの中身。
-    pub(super) fn file_for_phone(&self, item: &Attached) -> crate::remote_app::FileShown {
-        let shown = self.shown(item);
-        let mut note = card_line(&self.core.l, &shown);
-        if let Some(seconds) = shown.video.and_then(|video| video.seconds) {
-            note = format!("{note} · {}", crate::remote_media::length_text(seconds));
-        }
-        let path = match item {
-            Attached::Stored(name) => self
-                .core
-                .post_images_dir
-                .clone()
-                .unwrap_or_default()
-                .join(name),
-            Attached::Linked(path) => path.clone(),
-        };
-        crate::remote_app::FileShown {
-            path: path.display().to_string(),
-            name: item.name(),
-            note,
-            video: shown.video.is_some(),
-        }
-    }
-
-    /// 置き場のファイルの、画面に出す中身。
-    pub(super) fn attached(&self, stored: &str) -> Shown {
-        shown_in(
-            self.core.post_images_dir.as_deref(),
-            &self.attached_shown,
-            stored,
-        )
-    }
-
-    /// 投稿に付いた物の、画面に出す中身。元の場所にあるファイルは、描く間はディスクを見ません（`post_files`）。
-    pub(super) fn shown(&self, item: &Attached) -> Shown {
-        match item {
-            Attached::Stored(name) => self.attached(name),
-            Attached::Linked(path) => self.post_files.borrow_mut().linked(path),
-        }
-    }
-
-    /// 投稿に付いた物の場所。
-    pub(super) fn attached_path(&self, item: &Attached) -> Option<PathBuf> {
-        match item {
-            Attached::Stored(name) => self
-                .core
-                .post_images_dir
-                .as_deref()
-                .filter(|_| crate::post_image::valid_name(name))
-                .map(|dir| dir.join(name)),
-            Attached::Linked(path) => Some(path.clone()),
-        }
-    }
-
     /// 投稿に付いた物のカードを押したとき。
     pub(super) fn attachment_click(&mut self, item: &Attached, click: FileClick) {
         match item {
@@ -878,7 +786,7 @@ impl TanacodeApp {
     /// 種類は押したときに調べ直します。
     fn open_linked(&mut self, path: &Path) {
         if !self.openable_or_warn(path) {
-            self.post_files.get_mut().refresh();
+            self.core.post_files.get_mut().refresh();
             return;
         }
         // リンクの名前でなく、開かれるファイルそのもので決める。
@@ -895,16 +803,19 @@ impl TanacodeApp {
     /// 添えたファイルを押したとき。アプリのエディタ・PDF のタブで見られる物は開き、ほかは Finder で見せます
     /// （ほかのアプリで開いたり、動かしたりはしない）。消えていれば知らせます。
     pub(super) fn attached_click(&mut self, stored: &str, click: FileClick) {
-        let Some(path) = self.attached_path(&Attached::Stored(stored.to_owned())) else {
+        let Some(path) = self
+            .core
+            .attached_path(&Attached::Stored(stored.to_owned()))
+        else {
             return;
         };
         if !self.openable_or_warn(&path) {
             // 覚えた中身も捨てて、カードを「見つかりません」にする。
-            self.attached_shown.borrow_mut().remove(stored);
+            self.core.attached_shown.borrow_mut().remove(stored);
             return;
         }
         match click {
-            FileClick::Open if opens_in_app(self.attached(stored).info) => {
+            FileClick::Open if opens_in_app(self.core.attached(stored).info) => {
                 self.open_file_link(&path, None);
             }
             FileClick::Open => {
@@ -927,32 +838,6 @@ impl TanacodeApp {
             ctx.request_repaint();
         });
     }
-}
-
-/// 置き場 `dir` のファイルの、画面に出す中身（1 度読んだら `seen` に覚える。置き場の物は書き換わらない）。
-pub(super) fn shown_in(
-    dir: Option<&Path>,
-    seen: &std::cell::RefCell<HashMap<String, Shown>>,
-    stored: &str,
-) -> Shown {
-    if let Some(shown) = seen.borrow().get(stored) {
-        return *shown;
-    }
-    let shown = match dir {
-        Some(dir) if crate::post_image::valid_name(stored) => {
-            let path = dir.join(stored);
-            // 以前からの画像（内容を添付できる大きさの物）は、読めなくても画像の場所に「読み込めません」と出す。
-            if post_file::is_file(stored) {
-                Shown::look(&path, post_file::display_name(stored))
-            } else {
-                Shown::PICTURE
-            }
-        }
-        _ if post_file::is_file(stored) => Shown::MISSING,
-        _ => Shown::PICTURE,
-    };
-    seen.borrow_mut().insert(stored.to_owned(), shown);
-    shown
 }
 
 /// アプリの中（エディタか PDF のタブ）で見られるか。

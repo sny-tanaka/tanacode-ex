@@ -10,6 +10,7 @@ mod agent_tools;
 mod answers;
 mod archive;
 mod asks;
+mod attached;
 mod clock;
 mod config;
 mod conversations;
@@ -23,6 +24,7 @@ mod online;
 mod plugins;
 mod posts;
 mod publish;
+mod queue;
 mod quit;
 mod quotes;
 mod remote_control;
@@ -44,7 +46,7 @@ pub(crate) use agent::{
     Agent, Answered, ArchivedAgent, Asked, CardPost, CardRef, ChatItem, LOADED_AT, MentionNotice,
     NoticeTarget, PendingElicitation, PendingPermission, PendingQuestion, QueueEnd, SecretCard,
     Stall, ToolRow, ToolState, TurnKind, WaitingSkill, WorkflowView, chat_item, entry,
-    master_note_text, remote_note, short_tokens, with_master_note,
+    master_note_text, remote_note, short_tokens, started_in_thread, with_master_note,
 };
 pub(crate) use agent_tools::AgentAttached;
 #[cfg(test)]
@@ -55,6 +57,7 @@ pub(crate) use answers::declines;
 #[cfg(test)]
 pub(crate) use archive::{PruneWait, gate_allows_delete};
 pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
+pub(crate) use attached::{card_line, info_line, shown_in};
 pub(crate) use clock::{Clock, SYNC_TICK};
 #[cfg(test)]
 pub(crate) use config::RestartReply;
@@ -83,10 +86,11 @@ pub(crate) use plugins::{
     CliError, PendingCommand, ProblemLevel, RecommendAction, SectionPlace, failure_text,
     plugin_sections, short_folder_name,
 };
-pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit};
+pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit, WorkEndRow};
 pub(crate) use publish::{BODY_PREVIEW_CHARS, Followers, NewPost, body_preview, one_line};
 #[cfg(test)]
 pub(crate) use publish::{PLACE_THREAD_CHARS, PREVIEWS_MADE, post_in_history};
+pub(crate) use queue::wait_icon;
 #[cfg(test)]
 pub(crate) use quit::CLEANUP_EXIT_WAIT;
 pub(crate) use quit::{QuitAnswer, Unsaved};
@@ -444,6 +448,12 @@ pub(crate) struct Core {
     pub translations: std::cell::RefCell<crate::translate::Translations>,
     /// 読めなかったプラグインと、CLI への依頼。
     pub plugins: plugins::Plugins,
+    /// 投稿の本文と、付いたファイルのパスが実在するかの覚え。描きながら頼むので、読むだけの所からも変えられるようにする。
+    pub post_files: std::cell::RefCell<crate::post_files::Store>,
+    /// 保存先のファイルの、画面に出す中身（名前ごと。初めて出すときに調べる）。
+    pub attached_shown: std::cell::RefCell<HashMap<String, crate::post_file::Shown>>,
+    /// 停止を押して、終わるのを待っているバックグラウンドのコマンドの ID。
+    pub task_stopping: HashSet<String>,
     /// 既存の会話の取り込み。
     pub imports: imports::Imports,
     /// エージェントごとの、次の依頼に添えるレビューのコメント。Mac のエディタとスマホの両方で付けます。
@@ -624,6 +634,9 @@ impl Core {
             plugins: Default::default(),
             // 使うかは画面の言葉で決まる（`load_translations`）。
             translations: std::cell::RefCell::new(crate::translate::Translations::new(false)),
+            post_files: Default::default(),
+            attached_shown: Default::default(),
+            task_stopping: HashSet::new(),
             imports: Default::default(),
             review_comments: HashMap::new(),
             lsp: crate::lsp::LspManager::shared(),

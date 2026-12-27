@@ -1960,9 +1960,9 @@
     }
     if (inUsage()) render();
   }
-  // Mac の左下と同じ輪（usage_cards.rs）。段階（level）・短い名前・日時は Mac が決めた物をそのまま使う
+  // Mac の左下と同じ輪（usage_cards.rs）。色（hue）・段階（level）・短い名前・日時は Mac が決めた値をそのまま使う
   const USAGE_ICONS = { near: 'warning', full: 'error_circle' };
-  function ringOf(percent) {
+  function ringOf({ percent, level }) {
     const svg = document.createElementNS(SVG_NS, 'svg');
     svg.setAttribute('viewBox', '0 0 44 44');
     const arc = (name, share) => {
@@ -1972,9 +1972,15 @@
       svg.append(circle);
     };
     arc('usage-track', 100);
-    if (percent > 0) arc('usage-arc', Math.min(100, percent));
     const ring = el('div', 'usage-ring');
-    ring.append(svg, el('span', 'usage-percent', `${percent}%`));
+    ring.append(svg);
+    if (percent > 0 && level === 'normal') {
+      // SVG には弧に沿うグラデーションが無いので、CSS の conic-gradient で描く
+      const fill = el('div', 'usage-fill');
+      fill.style.setProperty('--used', String(percent));
+      ring.append(fill);
+    } else if (percent > 0) arc('usage-arc', Math.min(100, percent));
+    ring.append(el('span', 'usage-percent', `${percent}%`));
     return ring;
   }
   function usageCell(limit) {
@@ -1984,7 +1990,7 @@
     const name = el('div', 'usage-short');
     if (USAGE_ICONS[limit.level]) name.append(icon(USAGE_ICONS[limit.level]));
     name.append(el('span', '', limit.short));
-    cell.append(ringOf(limit.percent), name, el('div', 'usage-time', limit.time));
+    cell.append(ringOf(limit), name, el('div', 'usage-time', limit.time));
     return cell;
   }
   function renderUsage(view) {
@@ -2000,6 +2006,8 @@
       card.append(el('div', 'usage-name', account.name));
       if (account.limits.length) {
         const rings = el('div', 'usage-rings');
+        const [from, mid, to] = account.hue.stops;
+        for (const [key, color] of Object.entries({ from, mid, to, text: account.hue.text })) rings.style.setProperty(`--ring-${key}`, color);
         rings.append(...account.limits.map(usageCell));
         card.append(rings);
       }

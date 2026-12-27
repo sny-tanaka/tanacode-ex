@@ -452,14 +452,33 @@ pub(crate) fn paint_gauge(ui: &Ui, rect: Rect, ratio: f32, level: GaugeLevel) {
     }
 }
 
-/// ゲージの輪（左下の利用枠）を `center` に描きます。スマホの「残高」の輪（`app.js` の `ringOf`）も同じ見た目です。外の直径は `GAUGE_RING`、太さは棒と同じ `GAUGE_HEIGHT`、地は
-/// `BORDER_STRONG` です。真上から時計回りに満ちます。いつも見えている所なので、ふつうは中の数と同じ補足の色にし、
-/// 色は手前（`WARN`）と達したとき（`DANGER`）だけに使います。動かしません。
-pub(crate) fn paint_gauge_ring(ui: &Ui, center: Pos2, ratio: f32, level: GaugeLevel) {
+/// 利用枠の輪の、使った部分の始まりから終わりまで（0〜1）の `along` の位置の色。ふつうは `hue` のグラデーション、
+/// 手前と達したときは棒と同じ単色です。
+pub(crate) fn ring_color(level: GaugeLevel, hue: fx::RingHue, along: f32) -> Color32 {
+    match level {
+        GaugeLevel::Normal => hue.at(along),
+        other => other.fill(),
+    }
+}
+
+/// ゲージの輪（左下の利用枠）を `center` に描きます。スマホの「残高」の輪（`app.js` の `ringOf`）も同じ見た目です。
+/// 外の直径は `GAUGE_RING`、太さは棒と同じ `GAUGE_HEIGHT`、地は `BORDER_STRONG` です。真上から時計回りに
+/// `ring_color` の色で塗り、動かしません。
+pub(crate) fn paint_gauge_ring(
+    ui: &Ui,
+    center: Pos2,
+    ratio: f32,
+    level: GaugeLevel,
+    hue: fx::RingHue,
+) {
     let radius = (GAUGE_RING - GAUGE_HEIGHT) / 2.0;
     // 地も同じ描き方にして、満ちた所と縁をそろえる。
-    fx::paint_arc(ui, center, radius, GAUGE_HEIGHT, 1.0, theme::BORDER_STRONG);
-    fx::paint_arc(ui, center, radius, GAUGE_HEIGHT, ratio, level.text());
+    fx::paint_arc(ui, center, radius, GAUGE_HEIGHT, 1.0, |_| {
+        theme::BORDER_STRONG
+    });
+    fx::paint_arc(ui, center, radius, GAUGE_HEIGHT, ratio, move |along| {
+        ring_color(level, hue, along)
+    });
 }
 
 /// 文字の並びの中に置くゲージ（幅 `width`・高さ 4）。

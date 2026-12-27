@@ -23034,7 +23034,8 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
         let replies = Arc::new(Mutex::new(replies.into_iter()));
         let router = axum::Router::new().route(
             "/v1/chat/completions",
-            axum::routing::post(move || {
+            // 本文を読み切ってから応答する。読まずに応答すると、大きい依頼は送信の途中で接続が閉じることがある。
+            axum::routing::post(move |_: axum::body::Bytes| {
                 let reply = replies.lock().unwrap().next();
                 let refuses =
                     reply.is_none() && first.swap(false, std::sync::atomic::Ordering::SeqCst);

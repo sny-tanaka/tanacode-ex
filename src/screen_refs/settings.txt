@@ -1,2 +1,0 @@
-app.rs add_folder_path 1 共有
-app.rs rename_agent 1 共有

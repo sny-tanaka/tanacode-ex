@@ -80,8 +80,12 @@ fn count(file: &str, code: &str, refs: &mut Refs) {
         r"\.(?:agent|agent_mut)\(\)|\.(?:agent_view|agent_view_mut|with_view)\("
     ))
     .unwrap();
-    // 画面が使ってよい受け渡し（`src/core/local.rs`）は数えない。
-    let link = Regex::new(r"\bself\s*\.core\s*\.(?:request|close|look|take)\(").unwrap();
+    // 画面が使ってよい受け渡し（`src/core/side.rs`）は数えない。
+    let link = Regex::new(concat!(
+        r"\bself\s*\.core\s*\.(?:request|close|look|take|take_wait|closing|",
+        r"close_overdue|wait_more|crashed|stop)\("
+    ))
+    .unwrap();
     let code = link.replace_all(&product(code), "link(").into_owned();
     let starts: Vec<(usize, &str)> = start
         .captures_iter(&code)

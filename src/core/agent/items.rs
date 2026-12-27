@@ -14,6 +14,9 @@ use std::{
 /// （`rposition`）、その行だけを取り出してください。すべての行を `&mut` でたどるメソッドは、全部を複製するので作りません。
 pub(crate) struct ChatItems {
     rows: Arc<Vec<Arc<ChatItem>>>,
+    /// 行ごとの、アプリ全体で重ならない番号（`rows` と同じ並び）。行を書き換えても変わらないので、続きが届いた後も同じ行だと
+    /// 分かります。保存はしません。
+    serials: Arc<Vec<u64>>,
     /// アプリ全体で重ならない番号。同じ番号なら中身も同じです。
     rev: u64,
 }
@@ -31,6 +34,11 @@ impl ChatItems {
     /// 画面に渡す分。
     pub(crate) fn share(&self) -> Arc<Vec<Arc<ChatItem>>> {
         Arc::clone(&self.rows)
+    }
+
+    /// 画面に渡す、行ごとの番号。
+    pub(crate) fn serials(&self) -> Arc<Vec<u64>> {
+        Arc::clone(&self.serials)
     }
 
     /// 画面に渡した分と同じ形の並び。
@@ -54,9 +62,9 @@ impl ChatItems {
         self.rows.get(at).map(|row| &**row)
     }
 
-    /// 渡した行 `row` の今の位置。書き換わっていれば別の行とみなします。
-    pub(crate) fn place_of(&self, row: &Arc<ChatItem>) -> Option<usize> {
-        self.rows.iter().rposition(|held| Arc::ptr_eq(held, row))
+    /// 番号 `serial` の行の今の位置。
+    pub(crate) fn place_of(&self, serial: u64) -> Option<usize> {
+        self.serials.iter().rposition(|held| *held == serial)
     }
 
     pub(crate) fn last(&self) -> Option<&ChatItem> {
@@ -88,16 +96,19 @@ impl ChatItems {
 
     pub(crate) fn push(&mut self, item: ChatItem) {
         self.changed().push(Arc::new(item));
+        Arc::make_mut(&mut self.serials).push(next_rev());
     }
 
     pub(crate) fn pop(&mut self) -> Option<ChatItem> {
         if self.is_empty() {
             return None;
         }
+        Arc::make_mut(&mut self.serials).pop();
         self.changed().pop().map(Arc::unwrap_or_clone)
     }
 
     pub(crate) fn remove(&mut self, at: usize) -> ChatItem {
+        Arc::make_mut(&mut self.serials).remove(at);
         Arc::unwrap_or_clone(self.changed().remove(at))
     }
 
@@ -108,6 +119,7 @@ impl ChatItems {
     /// 前に `head` を加えます。今ある行は複製しません。
     pub(crate) fn prepend(&mut self, head: impl Iterator<Item = ChatItem>) {
         let mut rows: Vec<_> = head.map(Arc::new).collect();
+        Arc::make_mut(&mut self.serials).splice(0..0, rows.iter().map(|_| next_rev()));
         rows.append(self.changed());
         *self.changed() = rows;
     }
@@ -121,16 +133,18 @@ impl ChatItems {
     #[cfg(test)]
     pub(crate) fn insert(&mut self, at: usize, item: ChatItem) {
         self.changed().insert(at, Arc::new(item));
+        Arc::make_mut(&mut self.serials).insert(at, next_rev());
     }
 
     #[cfg(test)]
     pub(crate) fn truncate(&mut self, len: usize) {
         self.changed().truncate(len);
+        Arc::make_mut(&mut self.serials).truncate(len);
     }
 
     #[cfg(test)]
     pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = ChatItem>) {
-        self.changed().extend(items.into_iter().map(Arc::new));
+        items.into_iter().for_each(|item| self.push(item));
     }
 }
 
@@ -142,8 +156,10 @@ impl From<Vec<ChatItem>> for ChatItems {
 
 impl FromIterator<ChatItem> for ChatItems {
     fn from_iter<I: IntoIterator<Item = ChatItem>>(items: I) -> Self {
+        let rows: Vec<_> = items.into_iter().map(Arc::new).collect();
         Self {
-            rows: Arc::new(items.into_iter().map(Arc::new).collect()),
+            serials: Arc::new(rows.iter().map(|_| next_rev()).collect()),
+            rows: Arc::new(rows),
             rev: next_rev(),
         }
     }
@@ -199,12 +215,14 @@ mod tests {
             .into_iter()
             .collect();
         let (shown, rev) = (items.share(), items.rev());
+        let serials = items.serials();
         assert_eq!(items.get(1).map(said), Some("2"));
         assert_eq!(items.rev(), rev, "読むだけでは進まない");
         items[1] = ChatItem::User("変更".to_owned());
         assert_ne!(items.rev(), rev);
         assert_eq!(copied(&items, &shown), [1]);
         assert_eq!(said(&shown[1]), "2");
+        assert_eq!(items.serials(), serials, "書き換えても同じ行");
         let (shown, rev) = (items.share(), items.rev());
         items.push(ChatItem::User("4".to_owned()));
         assert_ne!(items.rev(), rev);
@@ -225,6 +243,7 @@ mod tests {
         };
         let mut items = ChatItems::from(vec![user("3"), user("4")]);
         let (shown, rev) = (items.share(), items.rev());
+        let serials = items.serials();
         items.prepend(["1", "2"].map(user).into_iter());
         assert_ne!(items.rev(), rev);
         assert_eq!(texts(&items.share()), ["1", "2", "3", "4"]);
@@ -242,6 +261,10 @@ mod tests {
         let now = items.share();
         assert_eq!(texts(&now), ["1", "3"]);
         assert!(Arc::ptr_eq(&now[0], &shown[0]) && Arc::ptr_eq(&now[1], &shown[2]));
+        // 残った行の番号は変わらず、外した行の番号では見つからない。
+        assert_eq!(items.serials().len(), items.len());
+        assert_eq!(items.place_of(serials[0]), Some(1));
+        assert_eq!(items.place_of(serials[1]), None);
         let mut empty = ChatItems::new();
         let rev = empty.rev();
         assert!(empty.pop().is_none());

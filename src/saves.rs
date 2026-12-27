@@ -15,6 +15,8 @@ pub(crate) enum SaveForm {
     ChannelEdit,
     /// 名前とアイコンのダイアログ。
     Profile,
+    /// 設定の「プロフィール」の名前（欄を離れたら保存する）。
+    ProfilePage,
 }
 
 /// 結果を待っている保存。

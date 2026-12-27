@@ -150,7 +150,8 @@ pub(super) fn row_menu(
 impl TanacodeApp {
     /// 会話の `at` 行目に付いている ID。まだ無ければ、ここで決めて、付けるようコアに頼みます。
     fn item_name(&mut self, talk: &Conversation, at: usize, quoted: bool) -> Option<String> {
-        let row = Arc::clone(talk.rows.get(at).filter(|row| quotable(row).is_some())?);
+        talk.rows.get(at).filter(|row| quotable(row).is_some())?;
+        let row = *talk.serials.get(at)?;
         let mark = talk.marks.get(&at);
         let held = mark.and_then(crate::core::row_name).map(str::to_owned);
         let id = held.unwrap_or_else(store::new_id);

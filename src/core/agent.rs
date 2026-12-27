@@ -1884,22 +1884,17 @@ impl Agent {
             .clone()
     }
 
-    /// 画面に出した行 `row` に、画面が決めた ID を付けます（もう ID があれば変えない）。同じ中身でも別の行には付けません。
-    /// 行が会話から無くなったか、書き換わっていれば偽を返します。
-    pub(crate) fn name_item(&mut self, row: &Arc<ChatItem>, id: &str) -> bool {
-        let Some(at) = self.items.place_of(row) else {
-            return false;
-        };
-        if self
-            .item_marks
-            .get(&at)
-            .is_none_or(|mark| mark.id.is_none())
-        {
+    /// 番号 `serial`（`ChatItems::serials`）の行に、画面が決めた ID を付けます（もう ID があれば変えない）。続きが届いて
+    /// 書き換わっていても同じ行に付けます。付いている ID を返し、行が会話から無くなっていれば `None` を返します。
+    pub(crate) fn name_item(&mut self, serial: u64, id: &str) -> Option<&str> {
+        let at = self.items.place_of(serial)?;
+        let unnamed = |mark: &store::EntryMark| mark.id.is_none();
+        if self.item_marks.get(&at).is_none_or(unnamed) {
             let mark = self.item_marks.entry(at).or_default();
             mark.candidate = None;
             mark.id = Some(id.to_owned());
         }
-        true
+        self.item_marks.get(&at)?.id.as_deref()
     }
 
     /// 行を 1 つ外します（後ろの行の印の位置も詰める）。外した行と、その印を返します。

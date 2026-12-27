@@ -40,7 +40,7 @@ const MESSAGES_PER_STEP: usize = 64;
 /// 終了してよいと決めたときに、コアの保存に続けて行う処理（下書きと、見ていた場所の保存）。
 pub(crate) type LastSave = Box<dyn FnOnce(&mut Core) + Send>;
 
-enum Message {
+pub(super) enum Message {
     /// 画面の今の様子。
     Look(Screen),
     Command(Command, Shown),
@@ -77,11 +77,14 @@ pub(crate) enum Stopped {
 
 /// スレッドと画面が分け合う物。
 #[derive(Default)]
-struct Common {
+pub(super) struct Common {
     update: Mutex<Update>,
     /// 起こすよう頼まれ、まだ進めていない（同じ知らせをキューにためない）。
     woken: AtomicBool,
     crashed: AtomicBool,
+    /// `Core::step` を行った回数。
+    #[cfg(test)]
+    pub steps: std::sync::atomic::AtomicUsize,
 }
 
 impl Common {
@@ -115,15 +118,7 @@ impl CoreThread {
         let (inbox, messages) = mpsc::channel();
         let (end, ended) = mpsc::channel();
         let common = Arc::new(Common::default());
-        let mut runner = Runner {
-            core,
-            public,
-            clock: Timeline::new(screen.shown.now),
-            screen,
-            wake_at: None,
-            common: Arc::clone(&common),
-            repaint: repaint.clone(),
-        };
+        let mut runner = Runner::new(core, public, screen, Arc::clone(&common), repaint.clone());
         let shared = Arc::clone(&common);
         std::thread::Builder::new()
             .name("core".to_owned())
@@ -276,25 +271,50 @@ impl Timeline {
 }
 
 /// スレッドで動く側。
-struct Runner {
+pub(super) struct Runner {
     core: Core,
     public: Arc<Public>,
     clock: Timeline,
     /// 画面の最後の様子。
     screen: Screen,
     /// 頼まれた、次に進める時刻。
-    wake_at: Option<Instant>,
+    pub wake_at: Option<Instant>,
+    /// 投稿を読み直してよくなる時刻を待っている。
+    retrying: bool,
     common: Arc<Common>,
     repaint: Repaint,
 }
 
 impl Runner {
-    fn run(&mut self, messages: &Receiver<Message>) {
+    pub(super) fn new(
+        core: Core,
+        public: Arc<Public>,
+        screen: Screen,
+        common: Arc<Common>,
+        repaint: Repaint,
+    ) -> Self {
+        Self {
+            core,
+            public,
+            clock: Timeline::new(screen.shown.now),
+            screen,
+            wake_at: None,
+            retrying: false,
+            common,
+            repaint,
+        }
+    }
+
+    pub(super) fn run(&mut self, messages: &Receiver<Message>) {
         loop {
             let mut next = self.receive(messages);
             let mut close = None;
+            // 待つ時間を頼まれただけなら、その時刻まで進めない（コマンドの出力のたびに 1 周しない）。
+            let mut due = next.is_none();
             for _ in 0..MESSAGES_PER_STEP {
-                match next.take().map_or_else(|| messages.try_recv(), Ok) {
+                let message = next.take().map_or_else(|| messages.try_recv(), Ok);
+                due |= matches!(&message, Ok(message) if !matches!(message, Message::WakeAfter(_)));
+                match message {
                     Ok(Message::Look(screen)) => {
                         self.clock.hear(screen.shown.now);
                         self.screen = screen;
@@ -320,8 +340,12 @@ impl Runner {
                     Err(mpsc::TryRecvError::Disconnected) => return,
                 }
             }
-            // `step` が読んだ後に届いた物で、もう一度起きられるよう、必ず `step` の前に戻す。
-            self.common.woken.store(false, Ordering::SeqCst);
+            if !due {
+                continue;
+            }
+            // `step` が読んだ後に届いた物で、もう一度起きられるよう、必ず `step` の前に戻す。起こした側が先に書いた物が
+            // 見えるよう、`store` ではなく `swap` を使う。
+            self.common.woken.swap(false, Ordering::SeqCst);
             self.step(close);
         }
     }
@@ -342,12 +366,31 @@ impl Runner {
         }
     }
 
+    /// 投稿を読めなかったら、読み直してよくなる時刻に、コアと画面を 1 度だけ起こします。その時刻を過ぎても、次に読むまでは
+    /// 待ち時間が 0 のままなので、0 では頼みません（休まず回り続けるため）。
+    fn wait_for_retry(&mut self) {
+        match self.core.post_archive.retry_in() {
+            Some(Duration::ZERO) => {
+                if std::mem::take(&mut self.retrying) {
+                    self.repaint.request_repaint();
+                }
+            }
+            Some(wait) => {
+                self.retrying = true;
+                self.wake_after(wait);
+            }
+            None => self.retrying = false,
+        }
+    }
+
     fn wake_after(&mut self, wait: Duration) {
         let at = Instant::now() + wait;
         self.wake_at = Some(self.wake_at.map_or(at, |sooner| sooner.min(at)));
     }
 
-    fn step(&mut self, close: Option<(Unsaved, LastSave)>) {
+    pub(super) fn step(&mut self, close: Option<(Unsaved, LastSave)>) {
+        #[cfg(test)]
+        self.common.steps.fetch_add(1, Ordering::SeqCst);
         self.screen.shown.now = self.clock.now();
         let (unsaved, last_save) = close.unzip();
         let screen = Screen {
@@ -356,10 +399,10 @@ impl Runner {
         };
         let secs = crate::store::now_secs();
         let stepped = self.core.step_and_close(screen, last_save, secs);
-        let waits = [self.core.take_wait(), self.core.post_archive.retry_in()];
-        for wait in waits.into_iter().flatten() {
+        if let Some(wait) = self.core.take_wait() {
             self.wake_after(wait);
         }
+        self.wait_for_retry();
         let shown = Arc::clone(&self.public);
         self.core.update_public(&mut self.public);
         let changed = !Arc::ptr_eq(&shown, &self.public);

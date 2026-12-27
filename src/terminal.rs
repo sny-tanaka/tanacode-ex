@@ -9,7 +9,7 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -17,6 +17,17 @@ use std::{
 pub(crate) use crate::terminal_screen::{
     SCROLLBACK, ScreenLink, ScreenParser, new_parser, screen_links, screen_size,
 };
+
+/// 新しいターミナルを開ける場所（タブに添える名前と、フォルダ）。先頭が既定（チャンネルの作業フォルダ）。
+/// スマホの画面のターミナルも、同じ場所の一覧を使います。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Place {
+    /// タブに添える名前（`@reviewer` など）。既定の場所なら `None`。
+    pub tag: Option<String>,
+    /// 選ぶ一覧に出す名前。
+    pub label: String,
+    pub cwd: PathBuf,
+}
 
 /// カーソルを隠す制御の並び（DECTCEM の切）。
 const HIDE_CURSOR: &[u8] = b"\x1b[?25l";
@@ -186,7 +197,14 @@ struct Inner {
     list: Vec<Terminal>,
     next: usize,
     /// 出力が来たら描き直してもらう画面。
-    repaint: Option<eframe::egui::Context>,
+    repaint: Option<crate::wake::Repaint>,
+}
+
+/// 中身ではなく、同じ物を指しているかを比べます。
+impl PartialEq for Terminals {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
 }
 
 impl Terminals {
@@ -196,7 +214,7 @@ impl Terminals {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub(crate) fn set_repaint(&self, context: eframe::egui::Context) {
+    pub(crate) fn set_repaint(&self, context: crate::wake::Repaint) {
         self.lock().repaint = Some(context);
     }
 

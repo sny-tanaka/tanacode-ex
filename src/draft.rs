@@ -8,6 +8,7 @@
 //! 起動し直しても残します。保存の名前（`channel`・`thread`）への変換は、ここの `storage_kind`・`from_storage` だけです。
 
 use super::composer::ComposerKey;
+use crate::core::Returned;
 use std::collections::HashMap;
 
 /// 保存するときの場所の種類の名前（データベースの `drafts.kind`）。判定は `ComposerKey` でし、名前は保存のためだけ。
@@ -185,6 +186,33 @@ impl Drafts {
         keys
     }
 
+    /// 欄に出していない場所の下書きの後ろに文を足します。`channel` は属するチャンネルの ID。足す前が空だったら真。
+    pub(super) fn add(&mut self, key: &ComposerKey, channel: Option<String>, text: &str) -> bool {
+        self.put(key, channel, text, Returned::Back)
+    }
+
+    /// 欄に出していない場所の下書きの、前か後ろに文を足します。足す前が空だったら真。
+    pub(super) fn put(
+        &mut self,
+        key: &ComposerKey,
+        channel: Option<String>,
+        text: &str,
+        at: Returned,
+    ) -> bool {
+        if let Some(channel) = channel {
+            self.channels.insert(key.clone(), channel);
+        }
+        let mut stored = self.stored.remove(key).unwrap_or_default();
+        let fresh = stored.trim().is_empty();
+        put(&mut stored, text, at);
+        // 添付だけを戻したときに、空の下書きを作らない。
+        if !stored.trim().is_empty() {
+            self.stored.insert(key.clone(), stored);
+        }
+        self.dirty = true;
+        fresh
+    }
+
     /// 場所の文の下書きを忘れます（送って欄が空になったとき）。
     pub(super) fn forget(&mut self, key: &ComposerKey) {
         self.dirty |= self.stored.remove(key).is_some();
@@ -203,6 +231,18 @@ pub(super) fn append(input: &mut String, text: &str) {
         input.truncate(kept);
         input.push('\n');
         input.push_str(text);
+    }
+}
+
+/// 欄の文の前か後ろに、改行を挟んで `text` を足します（欄が空なら置く）。
+pub(super) fn put(input: &mut String, text: &str, at: Returned) {
+    match at {
+        Returned::Back => append(input, text),
+        Returned::Front if text.trim().is_empty() => {}
+        Returned::Front => {
+            let written = std::mem::replace(input, text.to_owned());
+            append(input, &written);
+        }
     }
 }
 

@@ -6,8 +6,10 @@
 //! （数の印の高さ・ゲージの太さなど）は、ここに名前を付けて置きます。
 
 use crate::avatar::Shape;
+pub(crate) use crate::core::usage::GaugeLevel;
 use crate::fx;
 use crate::icons::{Button, ButtonStyle, ButtonTone, Icon, IconSize, icon_button};
+use crate::notice::NotificationKind;
 use crate::prose::{Prose, wrapped};
 use crate::theme;
 use crate::tokens::{self, TextRole};
@@ -397,26 +399,7 @@ pub(crate) const GAUGE_MD: f32 = 40.0;
 /// 利用枠の輪の外の直径（中に太字 12 の「100%」が入る）。
 pub(crate) const GAUGE_RING: f32 = 44.0;
 
-/// ゲージの色の段。ふつうは `GAUGE`、手前で `WARN`、達したら `DANGER`。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GaugeLevel {
-    Normal,
-    Near,
-    Full,
-}
-
 impl GaugeLevel {
-    /// 割合（0〜100）を、`near` 以上で手前、`full` 以上で達した、にします。
-    pub(crate) fn of(percent: f32, near: f32, full: f32) -> Self {
-        if percent >= full {
-            Self::Full
-        } else if percent >= near {
-            Self::Near
-        } else {
-            Self::Normal
-        }
-    }
-
     /// 満ちた所の色。
     pub(crate) fn fill(self) -> Color32 {
         match self {
@@ -451,14 +434,33 @@ pub(crate) fn paint_gauge(ui: &Ui, rect: Rect, ratio: f32, level: GaugeLevel) {
     }
 }
 
-/// ゲージの輪（左下の利用枠）を `center` に描きます。外の直径は `GAUGE_RING`、太さは棒と同じ `GAUGE_HEIGHT`、地は
-/// `BORDER_STRONG` です。真上から時計回りに満ちます。いつも見えている所なので、ふつうは中の数と同じ補足の色にし、
-/// 色は手前（`WARN`）と達したとき（`DANGER`）だけに使います。動かしません。
-pub(crate) fn paint_gauge_ring(ui: &Ui, center: Pos2, ratio: f32, level: GaugeLevel) {
+/// 利用枠の輪の、使った部分の始まりから終わりまで（0〜1）の `along` の位置の色。ふつうは `hue` のグラデーション、
+/// 手前と達したときは棒と同じ単色です。
+pub(crate) fn ring_color(level: GaugeLevel, hue: fx::RingHue, along: f32) -> Color32 {
+    match level {
+        GaugeLevel::Normal => hue.at(along),
+        other => other.fill(),
+    }
+}
+
+/// ゲージの輪（左下の利用枠）を `center` に描きます。スマホの「残高」の輪（`app.js` の `ringOf`）も同じ見た目です。
+/// 外の直径は `GAUGE_RING`、太さは棒と同じ `GAUGE_HEIGHT`、地は `BORDER_STRONG` です。真上から時計回りに
+/// `ring_color` の色で塗り、動かしません。
+pub(crate) fn paint_gauge_ring(
+    ui: &Ui,
+    center: Pos2,
+    ratio: f32,
+    level: GaugeLevel,
+    hue: fx::RingHue,
+) {
     let radius = (GAUGE_RING - GAUGE_HEIGHT) / 2.0;
     // 地も同じ描き方にして、満ちた所と縁をそろえる。
-    fx::paint_arc(ui, center, radius, GAUGE_HEIGHT, 1.0, theme::BORDER_STRONG);
-    fx::paint_arc(ui, center, radius, GAUGE_HEIGHT, ratio, level.text());
+    fx::paint_arc(ui, center, radius, GAUGE_HEIGHT, 1.0, |_| {
+        theme::BORDER_STRONG
+    });
+    fx::paint_arc(ui, center, radius, GAUGE_HEIGHT, ratio, move |along| {
+        ring_color(level, hue, along)
+    });
 }
 
 /// 文字の並びの中に置くゲージ（幅 `width`・高さ 4）。
@@ -871,27 +873,13 @@ pub(crate) const NOTIFICATION_WIDTH: f32 = 320.0;
 /// 見出しの行の高さ。
 const NOTIFICATION_HEAD: f32 = 20.0;
 
-/// 右下の知らせの種類。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NotificationKind {
-    /// あなたへのメンション（At）。
-    Mention,
-    /// あなたの確認待ち（Warning）。
-    Await,
-    /// 予約した投稿の時刻を大きく過ぎていたので、投稿していない（AlertCircle・`DANGER`）。
-    ScheduleMissed,
-    /// 「後で見る」の投稿の、知らせる時刻が来た（Bell・`BLUE`）。
-    Reminder,
-}
-
-impl NotificationKind {
-    fn icon(self) -> (Icon, Color32) {
-        match self {
-            Self::Reminder => (Icon::Bell, theme::BLUE),
-            Self::Mention => (Icon::At, theme::MENTION),
-            Self::Await => (Icon::Warning, theme::WARN),
-            Self::ScheduleMissed => (Icon::AlertCircle, theme::DANGER),
-        }
+/// 知らせの種類ごとのアイコンと色。
+fn notification_icon(kind: NotificationKind) -> (Icon, Color32) {
+    match kind {
+        NotificationKind::Reminder => (Icon::Bell, theme::BLUE),
+        NotificationKind::Mention => (Icon::At, theme::MENTION),
+        NotificationKind::Await => (Icon::Warning, theme::WARN),
+        NotificationKind::ScheduleMissed => (Icon::AlertCircle, theme::DANGER),
     }
 }
 
@@ -949,7 +937,7 @@ pub(crate) fn notification(
                     Vec2::new(ui.available_width(), NOTIFICATION_HEAD),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        let (icon, color) = view.kind.icon();
+                        let (icon, color) = notification_icon(view.kind);
                         icon.show(ui, IconSize::Small, color);
                         // 長い場所の文が、右の時刻と × の幅まで使わないようにする。
                         let time = view.time.to_owned();

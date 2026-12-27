@@ -44,6 +44,7 @@ fn busy_app() -> (TanacodeApp, tempfile::TempDir) {
     agent.busy = true;
     agent.run_started = Some(0.0);
     agent.cancel = Some(runtime::cancel_pair().0);
+    app.update_public();
     (app, dir)
 }
 
@@ -55,7 +56,9 @@ fn harness(app: TanacodeApp) -> Harness<'static, TanacodeApp> {
         .with_context_setup(theme::apply)
         .build_ui_state(
             |ui, app: &mut TanacodeApp| {
-                app.draw(ui);
+                app.update_public();
+                app.tick(ui.input(|input| input.time));
+                app.draw_published(ui);
                 app.toasts_area(ui.ctx());
             },
             app,
@@ -88,7 +91,7 @@ fn ダイアログを閉じる_esc_では作業を止めず_次の_esc_で止め
 #[test]
 fn メニューを閉じる_esc_では作業を止めない() {
     let (app, _dir) = busy_app();
-    let label = app.l.t("added_folders_tip");
+    let label = app.core.l.t("added_folders_tip");
     let mut harness = harness(app);
     harness.get_by_label(&label).click();
     harness.run_steps(3);
@@ -101,7 +104,7 @@ fn メニューを閉じる_esc_では作業を止めない() {
 #[test]
 fn 名前を変更する欄はフォーカスを受け取り_esc_は欄だけを閉じる() {
     let (app, _dir) = busy_app();
-    let rename = app.l.t("rename");
+    let rename = app.core.l.t("rename");
     let mut harness = harness(app);
     harness.get_by_label(&rename).click();
     harness.run_steps(3);
@@ -267,9 +270,9 @@ fn scrolled(count: usize, up: f32) -> (Harness<'static, TanacodeApp>, tempfile::
 
 #[test]
 fn 翻訳できるときも_応答の本文を毎フレーム全部は読まない() {
-    let translations = std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
-        Arc::new(|_: &[String]| unreachable!("訳さない")),
-    )));
+    let translations = crate::shared::Shared::new(crate::translate::Translations::with_runner(
+        Some(Arc::new(|_: &[String]| unreachable!("訳さない"))),
+    ));
     let text = "All of this is English. ".repeat(1_000_000);
     let key = |text: &str| {
         let item = ChatItem::Assistant {
@@ -291,9 +294,9 @@ fn 翻訳できるときも_応答の本文を毎フレーム全部は読まな�
         assert_eq!(make(), first);
         let took = start.elapsed();
         // 訳の様子が変われば鍵も変わる。
-        translations.borrow_mut().set_auto(true);
+        translations.lock().set_auto(true);
         assert_ne!(make(), first);
-        translations.borrow_mut().set_auto(false);
+        translations.lock().set_auto(false);
         took
     };
     let start = std::time::Instant::now();
@@ -308,7 +311,7 @@ fn 全部の行を測り直しても_読んでいた会話の行が動かない(
     let (mut harness, _dir) = scrolled(1_500, 60_000.0);
     let before = top_row(&harness).unwrap();
     assert!(before.0 < 1_400, "{before:?}");
-    harness.state_mut().settings.user_name = "hanako".to_owned();
+    harness.state_mut().core.settings.user_name = "hanako".to_owned();
     for step in 0..12 {
         harness.run_steps(1);
         let now = top_row(&harness).unwrap();
@@ -318,7 +321,7 @@ fn 全部の行を測り直しても_読んでいた会話の行が動かない(
             "{step}: {before:?} → {now:?}"
         );
     }
-    let latest = harness.state().l.t("jump_to_latest");
+    let latest = harness.state().core.l.t("jump_to_latest");
     harness.get_by_label(&latest);
 }
 
@@ -326,7 +329,7 @@ fn 全部の行を測り直しても_読んでいた会話の行が動かない(
 fn 会話の列の幅を変えても_読んでいた行が見えたまま() {
     let (mut harness, _dir) = scrolled(1_500, 60_000.0);
     let before = top_row(&harness).unwrap();
-    let send = harness.state().l.t("send_tip");
+    let send = harness.state().core.l.t("send_tip");
     let edge = egui::pos2(harness.get_by_label(&send).rect().right() + 24.0, 400.0);
     let button = |pos, pressed| egui::Event::PointerButton {
         pos,
@@ -378,7 +381,7 @@ fn 見えていない行の鍵を作るのに_ツールの出力を全部は読�
             (&item, false),
             false,
             (&HashSet::new(), &HashSet::new()),
-            &app.translations,
+            &app.core.translations,
         );
         (key, start.elapsed())
     };
@@ -393,14 +396,14 @@ fn 見えていない行の鍵を作るのに_ツールの出力を全部は読�
 }
 
 fn notify(app: &mut TanacodeApp) {
-    let notice = app.new_notice(
+    let notice = app.core.new_notice(
         0,
         (None, "#general".to_owned()),
         &Member::User,
         "確認してください",
-        status_ui::NotificationKind::Mention,
+        crate::notice::NotificationKind::Mention,
     );
-    app.push_notice(notice);
+    app.core.push_notice(notice);
 }
 
 fn view_of(harness: &Harness<'static, TanacodeApp>) -> egui::EmbeddedViewOutput {
@@ -445,7 +448,7 @@ fn view_avoids_overlays(app: TanacodeApp) {
             && covered.visible.area() > before.visible.area() * 0.5,
         "{before:?} → {covered:?}"
     );
-    harness.state_mut().notices.clear();
+    harness.state_mut().core.notices.clear();
     harness.run_steps(3);
     assert_eq!(view_of(&harness).visible, before.visible);
 }
@@ -456,20 +459,20 @@ fn 内蔵ブラウザのページは_通知では縮み_トーストでは動か
     let (mut app, dir) = app(true);
     app.center = WorkbenchTab::Browser;
     app.tab = WorkbenchTab::Browser;
-    app.browsers = crate::browser::Browsers::with_launcher(
+    app.core.browsers = crate::browser::Browsers::with_launcher(
         crate::browser::tests::fake_launcher(),
         dir.path().join(".shots"),
     );
     app.fake_page_view = true;
     let key = app.agent().key.clone();
-    let handle = app.rt.handle().clone();
-    handle.block_on(app.browsers.call(
+    let handle = app.core.rt.handle().clone();
+    handle.block_on(app.core.browsers.call(
         &key,
         "browser_navigate",
         &serde_json::json!({ "url": "http://localhost:3000/" }),
     ));
     // 「操作中」の帯は実際の時間で消えて、ビューの高さを変える。
-    app.browsers.forget_activity_for_test();
+    app.core.browsers.forget_activity_for_test();
     view_avoids_overlays(app);
 }
 
@@ -508,7 +511,7 @@ fn pdf_のページは_通知では縮み_トーストでは動かない() {
 fn ビューの横へずらしたトーストは_左下の設定のボタンに重ならない() {
     let (mut app, _dir) = pdf_app();
     app.select_inbox();
-    let settings = app.l.t("settings");
+    let settings = app.core.l.t("settings");
     let mut harness = harness(app);
     // 左の一覧を一番広くする。
     let button = |pos, pressed| egui::Event::PointerButton {
@@ -602,11 +605,11 @@ fn 英語の画面では_スタンプとメモの履歴を英語で出す() {
             name: name.to_owned(),
             meaning: String::new(),
         });
-        assert!(!added);
+        assert!(added.is_err());
         assert!(!has_japanese(&app.last_error), "{}", app.last_error);
     }
-    let l = app.l.clone();
-    for stamp in app.stamps() {
+    let l = app.core.l.clone();
+    for stamp in app.core.stamps() {
         let (label, meaning) = (stamp.label(&l), stamp.shown_meaning(&l));
         assert!(
             !has_japanese(&label) && !label.starts_with("stamp_"),
@@ -650,15 +653,20 @@ fn エージェントが_0_件でも_ログインと設定の全部のページ�
         ],
         ..Settings::default()
     };
-    let app = TanacodeApp::build(&egui::Context::default(), settings, true, None);
-    assert!(app.agents.is_empty());
+    let app = TanacodeApp::build(&egui::Context::default(), settings, true, None, |_| {});
+    assert!(app.core.agents.is_empty());
     let mut harness = harness(app);
     for page in SettingsPage::ALL {
         harness.state_mut().open_settings(page);
         harness.run_steps(3);
     }
     assert!(harness.state().overview_channel().is_none());
-    assert!(harness.state().terminal_channel().is_none());
+    assert!(
+        harness
+            .state()
+            .terminal_channel(&harness.state().snapshot())
+            .is_none()
+    );
     assert!(harness.state().workbench_folder().is_none());
     for kind in [ProviderKind::Claude, ProviderKind::Codex] {
         harness.state_mut().open_settings(SettingsPage::Connections);
@@ -683,7 +691,7 @@ fn エージェントが_0_件でも_ログインと設定の全部のページ�
 fn スマホにも_スタンプの名前と意味を画面の言語で渡す() {
     let (app, _dir) = app(false);
     let faces: serde_json::Value =
-        serde_json::from_str(&app.phone_faces(&Default::default())).unwrap();
+        serde_json::from_str(&app.core.phone_faces(&Default::default())).unwrap();
     let stamps = faces["stamps"].as_array().unwrap();
     assert_eq!(stamps.len(), stamp::BUILTIN.len());
     for (stamp, (name, _)) in stamps.iter().zip(stamp::BUILTIN) {

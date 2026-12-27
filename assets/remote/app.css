@@ -356,6 +356,8 @@ body.tabbed:has(#view > .composer:not([hidden]))::after { height: var(--tabs); b
 /* 1 段だけの題は、列の見出しの字 */
 .bar-title > .title-main { font-size: 18px; line-height: 24px; }
 body.root .bar-title > .title-main { font-size: 22px; line-height: 30px; }
+/* 「チャンネル」の画面のロゴ。文字の大きさは、画像を読み込めないときに表示する代わりの文字のため */
+.title-logo { display: block; flex: none; font-size: 22px; line-height: 30px; }
 .title-button .title-sub::after { content: ' ›'; }
 /* 下のタブ。今のタブは紫（選択状態）と、濃い地で示す */
 .tabs { view-transition-name: tabs; position: fixed; z-index: 2; right: max(16px, env(safe-area-inset-right)); bottom: max(8px, env(safe-area-inset-bottom) - 8px); left: max(16px, env(safe-area-inset-left)); display: flex; max-width: 480px; margin: 0 auto; padding: 4px; background: var(--float); border: 1px solid var(--border-strong); border-radius: var(--r-full); box-shadow: var(--shadow-float); }
@@ -405,6 +407,9 @@ body.app.tabbed.typing .tabs { display: none; }
 .lively { position: relative; display: inline-flex; border-radius: var(--r-xs); box-shadow: 0 0 0 2px var(--agent); }
 .lively.awaits { box-shadow: 0 0 0 2px var(--warn); }
 .lively.awaits::after { content: ''; position: absolute; top: -6px; right: -6px; width: 8px; height: 8px; background: var(--warn); border: 2px solid var(--bg-chrome); border-radius: var(--r-full); box-sizing: content-box; }
+.lively.background { box-shadow: 0 0 0 2px var(--border-strong); }
+.lively-mark { position: absolute; right: -7px; bottom: -7px; display: flex; padding: 1px; color: var(--text-primary); background: var(--bg-chrome); border: 1px solid var(--border-strong); border-radius: var(--r-xs); }
+.lively-mark .icon { width: 11px; height: 11px; }
 .lively-more { color: var(--text-secondary); font-size: 12px; }
 .defs-row .row-name { color: var(--text-primary); }
 .defs-row > .icon:last-child, .agent-row > .icon:last-child { width: 14px; height: 14px; margin: 0 4px; }
@@ -426,9 +431,20 @@ body.app.tabbed.typing .tabs { display: none; }
 .section-head.folded + .rows > .fold { grid-template-rows: 0fr; visibility: hidden; opacity: 0; transition-duration: calc(var(--dur-base) * 0.8); transition-timing-function: var(--ease-in); }
 .section-title { margin: 16px 8px 4px; color: var(--text-secondary); font-size: 13px; font-weight: 700; }
 .lead.empty { margin: 24px 8px; text-align: center; }
+/* 読み込み中（app.js の showLoading）: ぐるぐると文の下に棒を 3 本 */
+.loading { padding: 12px; color: var(--text-secondary); font-size: 13px; }
+.loading:empty { display: none; }
+.loading-head { display: flex; align-items: center; gap: 8px; }
+.loading-bar { width: 80%; height: 10px; margin-top: 8px; background: var(--bg-surface); border-radius: var(--r-full); }
+.loading-bar:nth-child(3) { width: 60%; }
+.loading-bar:nth-child(4) { width: 45%; }
+.spinner { box-sizing: border-box; flex: none; width: 18px; height: 18px; border: 2px solid var(--border-strong); border-top-color: var(--agent); border-radius: 50%; animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 .count { flex: none; min-width: 18px; height: 18px; padding: 0 4px; color: var(--bg-chrome); background: var(--blue); border-radius: var(--r-full); font-size: 12px; font-weight: 700; line-height: 18px; text-align: center; }
 .count.quiet { color: var(--text-secondary); background: none; border: 1px solid var(--border-strong); line-height: 16px; }
 .badge { flex: none; padding: 0 4px; color: var(--text-secondary); border: 1px solid var(--border-strong); border-radius: var(--r-xs); font-size: 12px; font-weight: 700; line-height: 16px; }
+.badge.background { display: inline-flex; align-items: center; gap: 4px; }
+.badge.background .icon { width: 12px; height: 12px; }
 .badge.new { color: var(--bg-chrome); background: var(--blue); border-color: transparent; }
 /* 顔（人は丸、エージェントは角の丸い四角。Mac と同じ）とスタンプ。絵が無い間は名前の頭の字 */
 .face { position: relative; display: inline-flex; flex: none; align-items: center; justify-content: center; width: 36px; height: 36px; overflow: hidden; color: var(--text-secondary); background: var(--bg-surface); border-radius: var(--r-md); font-size: 15px; font-weight: 700; }
@@ -797,8 +813,28 @@ body.app.typing .composer { padding-bottom: max(8px, env(safe-area-inset-bottom)
 .def-form > .me-tools { margin: 0 0 16px; }
 .usage-card { margin: 0 0 12px; padding: 12px; }
 .usage-name { margin-bottom: 8px; color: var(--text-heading); font-size: 15px; font-weight: 600; }
-.usage-row { margin-bottom: 12px; }
-.usage-head { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 4px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.usage-lead { font-size: 13px; }
+.usage-card > .usage-name, .usage-card > .usage-note { text-align: center; }
+/* 残高の輪。大きさと色は Mac の左下（status_ui.rs の paint_gauge_ring）と同じ。--ring-* は Mac から届く色、--used は使った割合 */
+.usage-rings { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px 4px; margin-bottom: 12px; }
+.usage-cell { --level: var(--ring-text); flex: 1 0 76px; max-width: 120px; font-size: 12px; line-height: 16px; text-align: center; overflow-wrap: anywhere; }
+.usage-cell.near { --level: var(--warn); }
+.usage-cell.full { --level: var(--danger); }
+.usage-ring { position: relative; width: 44px; height: 44px; margin: 0 auto 4px; }
+.usage-ring > svg { display: block; width: 100%; height: 100%; }
+.usage-ring circle { fill: none; stroke-width: 4; stroke-linecap: round; }
+.usage-track { stroke: var(--border-strong); }
+.usage-arc { stroke: var(--level); }
+.usage-fill { position: absolute; inset: 0; border-radius: 50%; background: conic-gradient(var(--ring-from), var(--ring-mid) calc(var(--used) * 0.5%), var(--ring-to) calc(var(--used) * 1%), transparent 0); }
+/* 弧の丸い端 */
+.usage-fill::before, .usage-fill::after { content: ''; position: absolute; top: 0; left: 20px; width: 4px; height: 4px; border-radius: 50%; background: var(--ring-from); transform-origin: 2px 22px; }
+.usage-fill::after { background: var(--ring-to); transform: rotate(calc(var(--used) * 3.6deg)); }
+.usage-percent { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--level); font-weight: 700; font-variant-numeric: tabular-nums; }
+/* 輪の内側をカードの地で覆う。マスクで切り抜くと WebKit で縁が粗くなる */
+.usage-fill + .usage-percent { inset: 4px; background: var(--bg-surface); border-radius: 50%; }
+.usage-short { color: var(--text-primary); }
+.usage-short > .icon { width: 14px; height: 14px; margin-right: 2px; color: var(--level); vertical-align: -2px; }
+.usage-time { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .usage-meter { height: 8px; overflow: hidden; background: var(--bg-input); border-radius: var(--r-full); }
 .usage-meter > span { display: block; height: 100%; background: var(--ide); border-radius: var(--r-full); }
 .usage-meter.high > span { background: var(--warn); }

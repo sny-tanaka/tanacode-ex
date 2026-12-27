@@ -1356,6 +1356,10 @@ fn command_text(risk: CommandRisk) -> String {
             "there is no .git at the top of the work folder, so git may read files in the folder as its settings and run commands written in them."
                 .to_owned()
         }
+        CommandRisk::ScriptArgument => {
+            "the name or an argument of a script has a word such as publish, deploy or release. The name alone does not tell what it does: it may only mean a release build, or be the name of a function or a file. The script may also really publish or deploy, which cannot be undone. Decide from what the script does and from the request. If it publishes or deploys, or continues a publish or deploy, do not allow it and say that the user should run it themselves. If you cannot read the script and the request does not make clear that nothing is published, do not allow it. The command may have other risky parts too, so check the whole command."
+                .to_owned()
+        }
         CommandRisk::SensitivePath(path) => format!("the command writes {}.", sensitive_text(path)),
         CommandRisk::WholeFolder => {
             "the command deletes the whole work folder or everything in the temporary folder."

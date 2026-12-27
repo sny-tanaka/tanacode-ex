@@ -170,6 +170,7 @@
   function connection(text) {
     if ($('connection').textContent === text) return;
     resizeTop(() => { $('connection').textContent = text; });
+    countLoading();
   }
   // 上のバーの下の帯の高さを変える。スクロールしているときは、読んでいる所と押そうとしている所を動かさない
   function resizeTop(change) {
@@ -191,6 +192,8 @@
     if (viewer) viewer.await(waiting);
   }
 
+  // 券をもらうのを待つ上限（切れた回線に出した頼みは、ブラウザがなかなか失敗にしない）
+  const TICKET_MS = 15000;
   let connecting = false;
   async function connect() {
     if (socket || connecting) return;
@@ -198,7 +201,7 @@
     connection(M.connecting);
     let issued;
     try {
-      issued = await ticket();
+      issued = await Promise.race([ticket(), new Promise((_, reject) => { setTimeout(() => reject(new Error('timeout')), TICKET_MS); })]);
     } catch (failure) {
       connecting = false;
       if (failure.message === 'signed-out') return signedOut();
@@ -213,11 +216,14 @@
     connecting = false;
     const ws = new WebSocket(`wss://${location.host}/ws`);
     socket = ws;
-    link = Link.create(performance.now());
+    link = Link.create(performance.now(), link);
     ws.onopen = () => {
       // patch: 会話の差分（conversation_patch）を当てられる（示さない以前のバージョンの画面には、待ち受けは毎回全部を送る）。
       // parts: 分けた伝文をつなげる（link.js）
       ws.send(JSON.stringify({ type: 'hello', ticket: issued, patch: true, parts: true }));
+      // Mac が確認に答えるかを見る（link.js）
+      link.sentAt = performance.now();
+      send({ type: 'check' });
       sendVisible();
       sendOpen();
       cards.joined();
@@ -233,6 +239,7 @@
       // エージェント定義は、切れて届かなかった物を頼み直す（書きかけはそのまま）
       if (inDefs()) enterDefs();
       if (inMe()) enterMe();
+      if (inUsage()) enterUsage();
       if (inSettings()) enterSettings();
       if (inImport() && !(taking && (taking.busy || taking.rows))) enterImport();
       if (inAdd()) enterAdd();
@@ -257,6 +264,7 @@
       if (text === null) return;
       let message;
       try { message = JSON.parse(text); } catch { return; }
+      if (message.type === 'alive') { Link.answered(link, performance.now()); return; }
       if (message.type === 'reply') return settle(message);
       if (message.type === 'changed') { if (inFiles()) changed(message.path); return; }
       if (message.type === 'scm_changed') { if (inScm()) refreshScm(); return; }
@@ -316,14 +324,26 @@
   }
   // 応答の無い接続は、ブラウザが切断に気づくのを待たずに切ってつなぎ直す（決まりは link.js）
   let link = Link.create(performance.now());
-  setInterval(() => {
+  function dropLost() {
     const ws = socket;
     if (!ws || document.visibilityState !== 'visible') return;
     if (!Link.lost(link, performance.now())) return;
     ws.onmessage = null;
     ws.close();
     closed(ws);
-  }, Link.TICK_MS);
+  }
+  setInterval(dropLost, Link.TICK_MS);
+  // 画面が前に出たとき（resuming）と画面を開いたときに、接続が生きているかを Mac に確かめる
+  function checkLink(resuming) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      if (resuming) Link.resumed(link, performance.now());
+      return;
+    }
+    const wait = Link.check(link, performance.now(), resuming);
+    if (!wait) return;
+    send({ type: 'check' });
+    setTimeout(dropLost, wait);
+  }
 
   // 会話の差分を当てる（届いた差分の元の番号 base が、手元の会話の番号と同じときだけ）。件の位置は会話の中の位置
   // （省いた数＋窓の中の位置）で、差分に無い件は手元の同じ位置の件を使う。伸びた文（append）は手元の文に足す。
@@ -406,10 +426,12 @@
   const inAgentInfo = () => inInfo() && !inTools() && !inAddFolder() && !inMemo() && !inWalk() && Boolean(opened()) && !isPosts(opened());
   // エージェント定義の一覧と編集の画面（&of=agent なら、チャンネルのエージェントの編集）
   const inDefs = () => ['defs', 'def'].includes(route().get('v'));
-  // 自分の画面（ステータス・名前とアイコン・利用枠・スタンプ）。#v=me
+  // 自分の画面（ステータス・名前とアイコン・スタンプ）。#v=me
   const inMe = () => route().get('v') === 'me';
+  // 残高の画面（接続ごとの利用枠）。#v=usage
+  const inUsage = () => route().get('v') === 'usage';
   const inSettings = () => route().get('v') === 'settings';
-  const inPanel = () => inMe() || inSettings() || inImport() || inFind() || inFiles() || inScm() || inTerm() || inWeb() || inInfo() || inDefs() || inRoomForm() || inRoomArchive();
+  const inPanel = () => inMe() || inUsage() || inSettings() || inImport() || inFind() || inFiles() || inScm() || inTerm() || inWeb() || inInfo() || inDefs() || inRoomForm() || inRoomArchive();
   // 上から読む画面（一覧）か。会話と違い、一番下に付けず、戻ったら前に見ていた所を出す
   const readsDown = () => !opened() || isView(opened());
   // 画面の中の移動は pushState で行い、履歴に何番目かを持たせる（書きかけを聞いて「やめる」を選んだとき、
@@ -444,6 +466,40 @@
     history[over ? 'replaceState' : 'pushState']({ i: place, trail: next }, '', hash ? `#${hash}` : location.pathname);
     routed();
   };
+  // ---- 読み込み中 ----
+  // 中身が届くのを待っている間の表示（形は app.css の .loading。Mac の status_ui::loading と同じ）。LOADING_MS より短い待ちでは出さず、
+  // 同じ画面を描き直しても数え直さない。Mac とつながっていない間は上の帯が様子を伝えるので出さず、つながったら数え直す
+  const LOADING_MS = 1000;
+  let loader = null;
+  function showLoading(view, label = M.loading) {
+    const at = location.hash;
+    if (!loader || loader.at !== at || loader.label !== label) {
+      stopLoading();
+      loader = { at, label, node: el('div', 'loading'), timer: null };
+      loader.node.setAttribute('role', 'status');
+    }
+    view.append(loader.node);
+    countLoading();
+  }
+  function countLoading() {
+    if (!loader) return;
+    if ($('connection').textContent) {
+      clearTimeout(loader.timer);
+      loader.timer = null;
+      loader.node.replaceChildren();
+    } else if (loader.timer === null) loader.timer = setTimeout(fillLoading, LOADING_MS, loader);
+  }
+  function fillLoading({ node, label }) {
+    const head = el('div', 'loading-head');
+    head.append(el('span', 'spinner'), el('span', '', label));
+    node.replaceChildren(head, ...[0, 1, 2].map(() => el('div', 'loading-bar')));
+  }
+  function stopLoading() {
+    if (!loader) return;
+    clearTimeout(loader.timer);
+    loader.node.remove();
+    loader = null;
+  }
   // ---- 画面の動き ----
   // 開くと右から重なり、戻ると右へ抜ける（形と時間は app.css の「動き」）。前の画面の絵を残せるブラウザ（iOS 18 から）では
   // View Transitions で両方を動かし、無ければ新しい画面をふわっと出す。下のタブの切り替え・ブラウザの戻ると進む（iPhone は、端から
@@ -464,7 +520,7 @@
     change();
     return true;
   }
-  const filled = () => (opened() && !inPanel() ? Boolean(conversation) || missing : $('view').hasChildNodes());
+  const filled = () => (opened() && !inPanel() ? Boolean(conversation) || missing : [...$('view').childNodes].some((node) => !loader || node !== loader.node));
   function slide(way, change) {
     if (!way || still.matches || document.visibilityState !== 'visible') return change();
     if (!document.startViewTransition) {
@@ -579,29 +635,41 @@
   function channelRow(channel) {
     return listRow({ lead: icon('hash'), name: channel.name, strong: channel.unread, count: channel.mentions, tag: channelFaces(channel), to: { a: channel.key }, className: 'channel-row' });
   }
-  // チャンネルの行の右の、返事を待っている・動いているエージェントの小さな顔（待っている物を先に出し、点を付ける）
+  // チャンネルの行の右の、エージェントの小さな顔。返事待ち（点を付ける）、作業中、バックグラウンドのコマンドの終了待ち（ターミナルのマークを付ける）の順
   const CHANNEL_FACES = 3;
   function channelFaces(channel) {
     const waiting = channel.agents.filter((agent) => agent.waiting);
     const busy = channel.agents.filter((agent) => agent.busy && !agent.waiting);
-    const lively = [...waiting, ...busy];
+    const background = channel.agents.filter((agent) => agent.background && !agent.busy && !agent.waiting);
+    const lively = [...waiting, ...busy, ...background];
     if (!lively.length) return null;
     const node = el('span', 'channel-faces');
     node.append(...lively.slice(0, CHANNEL_FACES).map((agent) => {
-      const wrap = el('span', `lively${agent.waiting ? ' awaits' : ''}`);
+      const inBackground = background.includes(agent);
+      const wrap = el('span', `lively${agent.waiting ? ' awaits' : inBackground ? ' background' : ''}`);
       wrap.append(face(agent.key, agent.name, 'face tiny'));
+      if (inBackground) {
+        const mark = el('span', 'lively-mark');
+        mark.append(icon('terminal'));
+        wrap.append(mark);
+      }
       return wrap;
     }));
     if (lively.length > CHANNEL_FACES) node.append(el('span', 'lively-more', `+${lively.length - CHANNEL_FACES}`));
-    const said = [[M.waiting, waiting], [M.busy, busy]].filter(([, agents]) => agents.length);
+    const said = [[M.waiting, waiting], [M.busy, busy], [M.background, background]].filter(([, agents]) => agents.length);
     node.append(el('span', 'sr-only', said.map(([state, agents]) => `${state}: ${agents.map((agent) => agent.name).join(', ')}`).join(' ')));
     return node;
   }
   // nested: チャンネルの見出しの下に並べる（チャンネルの名前を繰り返さない）。gathered: 待っている物の見出しの下に並べる（札を繰り返さない）
   function agentRow({ agent, channel }, { nested = false, gathered = false } = {}) {
-    const tag = gathered ? null : agent.waiting ? el('span', 'badge warn', M.waiting) : agent.busy ? el('span', 'badge busy', M.busy) : agent.unread ? el('span', 'badge new', M.unread) : null;
+    const tag = gathered ? null : agent.waiting ? el('span', 'badge warn', M.waiting) : agent.busy ? el('span', 'badge busy', M.busy) : agent.background ? backgroundBadge() : agent.unread ? el('span', 'badge new', M.unread) : null;
     const sub = [nested ? '' : channel.name ? `#${channel.name}` : M.other_channel, agent.title].filter(Boolean).join(' · ');
     return listRow({ lead: face(agent.key, agent.name, 'face small'), name: agent.name, sub, strong: agent.unread || agent.waiting, tag, to: { a: agent.key }, className: 'agent-row' });
+  }
+  function backgroundBadge() {
+    const node = el('span', 'badge background');
+    node.append(icon('terminal'), el('span', '', M.background));
+    return node;
   }
   const agentsOf = () => list.channels.flatMap((channel) => channel.agents.map((agent) => ({ agent, channel })));
   const channelsOf = () => list.channels.filter((channel) => channel.key);
@@ -667,6 +735,24 @@
     node.replaceChildren(head);
   }
 
+  // 「チャンネル」の画面の見出し。読み直しで消えないよう、ページに最初からある画像を使い回す。読み込めなければ文字にする
+  let logo = $('title-logo');
+  function setLogo() {
+    const node = $('bar-title');
+    if (node.dataset.sig !== 'logo') node.replaceChildren(logo);
+    node.dataset.sig = 'logo';
+  }
+  function logoFailed() {
+    // 失敗していたと分かった後に、その知らせも届くことがある
+    if (logo.localName !== 'img') return;
+    const text = el('span', 'title-main', logo.alt);
+    logo.replaceWith(text);
+    logo = text;
+  }
+  logo.addEventListener('error', logoFailed);
+  // このスクリプトが動く前に失敗していた
+  if (logo.complete && !logo.naturalWidth) logoFailed();
+
   // ホームの上に横に並ぶ、集めた一覧への入口
   // waiting: 答えを待つ物がある（対応待ちの色）
   function quick(name, title, note, strong, to, waiting = false) {
@@ -677,8 +763,8 @@
     return node;
   }
   function renderHome(view) {
-    setTitle('tanacode-ex');
-    if (!list) return;
+    setLogo();
+    if (!list) return showLoading(view);
     const { threads, awaits, later } = list.unread;
     const some = (count) => M.quick_count.replace('{n}', count);
     const fresh = threads.new || threads.mentions > 0;
@@ -708,7 +794,7 @@
   }
   function renderDrafts(view) {
     setTitle(M.drafts);
-    if (!list) return;
+    if (!list) return showLoading(view);
     const places = draftPlaces();
     view.append(el('p', 'lead defs-lead', places.length ? M.drafts_lead : M.drafts_empty));
     const box = el('div', 'rows');
@@ -731,7 +817,7 @@
   // チャンネルごとの見出しに分けて並べる。返事を待っている相手だけは、どのチャンネルの物も一番上に集める
   function renderAgents(view) {
     setTitle(M.agents);
-    if (!list) return;
+    if (!list) return showLoading(view);
     finder(view);
     const seeking = wanted.trim();
     if (!seeking) view.append(listRow({ lead: icon('user'), name: M.defs, to: { v: 'defs' }, tag: icon('chevron'), className: 'channel-row defs-row' }), listRow({ lead: icon('download'), name: M.import_title, to: { v: 'import' }, tag: icon('chevron'), className: 'channel-row defs-row' }));
@@ -878,7 +964,7 @@
     const key = opened().split(':')[1];
     const channel = list && list.channels.find((other) => other.id === key);
     setTitle(channel ? `# ${channel.name}` : '');
-    if (!channel) return;
+    if (!channel) return list ? undefined : showLoading(view);
     const people = [listRow({ lead: face('user', list.me.name, 'face small'), name: list.me.name, sub: M.you, to: { a: channel.key }, className: 'agent-row' })];
     const master = channel.agents.find((agent) => agent.key === channel.master);
     const agents = membersOf(channel);
@@ -961,7 +1047,7 @@
   }
 
   // ---- エージェントの画面（編集・マスターの交代・定義として保存・アーカイブ） ----
-  // できるかどうかは Mac が決め、できない理由は文で届く（phone_agents.rs）。
+  // できるかどうかは Mac が決め、できない理由は文で届く（core/phone/agents.rs）。
   // agentInfo: { key, value: 届いた中身（まだなら null）, error, busy: 頼んでいる操作, note, failed }
   let agentInfo = null;
   async function enterAgentInfo() {
@@ -998,7 +1084,10 @@
   function renderAgentInfo(view) {
     const key = opened();
     const row = list && agentsOf().find(({ agent }) => agent.key === key);
-    if (!row) return setTitle('');
+    if (!row) {
+      setTitle('');
+      return list ? undefined : showLoading(view);
+    }
     const { agent, channel } = row;
     setTitle(agent.name, channel.name ? `#${channel.name}` : '');
     const info = agentInfo && agentInfo.value;
@@ -1009,7 +1098,7 @@
     top.append(face(key, agent.name, 'face large'), about);
     view.append(top);
     if (agentInfo && agentInfo.error) return view.append(el('p', 'lead', agentInfo.error));
-    if (!info) return undefined;
+    if (!info) return showLoading(view);
     if (agentInfo.note) {
       const note = el('p', 'field-note add-note', agentInfo.note);
       note.setAttribute('role', 'status');
@@ -1115,7 +1204,7 @@
   }
 
   // ---- チャンネルの作成と編集の画面 ----
-  // 検証は Mac が行う（phone_channel_edit.rs）。作業フォルダは、Mac のフォルダの一覧から選ぶ（remote_folders.rs）。
+  // 検証は Mac が行う（core/phone/channels.rs）。作業フォルダは、Mac のフォルダの一覧から選ぶ（remote_folders.rs）。
   // room: { key: 編集するチャンネルの ID（作成なら空）, form: 届いた中身, draft: { name, folder, master, members }, base, error, refused, saving, picking: 見ているフォルダの一覧 }
   let room = null;
   const roomId = () => (opened() ? opened().split(':')[1] : '');
@@ -1191,7 +1280,7 @@
     if (route().has('at')) return renderFolders(view);
     setTitle(room.key ? M.channel_edit : M.channel_create_title);
     if (room.error) return view.append(el('p', 'lead', room.error));
-    if (!room.draft) return;
+    if (!room.draft) return showLoading(view);
     const { draft, form, refused } = room;
     const box = el('div', 'def-form');
     view.append(box);
@@ -1300,7 +1389,7 @@
     setTitle((picking && picking.value && picking.value.name) || M.room_folder);
     if (!picking) return;
     if (picking.error) view.append(el('p', 'field-error add-note', picking.error));
-    if (!picking.value) return;
+    if (!picking.value) return picking.error ? undefined : showLoading(view);
     const { path, up, folders, roots, more } = picking.value;
     const to = (at) => roomRoute({ at });
     view.append(el('p', 'lead folder-here', path));
@@ -1325,17 +1414,21 @@
   }
 
   // ---- アーカイブしたエージェント・チャンネルの画面 ----
-  // archived: { key: 場所の鍵（チャンネルの一覧なら空）, value: 一覧（届くまで null）, error, busy: 復元している物の鍵, failed: { key, reason }, note }
+  // archived: { key: 場所の鍵（チャンネルの一覧なら空）, value: 一覧（届くまで null）, error, stale: 前の一覧のまま読み直せなかった理由, busy: 復元している物の鍵, failed: { key, reason }, note }
   let archived = null;
   async function enterArchived() {
     const key = opened() || '';
-    if (!archived || archived.key !== key) archived = { key, value: null, error: '', busy: '', failed: null, note: '' };
+    if (!archived || archived.key !== key) archived = { key, value: null, error: '', stale: '', busy: '', failed: null, note: '' };
     const mine = archived;
     render();
     try {
       const value = await call(key ? 'member_archived' : 'channel_archived');
-      Object.assign(mine, value.state === 'ready' ? { value, error: '' } : { error: M.error_not_found });
-      if ((value.agents || []).some((agent) => agent.cleaning)) setTimeout(() => { if (archived === mine && (inArchived() || inRoomArchive())) enterArchived(); }, CLEAN_POLL_MS);
+      const failed = value.reason || M.error_not_found;
+      // 読めなかった（refused）ときだけ、前に届いた一覧を残して知らせる
+      if (value.state === 'ready') Object.assign(mine, { value, error: '', stale: '' });
+      else Object.assign(mine, value.state === 'refused' && mine.value ? { stale: failed } : { error: failed });
+      // 残した一覧に削除中の物があるときも、終わるまで読み直す
+      if (!mine.error && ((mine.value && mine.value.agents) || []).some((agent) => agent.cleaning)) setTimeout(() => { if (archived === mine && (inArchived() || inRoomArchive())) enterArchived(); }, CLEAN_POLL_MS);
     } catch (error) {
       if (error.message !== 'offline') mine.error = failure(error);
     }
@@ -1383,7 +1476,8 @@
       note.setAttribute('role', 'status');
       view.append(note);
     }
-    if (!archived.value) return;
+    if (archived.stale) view.append(el('p', 'field-error add-note', archived.stale));
+    if (!archived.value) return showLoading(view);
     const { agents, channels, faces: looks } = archived.value;
     const items = agents
       ? agents.map((agent) => ({ worktree: agent.worktree, cleaning: agent.cleaning, failed: agent.failed, key: agent.key, name: `@${agent.name}`, lead: lookFace(agent.face, looks, agent.name, 'face small') }))
@@ -1411,7 +1505,7 @@
   }
 
   // ---- チャンネルにエージェントを追加する画面 ----
-  // 選べる物と、作れるかの確かめは Mac が決める（phone_members.rs）。追加した相手は、一覧の伝文で届く。
+  // 選べる物と、作れるかの確かめは Mac が決める（core/phone/members.rs）。追加した相手は、一覧の伝文で届く。
   // adding: { key, value: 選べる物（届くまで null）, error, busy: 追加している行, added: 行ごとの追加した名前, failed: { id, reason }, notes }
   let adding = null;
   async function enterAdd() {
@@ -1469,7 +1563,7 @@
     setTitle(M.invite, channel ? `#${channel.name}` : '');
     if (!adding) return;
     if (adding.error) return view.append(el('p', 'lead', adding.error));
-    if (!adding.value) return;
+    if (!adding.value) return showLoading(view);
     const { definitions, personas, faces: looks, folder: ready } = adding.value;
     view.append(el('p', 'lead defs-lead', M.member_add_lead.replace('{name}', channel ? channel.name : '')));
     if (!ready) view.append(el('p', 'field-error add-note', M.member_no_folder));
@@ -1486,7 +1580,7 @@
   }
 
   // ---- 概要・メモ・コンテキストの画面 ----
-  // 中身も変更も Mac が持つ（phone_memo.rs）。
+  // 中身も変更も Mac が持つ（core/phone/memo.rs）。
   // memo: { key, page: 'memo'|'context', closed, bySize, value, error, busy, note, cards: 開いたカードの中身, editing: { id, title, body }, drafts: 区切りごとの書きかけ }
   let memo = null;
   const MEMO_POLL_MS = 5000;
@@ -1558,7 +1652,7 @@
     setTitle(memo.page === 'context' ? M.tab_context : posts ? M.tab_overview : M.tab_memo, of);
     if (memo.error) return view.append(el('p', 'lead', memo.error));
     const { value } = memo;
-    if (!value) return;
+    if (!value) return showLoading(view);
     if (memo.page === 'context') return renderContext(view, value);
     view.append(filters([[M.memo_show_closed, memo.closed, () => memoSet({ closed: !memo.closed })]]));
     if (memo.note) {
@@ -1732,7 +1826,7 @@
   }
 
   // ---- 自分の画面 ----
-  // 検証と保存は Mac が行う（phone_me.rs）。
+  // 検証と保存は Mac が行う（core/phone/me.rs）。
   // me: { value: 届いた中身（まだなら null）, error, busy, name: 打っている名前, note, refused: { field, reason }, stamp: { data, url, name, meaning } }
   let me = null;
   const newStamp = () => ({ data: '', url: '', name: '', meaning: '' });
@@ -1805,7 +1899,7 @@
     setTitle(M.me_title);
     if (!me) return;
     if (me.error) return view.append(el('p', 'lead', me.error));
-    if (!me.value) return;
+    if (!me.value) return showLoading(view);
     const { value } = me;
     const top = el('div', 'agent-top');
     const about = el('div', 'agent-about');
@@ -1879,23 +1973,6 @@
     meError(form, 'icon');
     view.append(form);
 
-    if (value.usage.length) {
-      view.append(el('h3', 'section-title', M.usage_resume_section));
-      for (const account of value.usage) {
-        const card = el('section', 'card usage-card');
-        card.append(el('div', 'usage-name', account.name));
-        for (const limit of account.limits) {
-          const row = el('div', 'usage-row');
-          const head = el('div', 'usage-head');
-          head.append(el('span', '', limit.name), el('span', '', `${limit.percent}%`));
-          row.append(head, meterOf(limit.percent, limit.name));
-          if (limit.reset) row.append(el('div', 'usage-note', limit.reset));
-          card.append(row);
-        }
-        card.append(el('div', 'usage-note', account.note));
-        view.append(card);
-      }
-    }
     stampSection(view, value);
     const more = el('div', 'rows');
     more.append(listRow({ lead: iconFace('settings'), name: M.settings, sub: M.settings_lead, to: { v: 'settings' }, tag: icon('chevron'), className: 'agent-row' }));
@@ -1903,8 +1980,80 @@
     return undefined;
   }
 
+  // ---- 残高の画面 ----
+  // usage: { accounts: 接続ごとの利用枠（まだなら null）, error }
+  let usage = null;
+  async function enterUsage() {
+    if (!usage) usage = { accounts: null, error: '' };
+    const mine = usage;
+    render();
+    try {
+      mine.accounts = (await call('me_usage')).accounts;
+      mine.error = '';
+    } catch (error) {
+      if (error.message !== 'offline') mine.error = failure(error);
+    }
+    if (inUsage()) render();
+  }
+  // Mac の左下と同じ輪（usage_cards.rs）。色（hue）・段階（level）・短い名前・日時は Mac が決めた値をそのまま使う
+  const USAGE_ICONS = { near: 'warning', full: 'error_circle' };
+  function ringOf({ percent, level }) {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 44 44');
+    const arc = (name, share) => {
+      const circle = document.createElementNS(SVG_NS, 'circle');
+      // 1 周を 100 として、真上から時計回りに描く
+      for (const [key, value] of Object.entries({ class: name, cx: 22, cy: 22, r: 20, pathLength: 100, 'stroke-dasharray': `${share} 100`, transform: 'rotate(-90 22 22)' })) circle.setAttribute(key, value);
+      svg.append(circle);
+    };
+    arc('usage-track', 100);
+    const ring = el('div', 'usage-ring');
+    ring.append(svg);
+    if (percent > 0 && level === 'normal') {
+      // SVG には弧に沿うグラデーションが無いので、CSS の conic-gradient で描く
+      const fill = el('div', 'usage-fill');
+      fill.style.setProperty('--used', String(percent));
+      ring.append(fill);
+    } else if (percent > 0) arc('usage-arc', Math.min(100, percent));
+    ring.append(el('span', 'usage-percent', `${percent}%`));
+    return ring;
+  }
+  function usageCell(limit) {
+    const cell = el('div', `usage-cell ${limit.level}`);
+    cell.setAttribute('role', 'img');
+    cell.setAttribute('aria-label', [limit.name, M.usage_used.replace('{n}', limit.percent), limit.reset].filter(Boolean).join(' · '));
+    const name = el('div', 'usage-short');
+    if (USAGE_ICONS[limit.level]) name.append(icon(USAGE_ICONS[limit.level]));
+    name.append(el('span', '', limit.short));
+    cell.append(ringOf(limit), name, el('div', 'usage-time', limit.time));
+    return cell;
+  }
+  function renderUsage(view) {
+    setTitle(M.usage_title);
+    if (!usage) return undefined;
+    if (usage.error) return view.append(el('p', 'lead', usage.error));
+    if (!usage.accounts) return showLoading(view);
+    if (!usage.accounts.length) return view.append(el('p', 'lead empty', M.usage_empty));
+    // 残りの割合と読み違えないよう、輪の数字が何かを書く
+    view.append(el('p', 'lead usage-lead', M.usage_lead));
+    for (const account of usage.accounts) {
+      const card = el('section', 'card usage-card');
+      card.append(el('div', 'usage-name', account.name));
+      if (account.limits.length) {
+        const rings = el('div', 'usage-rings');
+        const [from, mid, to] = account.hue.stops;
+        for (const [key, color] of Object.entries({ from, mid, to, text: account.hue.text })) rings.style.setProperty(`--ring-${key}`, color);
+        rings.append(...account.limits.map(usageCell));
+        card.append(rings);
+      }
+      card.append(el('div', 'usage-note', account.note));
+      view.append(card);
+    }
+    return undefined;
+  }
+
   // ---- エージェントが使うツール（プロバイダーのツールと MCP サーバー） ----
-  // キーの入力とログインは Mac だけで行う（phone_tools.rs）。
+  // キーの入力とログインは Mac だけで行う（core/phone/tools.rs）。
   let tools = null;
   async function enterTools() {
     const key = opened();
@@ -1948,7 +2097,7 @@
     setTitle(M.tools_title, row ? `@${row.agent.name}` : '');
     if (!tools) return;
     if (tools.error) return view.append(el('p', 'lead', tools.error));
-    if (!tools.value) return;
+    if (!tools.value) return showLoading(view);
     const { builtins, servers, empty, warnings } = tools.value;
     const page = el('div', 'def-form settings-form');
     page.append(el('h3', 'section-title', M.agent_builtins));
@@ -1998,7 +2147,7 @@
   }
 
   // ---- 既存の会話の取り込み ----
-  // 探すのと読むのは Mac が裏で行い、終わるまで聞き直す（phone_import.rs）。
+  // 探すのと読むのは Mac が裏で行い、終わるまで聞き直す（core/phone/imports.rs）。
   // taking: { form: 選べる接続とチャンネル, connection, channel, query, rows: 見つかった会話（探している間は null）, more, picked, busy, error }
   let taking = null;
   const inImport = () => route().get('v') === 'import';
@@ -2101,6 +2250,7 @@
       }
     }
     if (taking.error) page.append(el('p', 'field-error', taking.error));
+    else if (!form) showLoading(page);
     if (!form || !taking.rows || !taking.rows.length) return undefined;
     const foot = el('div', 'import-foot');
     const take = iconButton('primary', 'download', taking.busy ? M.import_reading : M.import_confirm, takeImport);
@@ -2111,7 +2261,7 @@
   }
 
   // ---- 設定 ----
-  // 出す行と、選べる値かの確かめは Mac が決める（phone_settings.rs）。ここは行の種類（switch・choice・number・model・hosts など）を描くだけ。
+  // 出す行と、選べる値かの確かめは Mac が決める（core/phone/settings.rs）。ここは行の種類（switch・choice・number・model・hosts など）を描くだけ。
   // settings: { sections: 届いた区切り（まだなら null）, error, busy, saved: 保存した区切り, refused: { row, reason }, typed: 打っている字（行ごと）,
   // picks: 接続とモデルの書きかけ（既定と判定） }
   let settings = null;
@@ -2172,7 +2322,7 @@
     setTitle(shown ? shown.title : M.settings);
     if (!settings) return;
     if (settings.error) return view.append(el('p', 'lead', settings.error));
-    if (!settings.sections) return;
+    if (!settings.sections) return showLoading(view);
     if (!shown) {
       settings.saved = '';
       const box = el('div', 'rows');
@@ -5653,7 +5803,9 @@
       // 場所は、開いてから届くまでの間がある（無い物は null が届く）
       titleFor(opened(), null);
       if (isSearch(opened())) view.append(searchNames(), el('h3', 'section-title', M.search_found), searchFilters());
-      if (list && ((!isPosts(opened()) && !isView(opened())) || missing)) view.append(el('p', 'lead', M.not_found));
+      const listed = isPosts(opened()) || isView(opened()) || !list || agentsOf().some(({ agent }) => agent.key === opened());
+      if (list && (missing || !listed)) view.append(el('p', 'lead', M.not_found));
+      else if (!missing) showLoading(view);
       return;
     }
     titleFor(c.key, c);
@@ -5900,7 +6052,7 @@
   function renderFolder(view) {
     setTitle(folder.dir ? nameOf(folder.dir) : M.files);
     if (folder.error) return view.append(el('p', 'lead', folder.error));
-    if (!folder.entries) return;
+    if (!folder.entries) return showLoading(view);
     if (folder.dir) view.append(el('div', 'file-path', folder.dir));
     const tools = el('div', 'file-tools');
     tools.append(iconButton('tool-button', 'search', M.tab_search, () => go({ a: folder.key, find: '' })));
@@ -6016,7 +6168,7 @@
     setTitle(nameOf(file.path));
     if (file.error) return view.append(el('p', 'lead', file.error));
     const data = file.data;
-    if (!data) return;
+    if (!data) return showLoading(view);
     view.append(el('div', 'file-path', file.path));
     const tools = el('div', 'file-tools');
     if (data.kind !== 'text') {
@@ -6421,7 +6573,7 @@
   }
 
   // ---- ウォークスルー ----
-  // エージェントごとの今の 1 つを、Mac と一緒に見る（phone_code.rs）。walk: { key, value, error, seq, busy, question }
+  // エージェントごとの今の 1 つを、Mac と一緒に見る（core/phone/code.rs）。walk: { key, value, error, seq, busy, question }
   let walk = null;
   async function enterWalk(kind = 'walk', args = {}) {
     const key = opened();
@@ -6461,7 +6613,7 @@
     if (!walk) return;
     if (walk.error) return view.append(el('p', 'lead', walk.error));
     const { value } = walk;
-    if (!value) return;
+    if (!value) return showLoading(view);
     const { step, current, steps, aside } = value;
     const total = steps.length;
     const count = (template, at) => template.replace('{step}', at + 1).replace('{total}', total);
@@ -6641,6 +6793,7 @@
     const image = document.querySelector('.mirror-image');
     // 絵の置き場がまだ無ければ描き直す（描き直すときに最後の絵を入れる）
     if (!image) return render();
+    stopLoading();
     image.src = web.image;
   }
 
@@ -6684,7 +6837,7 @@
   function renderWebList(view) {
     setTitle(M.browser);
     if (web.error) return view.append(el('p', 'lead', web.error));
-    if (!web.list) return;
+    if (!web.list) return showLoading(view);
     openWebRow(view);
     let count = 0;
     for (const group of web.list.owners) {
@@ -6800,6 +6953,7 @@
       view.append(iconButton('tool-button primary-tool', 'play', M.browser_restart, () => { web.stopped = false; render(); startMirror(); }));
       return;
     }
+    if (!web.image) showLoading(view);
     // 絵（押すとタップ、なぞるとスクロール）
     const image = el('img', 'mirror-image');
     image.alt = tab ? (tab.title || tab.url) : '';
@@ -6904,6 +7058,7 @@
     if (!term || term.id !== message.terminal) return;
     term.lines = term.lines.slice(message.drop, message.drop + message.keep).concat(message.lines);
     Object.assign(term, { exitCode: message.exit_code, cols: message.cols, loaded: true });
+    stopLoading();
     drawTermScreen();
   }
 
@@ -7080,7 +7235,7 @@
   function renderTermList(view) {
     setTitle(M.terminal);
     if (term.error) return view.append(el('p', 'lead', term.error));
-    if (!term.list) return;
+    if (!term.list) return showLoading(view);
     const tools = el('div', 'file-tools');
     term.list.places.forEach((place, index) => tools.append(iconButton('tool-button', 'add', M.terminal_new.replace('{place}', place.label), () => openTerm(index))));
     if (term.note) tools.append(el('span', 'file-note', term.note));
@@ -7124,6 +7279,7 @@
     tools.append(close);
     if (term.note) tools.append(el('span', 'file-note', term.note));
     view.append(tools);
+    if (!term.loaded) showLoading(view);
     // 桁数は Mac のまま（はみ出す分は横に送る）。画面を押すと、隠れた欄に入って直に打てる
     const screen = el('pre', 'term-screen');
     const direct = directInput();
@@ -7444,7 +7600,7 @@
     setTitle(M.changes);
     if (scm.error) view.append(el('p', 'lead', scm.error));
     const state = scm.state;
-    if (!state) return view.append(el('p', 'lead', M.scm_loading));
+    if (!state) return scm.error ? undefined : showLoading(view, M.scm_loading);
     if (!state.repo) return view.append(el('p', 'lead', M.scm_not_repo));
     // ブランチと同期
     const bar = el('div', 'file-tools');
@@ -7551,7 +7707,7 @@
     if (scm.note) tools.append(el('span', 'file-note', scm.note));
     if (actions.length || scm.note) view.append(tools);
     if (diff.error) return view.append(el('p', 'lead', diff.error));
-    if (!diff.data) return view.append(el('p', 'lead', M.scm_loading));
+    if (!diff.data) return showLoading(view, M.scm_loading);
     if (!diff.data.lines.length) return view.append(el('p', 'lead', M.scm_no_text_diff));
     appendDiff(view, diff.data);
   }
@@ -7566,7 +7722,7 @@
 
   // 書きかけがあるか（欄は改行を LF に直すので、改行の形は比べない）
   // ---- エージェント定義（一覧・追加・編集） ----
-  // 選べる物と、使える値かの確かめは Mac が決める（phone_definitions.rs）。接続のキーや URL は届かない。
+  // 選べる物と、使える値かの確かめは Mac が決める（core/phone/definitions.rs）。接続のキーや URL は届かない。
   // defs: 一覧（{ definitions, faces }。届くまで value は null）。def: 編集の画面。at: URL の ID（新しい定義は空）、form: 届いた中身と
   // 選べる物、draft: 書きかけ、base: 開いたときの中身の字、models: 接続ごとのモデルの一覧、refused: 断られた欄とわけ、
   // conflict: ほかで変わっていたときの、今の印
@@ -7706,7 +7862,7 @@
     setTitle(M.defs);
     if (!defs) return;
     if (defs.error) return view.append(el('p', 'lead', defs.error));
-    if (!defs.value) return;
+    if (!defs.value) return showLoading(view);
     const { definitions, faces } = defs.value;
     view.append(el('p', 'lead defs-lead', M.defs_lead));
     const box = el('div', 'rows');
@@ -7824,7 +7980,7 @@
     setTitle(def && def.member ? M.agent_edit : def && def.at ? M.def_edit : M.def_new);
     if (!def) return;
     if (def.error) return view.append(el('p', 'lead', def.error));
-    if (!def.form) return;
+    if (!def.form) return showLoading(view);
     const { draft } = def;
     const form = el('div', 'def-form');
     view.append(form);
@@ -7949,12 +8105,14 @@
     else if (inRoomForm()) renderRoom(view);
     else if (inRoomArchive()) renderArchived(view);
     else if (inMe()) renderMe(view);
+    else if (inUsage()) renderUsage(view);
     else if (inSettings()) renderSettings(view);
     else if (inImport()) renderImport(view);
     else if (params.get('v') === 'drafts') renderDrafts(view);
     else if (params.get('v') === 'agents') renderAgents(view);
     else if (params.get('v') === 'search') renderSearch(view);
     else renderHome(view);
+    if (loader && !loader.node.isConnected) stopLoading();
     // バーは幅を測るので、中身を入れ終えてから（空のまま測ると、ページが縮んだとみなされてスクロールが先頭へ飛ぶ）
     layoutBar();
     drawAwaiting();
@@ -8008,8 +8166,7 @@
     const shown = BAR_IDS.filter((id) => !$(id).hidden || (id === 'push' && Bar.pushBlocked(pushState)));
     const { menu } = narrow ? Bar.split(inner, !$('back').hidden, shown, pushState) : { menu: [] };
     for (const id of BAR_IDS) $(id).classList.toggle('over', menu.includes(id));
-    $('me').classList.toggle('over', narrow);
-    $('logout').classList.toggle('over', narrow);
+    for (const id of ['me', 'usage', 'logout']) $(id).classList.toggle('over', narrow);
     $('more').hidden = !narrow;
     // ファイル・変更・ターミナル・ブラウザの画面では、題の頭にその絵を出す（ボタンは出ないので、どの画面にいるかが分かるように）
     const where = inFiles() ? 'files' : inScm() ? 'changes' : inTerm() ? 'terminal' : inWeb() ? 'web' : '';
@@ -8116,6 +8273,7 @@
   // URL が変わったあとに、画面をそれに合わせる
   let shownAgent = opened();
   function routed() {
+    checkLink(false);
     wanted = '';
     comeBack = readsDown() ? scrolls.get(location.hash.slice(1)) || 0 : null;
     // 前の画面のメニューを開いたままにしない
@@ -8165,6 +8323,7 @@
       else if (inWeb()) enterWeb();
       else if (inDefs()) enterDefs();
       else if (inMe()) enterMe();
+      else if (inUsage()) enterUsage();
       else if (inSettings()) enterSettings();
       else if (inImport()) enterImport();
       else if (inAdd()) enterAdd();
@@ -8212,7 +8371,7 @@
   document.addEventListener('visibilitychange', () => {
     sendVisible();
     settled();
-    if (document.visibilityState === 'visible') Link.resumed(link, performance.now());
+    if (document.visibilityState === 'visible') checkLink(true);
     if (document.visibilityState === 'visible' && !socket) { retries = 0; connect(); }
     // 変更の一覧は、戻ったらすぐ読み直す（裏の間は待ち受けが見張りを外し、戻ったら付け直す）
     if (document.visibilityState === 'visible' && inScm()) refreshScm();
@@ -8358,7 +8517,7 @@
     else if (inDefs()) back({ v: 'agents' });
     else if (inImport()) back({ v: 'agents' }, []);
     else if (inSettings()) back(params.has('s') ? { v: 'settings' } : { v: 'me' });
-    else if (route().get('v') === 'drafts' || inMe()) back({}, []);
+    else if (route().get('v') === 'drafts' || inMe() || inUsage()) back({}, []);
     else goBack(key);
   });
   // 会話・場所から、開いて来た所へ戻る。来た道が分からなければ（通知から開いたなど）、スレッドはそのチャンネル、ほかはホームへ
@@ -8390,6 +8549,8 @@
   $('web').addEventListener('click', () => go({ a: opened(), w: '' }));
   $('me').append(icon('user'), el('span', '', M.me_title));
   $('me').addEventListener('click', () => go({ v: 'me' }));
+  $('usage').append(icon('clock'), el('span', '', M.usage_title));
+  $('usage').addEventListener('click', () => go({ v: 'usage' }));
   $('logout').append(icon('logout'), el('span', '', M.logout));
   const LOGOUT_MS = 10000;
   $('logout').addEventListener('click', async () => {
@@ -8414,6 +8575,7 @@
   else if (inWeb()) enterWeb();
   else if (inDefs()) enterDefs();
   else if (inMe()) enterMe();
+  else if (inUsage()) enterUsage();
   else if (inSettings()) enterSettings();
   else if (inImport()) enterImport();
   else render();

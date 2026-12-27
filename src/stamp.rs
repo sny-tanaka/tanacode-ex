@@ -7,10 +7,8 @@
 //! 利用者は画像・名前・意味で自作のスタンプを足せます。自作のスタンプの名前と意味はデータベースの
 //! `stamps` に、その画像はデータ領域の `stamps/` に置きます（データベースには `stamps/…` のパスだけ）。
 
-use crate::{app::L10n, avatar::Textures, theme, tokens::TextRole};
-use eframe::egui::{self, Align2, CornerRadius, FontId, Rect, Ui};
+use crate::l10n::L10n;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
 
 /// 既読のスタンプの名前。人の投稿がエージェントの依頼に入ったとき、アプリがそのエージェントの名前で付けます。
 /// エージェントが付けた既読は、知らせず、受信箱にも並べません（`channel::Reaction::news_from`）。
@@ -28,6 +26,11 @@ pub(crate) const BUILTIN: [(&str, &str); 10] = [
     ("テストして", "動作を確認して"),
     ("PR にして", "ここまでをプルリクエストにまとめて"),
     (SEEN, "見ました・受け取りました"),
+];
+
+/// 同梱のスタンプの、画像と文言の名前（`BUILTIN` と同じ並び）。
+pub(crate) const KEYS: [&str; BUILTIN.len()] = [
+    "lgtm", "no", "continue", "wait", "redo", "question", "shorter", "test", "make-pr", "seen",
 ];
 
 /// スタンプの名前の長さの上限（字）。
@@ -58,7 +61,7 @@ impl Stamp {
     /// 画面に出す名前。同梱のスタンプの `name` は投稿に保存する識別子なので、画面の言語の名前に置き換えます。
     pub(crate) fn label(&self, l: &L10n) -> String {
         match self.look {
-            Look::Builtin(index) => l.t(&format!("stamp_label_{}", IMAGES[index].0)),
+            Look::Builtin(index) => l.t(&format!("stamp_label_{}", KEYS[index])),
             Look::Image(_) => self.name.clone(),
         }
     }
@@ -66,7 +69,7 @@ impl Stamp {
     /// 画面に出す意味。エージェントには `meaning` をそのまま届けます。
     pub(crate) fn shown_meaning(&self, l: &L10n) -> String {
         match self.look {
-            Look::Builtin(index) => l.t(&format!("stamp_means_{}", IMAGES[index].0)),
+            Look::Builtin(index) => l.t(&format!("stamp_means_{}", KEYS[index])),
             Look::Image(_) => self.meaning.clone(),
         }
     }
@@ -75,7 +78,7 @@ impl Stamp {
 /// 投稿に保存したスタンプの名前から、画面に出す名前を作ります（自作のスタンプは保存した名前のまま）。
 pub(crate) fn label(name: &str, l: &L10n) -> String {
     match BUILTIN.iter().position(|(builtin, _)| *builtin == name) {
-        Some(index) => l.t(&format!("stamp_label_{}", IMAGES[index].0)),
+        Some(index) => l.t(&format!("stamp_label_{}", KEYS[index])),
         None => name.to_owned(),
     }
 }
@@ -102,6 +105,13 @@ impl NameError {
             Self::Taken(name) => l.t("stamp_name_taken").replace("{name}", name),
         }
     }
+}
+
+/// 選べるスタンプ（同梱が先）。`Core::stamps` と `Public::stamps` の中身。`removing` は、削除を待っている自作のスタンプの名前。
+pub(crate) fn selectable(custom: &[Stamp], removing: &[String]) -> Vec<Stamp> {
+    let mut stamps = all(custom);
+    stamps.retain(|stamp| !removing.contains(&stamp.name));
+    stamps
 }
 
 /// 同梱と自作を合わせたスタンプの一覧（同梱が先）。
@@ -135,7 +145,7 @@ fn normalize(name: &str) -> String {
 /// 同梱のスタンプの表示名とも比べます。画面の言語をあとで変えても同じ名前が 2 つ並ばないように、両方の言語で見ます。
 pub(crate) fn check_new_name(custom: &[Stamp], name: &str) -> Result<(), NameError> {
     check_name(custom, name, None)?;
-    let shown = IMAGES.iter().any(|(key, _)| {
+    let shown = KEYS.iter().any(|key| {
         [true, false].into_iter().any(|japanese| {
             let label = crate::locale::text_in(japanese, &format!("stamp_label_{key}"));
             normalize(&label) == normalize(name)
@@ -203,109 +213,9 @@ pub(crate) fn from_value(value: &Value) -> Vec<Stamp> {
     custom
 }
 
-/// 自作のスタンプの画像を置く場所。
-pub(crate) fn dir_in(data_dir: &Path) -> PathBuf {
-    data_dir.join("stamps")
-}
-
-/// 同梱のスタンプの画像（`BUILTIN` と同じ並び。作者が用意したもので、128px の透過 PNG）。
-const IMAGES: [(&str, &[u8]); BUILTIN.len()] = [
-    ("lgtm", include_bytes!("../assets/stamps/lgtm.png")),
-    ("no", include_bytes!("../assets/stamps/no.png")),
-    ("continue", include_bytes!("../assets/stamps/continue.png")),
-    ("wait", include_bytes!("../assets/stamps/wait.png")),
-    ("redo", include_bytes!("../assets/stamps/redo.png")),
-    ("question", include_bytes!("../assets/stamps/question.png")),
-    ("shorter", include_bytes!("../assets/stamps/shorter.png")),
-    ("test", include_bytes!("../assets/stamps/test.png")),
-    ("make-pr", include_bytes!("../assets/stamps/make-pr.png")),
-    ("seen", include_bytes!("../assets/stamps/seen.png")),
-];
-
-/// スタンプの見た目を `rect` に描きます。画像が読めないときは、名前の頭の字で代わりに描きます。
-pub(crate) fn paint(ui: &Ui, rect: Rect, stamp: &Stamp, textures: &Textures, dir: Option<&Path>) {
-    let radius = CornerRadius::same((rect.width() * 0.22).round() as u8);
-    let texture = match &stamp.look {
-        Look::Image(file) => textures.get(ui.ctx(), dir, file),
-        Look::Builtin(index) => {
-            let (key, bytes) = IMAGES[index % BUILTIN.len()];
-            textures.bundled(ui.ctx(), &format!("stamp-{key}"), bytes, rect.width())
-        }
-    };
-    if let Some(texture) = texture {
-        let image = egui::Image::new((texture.id(), rect.size()));
-        let image = if stamp.builtin() {
-            image
-        } else {
-            image.corner_radius(radius)
-        };
-        image.paint_at(ui, rect);
-        return;
-    }
-    let painter = ui.painter();
-    painter.rect_filled(rect, radius, theme::BG_SURFACE);
-    let head: String = stamp.name.chars().take(1).collect();
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        head,
-        initial_font(rect.height()),
-        theme::TEXT_PRIMARY,
-    );
-}
-
-/// 絵の無いスタンプの頭文字の書体。大きさは、描く場所の高さの 6 割に収まる、いちばん大きい段にします
-/// （収まる段が無ければ、いちばん小さい段）。文ではなく絵の代わりなので、見出しの段でも太字にしません。
-fn initial_font(height: f32) -> FontId {
-    let role = [
-        TextRole::Display,
-        TextRole::Heading,
-        TextRole::Body,
-        TextRole::Label,
-    ]
-    .into_iter()
-    .find(|role| role.size() <= height * 0.6)
-    .unwrap_or(TextRole::Caption);
-    FontId::proportional(role.size())
-}
-
-/// スマホの画面へ出すスタンプの大きさ（px）。
-const REMOTE_SIZE: u32 = 72;
-
-/// スマホの画面へ出す、小さくしたスタンプの data URL。画像が読めなければ `None`（スマホは名前の頭の字で出す）。
-pub(crate) fn data_url(stamp: &Stamp, dir: Option<&Path>) -> Option<String> {
-    let image = match &stamp.look {
-        Look::Image(file) => image::open(dir?.join(file)).ok()?,
-        Look::Builtin(index) => image::load_from_memory(IMAGES[index % BUILTIN.len()].1).ok()?,
-    };
-    crate::avatar::small_png(&image, REMOTE_SIZE)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn 頭文字は場所の高さに合う段で描く() {
-        for (height, size) in [
-            (40.0, 22.0),
-            (32.0, 18.0),
-            (28.0, 15.0),
-            (24.0, 13.0),
-            (16.0, 12.0),
-        ] {
-            assert_eq!(initial_font(height), FontId::proportional(size), "{height}");
-        }
-    }
-
-    #[test]
-    fn 同梱のスタンプの画像はどれも読め_128px_の透過画像() {
-        for (key, bytes) in IMAGES {
-            let image = image::load_from_memory(bytes).unwrap().to_rgba8();
-            assert_eq!(image.dimensions(), (128, 128), "{key}");
-            assert_eq!(image.get_pixel(0, 0).0[3], 0, "{key}");
-        }
-    }
 
     fn custom(name: &str) -> Stamp {
         Stamp {

@@ -1364,7 +1364,8 @@ pub(super) enum SecretAction {
 pub(super) fn mcp_secret_card(
     ui: &mut Ui,
     l: &L10n,
-    secret: &mut super::SecretCard,
+    secret: &super::SecretCard,
+    draft: &mut super::SecretDraft,
 ) -> Option<SecretAction> {
     let title = l.t("mcp_secret_card_title");
     let server = secret.server.clone();
@@ -1381,12 +1382,8 @@ pub(super) fn mcp_secret_card(
             l.t("mcp_secret_card_body"),
             theme::TEXT_PRIMARY,
         ));
-        let super::SecretCard {
-            names,
-            inputs,
-            error,
-            ..
-        } = secret;
+        let super::SecretDraft { inputs, error } = draft;
+        let names = &secret.names;
         for (name, input) in names.iter().zip(inputs.iter_mut()) {
             ui.horizontal(|ui| {
                 ui.add(text(TextRole::Mono, name.clone(), theme::TEXT_SECONDARY));
@@ -1521,7 +1518,7 @@ pub(super) fn plugin_command_card(
     ui: &mut Ui,
     l: &L10n,
     agent: &str,
-    pending: &super::plugin_panel::PendingCommand,
+    pending: &crate::core::PendingCommand,
     enabled: bool,
 ) -> Option<bool> {
     let title = l.t("plugin_command_title");
@@ -1595,18 +1592,7 @@ pub(super) fn plugin_command_card(
     answer
 }
 
-/// 言語サーバーのおすすめのカードで押されたもの（Claude Code の「LSP plugin recommendation」の 4 つの選び肢）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RecommendAction {
-    /// 個人（user）に入れる。
-    Install,
-    /// 今は入れない（次のセッションでまた勧める）。
-    NotNow,
-    /// このプラグインは勧めない。
-    Never,
-    /// 全部の言語で勧めない。
-    DisableAll,
-}
+use crate::core::RecommendAction;
 
 /// 言語サーバーのおすすめのカード。だれも待っていないので情報のカードにします。下の操作は右に寄せて …（今後表示しない・
 /// すべて表示しない）・後で（控えめ）・インストール（主）。インストールの途中は、操作を出しません。
@@ -1706,14 +1692,15 @@ pub(super) fn lsp_recommendation_card(
 pub(super) fn elicitation_form(
     ui: &mut Ui,
     l: &L10n,
-    pending: &mut PendingElicitation,
+    request: &elicitation::Asked,
+    draft: &mut super::ElicitationDraft,
     who: Option<&str>,
 ) -> Option<elicitation::Reply> {
     let mut reply = None;
     let title = l.t("elicitation_title");
     let from = match who {
-        Some(who) => format!("{who} · {}", pending.request.server),
-        None => pending.request.server.clone(),
+        Some(who) => format!("{who} · {}", request.server),
+        None => request.server.clone(),
     };
     let head = CardHead {
         icon: Icon::Mcp,
@@ -1722,16 +1709,16 @@ pub(super) fn elicitation_form(
         wrap_title: false,
     };
     card(ui, l, CardMark::Await, head, |ui| {
-        if !pending.request.message.is_empty() {
+        if !request.message.is_empty() {
             ui.add(Prose::new(
-                RichText::new(&pending.request.message)
+                RichText::new(&request.message)
                     .font(TextRole::Body.font())
                     .color(theme::TEXT_PRIMARY),
             ));
         }
         // 主の操作（送る・ページを開く）。押せないときは `None`。
         let mut primary: Option<(Icon, String)> = None;
-        match &pending.request.mode {
+        match &request.mode {
             elicitation::Mode::Url { url, openable } => {
                 ui.add(Prose::new(
                     RichText::new(url)
@@ -1758,8 +1745,8 @@ pub(super) fn elicitation_form(
                             ui,
                             l,
                             field,
-                            &mut pending.inputs[index],
-                            pending.problems[index].as_ref(),
+                            &mut draft.inputs[index],
+                            draft.problems[index].as_ref(),
                         );
                     }
                 });
@@ -1807,29 +1794,21 @@ pub(super) fn elicitation_form(
                 pressed = Some(false);
             }
         });
-        match (pressed, &pending.request.mode) {
+        match (pressed, &request.mode) {
             (Some(false), _) => reply = Some(elicitation::Reply::Decline),
             (Some(true), elicitation::Mode::Url { .. }) => {
                 reply = Some(elicitation::Reply::Accept(serde_json::Value::Null));
             }
             (Some(true), elicitation::Mode::Form { fields, .. }) => {
-                match elicitation::content(fields, &pending.inputs) {
+                match elicitation::content(fields, &draft.inputs) {
                     Ok(content) => reply = Some(elicitation::Reply::Accept(content)),
-                    Err(problems) => pending.problems = problems,
+                    Err(problems) => draft.problems = problems,
                 }
             }
             (None, _) => {}
         }
     });
     reply
-}
-
-/// 答えが「断った」か（実行許可を断った・質問を取り下げた）。畳んだカードの印の色に使います。
-pub(super) fn declines(reply: &CardReply) -> bool {
-    matches!(
-        reply,
-        CardReply::Dismiss | CardReply::Permission(PermissionAnswer::Deny(_))
-    )
 }
 
 /// 畳んだ 1 行の中身。
@@ -2493,7 +2472,7 @@ pub(super) fn tool_group(
     key: (u64, usize),
     rows: &[ToolRow],
     (open_groups, open_tools): (&mut HashSet<usize>, &mut HashSet<String>),
-    workflows: &HashMap<String, WorkflowView>,
+    workflows: &HashMap<String, Arc<WorkflowView>>,
     now: f64,
 ) {
     let open = open_groups.contains(&key.1);
@@ -2583,7 +2562,14 @@ pub(super) fn tool_group(
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = tokens::SP_4;
                 for row in shown {
-                    tool_card(ui, l, row, open_tools, workflows.get(&row.id), now);
+                    tool_card(
+                        ui,
+                        l,
+                        row,
+                        open_tools,
+                        workflows.get(&row.id).map(|view| &**view),
+                        now,
+                    );
                 }
             });
         });
@@ -2847,11 +2833,6 @@ fn flow_key(state: RunState) -> &'static str {
         RunState::Failed => "workflow_failed",
         RunState::Stopped => "workflow_stopped",
     }
-}
-
-/// 会話のツールの行から見た、ワークフローの状態（正本は `workflow::RunState::of`）。
-pub(super) fn flow_state(view: &WorkflowView, row: &ToolRow) -> RunState {
-    RunState::of(&view.status, row.state == ToolState::Running)
 }
 
 /// 状態のアイコン（18）: 動いていれば右向きの矢印（動かさない。動きはカードの見出しのスピナーが示す）、終わったら CheckCircle `OK`、失敗は ErrorCircle `DANGER`、
@@ -3123,8 +3104,6 @@ pub(super) enum ChannelEvent<'a> {
     },
     /// 外れた。
     Left { name: &'a str },
-    /// 作業を始めた（いま作業している）。
-    Started { name: &'a str },
     /// いま作業している（スレッドの入力欄の上の行）。
     Working { name: &'a str },
     /// 人が止めて、止まるのを待っている。
@@ -3135,17 +3114,6 @@ pub(super) enum ChannelEvent<'a> {
     Finished { name: &'a str },
     /// 子エージェントを動かした。
     Delegated { name: &'a str },
-    /// 投稿せずに終えた。
-    Quiet { name: &'a str },
-    /// エラーで停止した。
-    Failed { name: &'a str },
-    /// 作業の途中で渡した返信が、届いたか分からない。
-    Unsure { name: &'a str },
-    /// 利用枠の上限で停止した。`resume` は自動で再開する時刻（表示する形）。
-    UsageLimit {
-        name: &'a str,
-        resume: Option<String>,
-    },
     /// チャンネルをアーカイブした。
     Archived,
 }
@@ -3169,7 +3137,6 @@ impl<'a> ChannelEvent<'a> {
                 Some(name),
             ),
             Self::Left { name } => (quiet(Icon::Logout), "event_left", Some(name)),
-            Self::Started { name } => (EventMark::Spinner, "event_started", Some(name)),
             Self::Working { name } => (EventMark::Spinner, "event_working", Some(name)),
             Self::Stopping { name } => (
                 EventMark::Icon(Icon::Stop, theme::WARN),
@@ -3183,35 +3150,9 @@ impl<'a> ChannelEvent<'a> {
                 Some(name),
             ),
             Self::Delegated { name } => (quiet(Icon::Flow), "event_delegated", Some(name)),
-            Self::Quiet { name } => (quiet(Icon::Chat), "ended_without_post", Some(name)),
-            Self::Failed { name } => (
-                EventMark::Icon(Icon::ErrorCircle, theme::DANGER),
-                "event_failed",
-                Some(name),
-            ),
-            Self::Unsure { name } => (
-                EventMark::Icon(Icon::Warning, theme::WARN),
-                "event_unsure",
-                Some(name),
-            ),
-            Self::UsageLimit { name, ref resume } => (
-                EventMark::Icon(Icon::Warning, theme::WARN),
-                if resume.is_some() {
-                    "event_usage_limit_resume"
-                } else {
-                    "event_usage_limit"
-                },
-                Some(name),
-            ),
             Self::Archived => (quiet(Icon::Archive), "event_channel_archived", None),
         };
-        let mut template = l.t(key);
-        if let Self::UsageLimit {
-            resume: Some(time), ..
-        } = self
-        {
-            template = template.replace("{time}", time);
-        }
+        let template = l.t(key);
         EventRow {
             mark,
             parts: match name {
@@ -3229,26 +3170,34 @@ impl<'a> ChannelEvent<'a> {
 /// 投稿の下に出す、作業の終わり方の行。失敗と利用枠の上限には、起きた時刻を付けます。
 pub(super) fn work_end_row<'a>(
     l: &L10n,
-    name: &'a str,
+    name: &str,
     end: crate::channel::WorkEnd,
     now: u64,
 ) -> EventRow<'a> {
     use crate::channel::WorkEnd;
-    match end {
-        WorkEnd::Quiet => ChannelEvent::Quiet { name }.row(l, None),
-        WorkEnd::Failed { at } => ChannelEvent::Failed { name }.row(l, Some(post_clock(at, now))),
-        WorkEnd::Unsure { at } => ChannelEvent::Unsure { name }.row(l, Some(post_clock(at, now))),
-        WorkEnd::UsageLimit { at, resume_at } => {
-            let resume = resume_at.map(|at| post_clock(at, now));
-            ChannelEvent::UsageLimit { name, resume }.row(l, Some(post_clock(at, now)))
-        }
+    let (icon, color) = match end {
+        WorkEnd::Quiet => (Icon::Chat, theme::TEXT_SECONDARY),
+        WorkEnd::Failed { .. } => (Icon::ErrorCircle, theme::DANGER),
+        WorkEnd::Unsure { .. } | WorkEnd::UsageLimit { .. } => (Icon::Warning, theme::WARN),
+    };
+    let (text, time) = work_end_words(l, end, now);
+    EventRow {
+        mark: EventMark::Icon(icon, color),
+        parts: EventRow::named(&text, name),
+        danger: false,
+        time,
+        indent: true,
+        fold: None,
     }
 }
 
 /// システムの知らせの印と色（EventRow の表）。
 pub(super) fn notice_mark(kind: NoticeKind) -> (Icon, Color32, bool) {
     match kind {
-        NoticeKind::Error | NoticeKind::Cancelled => (Icon::ErrorCircle, theme::DANGER, true),
+        NoticeKind::Error
+        | NoticeKind::LocalDetail
+        | NoticeKind::ReloadSkipped
+        | NoticeKind::Cancelled => (Icon::ErrorCircle, theme::DANGER, true),
         NoticeKind::ScheduleMissed | NoticeKind::Interrupted | NoticeKind::UsageLimit => {
             (Icon::Warning, theme::WARN, false)
         }
@@ -3409,20 +3358,6 @@ pub(super) fn aside_mark(kind: AsideKind) -> (Icon, Color32) {
         AsideKind::Remote => (Icon::Phone, theme::TEXT_SECONDARY),
         AsideKind::Server => (Icon::Power, theme::TEXT_SECONDARY),
     }
-}
-
-/// 補足の行の見出し（「警告: …」「hooks: PreToolUse:Bash」など）。
-pub(super) fn aside_title(l: &L10n, aside: &Aside) -> String {
-    // 名前の無い出来事でも、見出しが「警告: 」で切れないようにする。tanacode-ex が出す行は、文言の鍵を今の言葉で引く
-    // （言語を変えても、その言語で出す）。
-    let name = if let Some(key) = aside.key {
-        l.t(key)
-    } else if aside.name.is_empty() {
-        l.t("aside_no_name")
-    } else {
-        aside.name.clone()
-    };
-    l.t(aside.kind.label_key()).replace("{name}", &name)
 }
 
 /// 畳める出来事の行。押されたら真を返します。中身は開いているときだけ `body` で描きます。
@@ -3672,10 +3607,10 @@ fn chat_job(value: &str, color: Color32) -> LayoutJob {
 }
 
 /// 翻訳の操作の様子（返事の見出しの右・投稿の本文の下に出す）。
-pub(super) struct TranslateMark<'a> {
+pub(super) struct TranslateMark {
     /// 自動で訳すか（設定）。
     pub auto: bool,
-    pub state: Option<&'a crate::translate::State>,
+    pub state: Option<crate::translate::State>,
     /// 自動で訳したものを、「原文を見る」で原文に戻しているか。
     pub original: bool,
 }
@@ -3691,15 +3626,12 @@ pub(super) enum TranslateClick {
     Retry,
 }
 
-impl TranslateMark<'_> {
+impl TranslateMark {
     /// その本文の翻訳の様子。
-    pub(super) fn of<'a>(
-        translations: &'a crate::translate::Translations,
-        text: &str,
-    ) -> TranslateMark<'a> {
+    pub(super) fn of(translations: &crate::translate::Translations, text: &str) -> Self {
         TranslateMark {
             auto: translations.auto(),
-            state: translations.state(text),
+            state: translations.state(text).cloned(),
             original: translations.showing_original(text),
         }
     }
@@ -3710,12 +3642,11 @@ pub(super) fn apply_translate_click(
     translations: &mut crate::translate::Translations,
     text: &str,
     click: TranslateClick,
-    ctx: &egui::Context,
 ) {
     match click {
-        TranslateClick::Toggle => translations.toggle(text, ctx),
+        TranslateClick::Toggle => translations.toggle(text),
         TranslateClick::Original => translations.toggle_original(text),
-        TranslateClick::Retry => translations.retry(text, ctx),
+        TranslateClick::Retry => translations.retry(text),
     }
 }
 
@@ -3756,9 +3687,9 @@ pub(super) fn translate_controls(
 ) -> Option<TranslateClick> {
     use crate::translate::{Error, Outcome, State};
     if !mark.auto {
-        return translate_button(ui, l, mark.state).then_some(TranslateClick::Toggle);
+        return translate_button(ui, l, mark.state.as_ref()).then_some(TranslateClick::Toggle);
     }
-    match mark.state {
+    match &mark.state {
         None | Some(State::Loading) => {
             ui.allocate_ui_with_layout(
                 Vec2::new(IconSize::Small.px(), tokens::CTL_SM),
@@ -3841,18 +3772,17 @@ pub(super) fn translatable_body(
     body: &str,
     size: f32,
     options: &markdown::Options,
-    (translations, offers): (&std::cell::RefCell<crate::translate::Translations>, bool),
+    (translations, offers): (&crate::shared::Shared<crate::translate::Translations>, bool),
 ) -> Option<markdown::Click> {
     use crate::translate::Shown;
     let (mut clicked, visible) = {
-        let translations = translations.borrow();
         let shown = if offers {
-            translations.shown(body)
+            translations.lock().shown(body)
         } else {
             Shown::Original
         };
-        let text = match shown {
-            Shown::Translated(translated) => translated,
+        let text = match &shown {
+            Shown::Translated(translated) => &**translated,
             Shown::Original => body,
         };
         let top = ui.cursor().top();
@@ -3866,12 +3796,18 @@ pub(super) fn translatable_body(
     if !offers {
         return clicked;
     }
-    let mut translations = translations.borrow_mut();
-    if translations.auto() {
-        if visible {
-            translations.request(body, ui.ctx());
+    let state = {
+        let mut translations = translations.lock();
+        if translations.auto() {
+            if visible {
+                translations.request(body);
+            }
+            None
+        } else {
+            translations.state(body).cloned()
         }
-    } else if let Some(state) = translations.state(body) {
+    };
+    if let Some(state) = &state {
         ui.add_space(tokens::SP_8 - tokens::SP_4);
         let top = ui.cursor().top();
         if let Some(click) = translation_panel(ui, l, state, options) {
@@ -3881,39 +3817,6 @@ pub(super) fn translatable_body(
         picked::watch_translated(ui, rect);
     }
     clicked
-}
-
-/// 訳せなかったわけ（日本語の文だったときは無し）。
-pub(super) fn failure_reason(l: &L10n, outcome: &crate::translate::Outcome) -> Option<String> {
-    use crate::translate::{Error, Outcome};
-    let Outcome::Failed {
-        error,
-        source,
-        message,
-    } = outcome
-    else {
-        return None;
-    };
-    let language = source.as_deref().map_or_else(
-        || l.t("translate_source_language"),
-        crate::translate::language_name,
-    );
-    Some(match error {
-        Error::SameLanguage => l.t("translate_same_language"),
-        Error::NotInstalled => l
-            .t("translate_not_installed")
-            .replace("{language}", &language),
-        Error::Unsupported if source.is_some() => l
-            .t("translate_unsupported")
-            .replace("{language}", &language),
-        Error::Unsupported => l.t("translate_undetected"),
-        Error::Failed => l.t("translate_failed").replace(
-            "{reason}",
-            &message
-                .clone()
-                .unwrap_or_else(|| l.t("translate_unknown_reason")),
-        ),
-    })
 }
 
 /// 返事の下の訳: 上に線 `BORDER_STRONG`・上 8。見出し「Translate 14＋日本語訳」12 のあと本文 15。
@@ -4096,7 +3999,7 @@ pub(super) fn post_row(
     ui: &mut Ui,
     view: &PostsView,
     row: &PostRow,
-    translations: &std::cell::RefCell<crate::translate::Translations>,
+    translations: &crate::shared::Shared<crate::translate::Translations>,
 ) -> Option<PostAction> {
     let post = row.post;
     let l = view.l;
@@ -4191,7 +4094,7 @@ pub(super) fn post_row(
                                 }),
                                 ..markdown::Options::default()
                             };
-                            let offers = translations.borrow_mut().offers(&post.text);
+                            let offers = translations.lock().offers(&post.text);
                             let top = ui.cursor().top();
                             match translatable_body(
                                 ui,
@@ -4215,7 +4118,7 @@ pub(super) fn post_row(
                                 top..=ui.cursor().top(),
                             );
                             if ui.is_rect_visible(body) {
-                                files.seen(ui.ctx());
+                                files.seen();
                             }
                             if offers {
                                 post_translate_row(ui, l, &post.text, translations);
@@ -4777,11 +4680,10 @@ fn post_translate_row(
     ui: &mut Ui,
     l: &L10n,
     body: &str,
-    translations: &std::cell::RefCell<crate::translate::Translations>,
+    translations: &crate::shared::Shared<crate::translate::Translations>,
 ) {
     let click = {
-        let state = translations.borrow();
-        let mark = TranslateMark::of(&state, body);
+        let mark = TranslateMark::of(&translations.lock(), body);
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), tokens::CTL_SM),
             Layout::left_to_right(Align::Center),
@@ -4790,7 +4692,7 @@ fn post_translate_row(
         .inner
     };
     if let Some(click) = click {
-        apply_translate_click(&mut translations.borrow_mut(), body, click, ui.ctx());
+        apply_translate_click(&mut translations.lock(), body, click);
     }
 }
 
@@ -5983,16 +5885,14 @@ mod tests {
             "message": "Fill in",
             "requestedSchema": {"type": "object", "properties": properties},
         }));
-        let (answer, _) = tokio::sync::oneshot::channel();
-        let pending = PendingElicitation::new(elicitation::ElicitationRequest {
+        let request = elicitation::Asked {
             server: "server".to_owned(),
             message,
             mode,
-            answer,
-        });
-        let pending = std::cell::RefCell::new(pending);
+        };
+        let draft = std::cell::RefCell::new(super::super::ElicitationDraft::new(&request));
         move |ui| {
-            elicitation_form(ui, &l, &mut pending.borrow_mut(), None);
+            elicitation_form(ui, &l, &request, &mut draft.borrow_mut(), None);
         }
     }
 
@@ -6428,6 +6328,7 @@ mod tests {
 
     #[test]
     fn 断ったかは答えの種類で決める() {
+        use crate::core::declines;
         assert!(declines(&CardReply::Dismiss));
         assert!(declines(&CardReply::Permission(PermissionAnswer::Deny(
             None

@@ -4,81 +4,11 @@
 //! 画像（`assets/avatars/`）をアプリに埋め込んだもので、暗い丸めた四角の地に置いて描きます。
 //! 取り込んだ画像は真ん中を正方形に切り抜き、128px の PNG にして、データ領域の `avatars/` に置きます。
 
+pub(crate) use crate::avatar_id::{Avatar, TEMPLATES};
+use crate::face_image::AVATARS;
 use crate::theme;
 use eframe::egui::{self, ColorImage, CornerRadius, Rect, TextureHandle, TextureOptions, Ui};
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
-
-/// テンプレートの数。
-pub(crate) const TEMPLATES: usize = 10;
-/// 取り込んだ画像の大きさ（px）。
-const IMAGE_SIZE: u32 = 128;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Avatar {
-    /// 同梱のテンプレート（0〜9）。
-    Template(usize),
-    /// 取り込んだ画像（`avatars/` の中のファイル名）。
-    Image(String),
-}
-
-impl Avatar {
-    /// 保存に使う文字列（`template:3`、`image:….png`）。
-    pub(crate) fn id(&self) -> String {
-        match self {
-            Self::Template(index) => format!("template:{index}"),
-            Self::Image(file) => format!("image:{file}"),
-        }
-    }
-
-    pub(crate) fn from_id(id: &str) -> Option<Self> {
-        if let Some(index) = id.strip_prefix("template:") {
-            let index: usize = index.parse().ok()?;
-            return (index < TEMPLATES).then_some(Self::Template(index));
-        }
-        let file = id.strip_prefix("image:")?;
-        // ほかの場所を指せないよう、ファイル名だけを受け付ける。
-        let plain = !file.is_empty()
-            && file
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-            && !file.starts_with('.');
-        plain.then(|| Self::Image(file.to_owned()))
-    }
-
-    /// 何も選んでいないときのアイコン。エージェントは ID から決め、同じエージェントはいつも同じになります。
-    pub(crate) fn default_for(key: &str) -> Self {
-        let sum = key.bytes().fold(0usize, |sum, byte| {
-            sum.wrapping_mul(31).wrapping_add(byte as usize)
-        });
-        Self::Template(sum % TEMPLATES)
-    }
-}
-
-/// テンプレートの画像（作者が用意したもので、128px の透過 PNG）。並びは保存した `template:N` の番号です。
-const IMAGES: [(&str, &[u8]); TEMPLATES] = [
-    ("robot", include_bytes!("../assets/avatars/01-robot.png")),
-    ("owl", include_bytes!("../assets/avatars/02-owl.png")),
-    ("fox", include_bytes!("../assets/avatars/03-fox.png")),
-    ("cat", include_bytes!("../assets/avatars/04-cat.png")),
-    ("bear", include_bytes!("../assets/avatars/05-bear.png")),
-    (
-        "penguin",
-        include_bytes!("../assets/avatars/06-penguin.png"),
-    ),
-    ("rabbit", include_bytes!("../assets/avatars/07-rabbit.png")),
-    (
-        "octopus",
-        include_bytes!("../assets/avatars/08-octopus.png"),
-    ),
-    (
-        "hedgehog",
-        include_bytes!("../assets/avatars/09-hedgehog.png"),
-    ),
-    ("turtle", include_bytes!("../assets/avatars/10-turtle.png")),
-];
+use std::{collections::HashMap, path::Path};
 
 /// 取り込んだ画像の貼り付け（読み込んだものを覚えておきます）。
 #[derive(Default)]
@@ -195,7 +125,7 @@ pub(crate) fn paint(
     } % TEMPLATES;
     // 暗い地に、描いたアイコンを少し内側に置く。
     ui.painter().rect_filled(rect, radius, theme::BG_SURFACE);
-    let (key, bytes) = IMAGES[index];
+    let (key, bytes) = AVATARS[index];
     if let Some(texture) = textures.bundled(ui.ctx(), &format!("avatar-{key}"), bytes, rect.width())
     {
         egui::Image::new((texture.id(), rect.size()))
@@ -207,74 +137,11 @@ pub(crate) fn paint(
 /// 画像を取り込みます。真ん中を正方形に切り抜いて 128px にし、`dir` に PNG で保存して、そのファイル名を返します。
 pub(crate) fn import(source: &Path, dir: &Path) -> Result<String, String> {
     let image = image::open(source).map_err(|error| error.to_string())?;
-    place(&image, dir)
-}
-
-/// 画像のファイルの中身を取り込みます（スマホから届いた画像。形は `import` と同じ）。
-pub(crate) fn import_bytes(bytes: &[u8], dir: &Path) -> Result<String, String> {
-    let image = image::load_from_memory(bytes).map_err(|error| error.to_string())?;
-    place(&image, dir)
-}
-
-fn place(image: &image::DynamicImage, dir: &Path) -> Result<String, String> {
-    let side = image.width().min(image.height());
-    if side == 0 {
-        return Err("画像が空です".to_owned());
-    }
-    let x = (image.width() - side) / 2;
-    let y = (image.height() - side) / 2;
-    let square = image.crop_imm(x, y, side, side).resize_exact(
-        IMAGE_SIZE,
-        IMAGE_SIZE,
-        image::imageops::FilterType::Lanczos3,
-    );
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-    let file = format!("{}.png", uuid::Uuid::new_v4());
-    square
-        .save_with_format(dir.join(&file), image::ImageFormat::Png)
-        .map_err(|error| error.to_string())?;
-    Ok(file)
-}
-
-/// スマホの画面へ出すアイコンの大きさ（px）。
-const REMOTE_SIZE: u32 = 64;
-
-/// スマホの画面へ出す、小さくしたアイコンの data URL。画像が読めないときは、テンプレート `fallback` にします。
-pub(crate) fn data_url(avatar: &Avatar, fallback: usize, dir: Option<&Path>) -> Option<String> {
-    let imported = match avatar {
-        Avatar::Image(file) => dir.and_then(|dir| image::open(dir.join(file)).ok()),
-        Avatar::Template(_) => None,
-    };
-    let image = match imported {
-        Some(image) => image,
-        None => {
-            let index = match avatar {
-                Avatar::Template(index) => *index,
-                Avatar::Image(_) => fallback,
-            };
-            image::load_from_memory(IMAGES[index % TEMPLATES].1).ok()?
-        }
-    };
-    small_png(&image, REMOTE_SIZE)
-}
-
-/// 画像を `size` px 角に縮めた PNG の data URL。
-pub(crate) fn small_png(image: &image::DynamicImage, size: u32) -> Option<String> {
-    use base64::Engine as _;
-    let small = image.resize_exact(size, size, image::imageops::FilterType::Lanczos3);
-    let mut png = std::io::Cursor::new(Vec::new());
-    small.write_to(&mut png, image::ImageFormat::Png).ok()?;
-    let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
-    Some(format!("data:image/png;base64,{data}"))
+    crate::face_image::place(&image, dir)
 }
 
 /// 取り込める画像の拡張子。
 pub(crate) const EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
-
-/// データ領域の中の、取り込んだ画像の置き場。
-pub(crate) fn dir_in(data_dir: &Path) -> PathBuf {
-    data_dir.join("avatars")
-}
 
 #[cfg(test)]
 mod tests {
@@ -282,7 +149,7 @@ mod tests {
 
     #[test]
     fn テンプレートの画像はどれも読め_128px_の透過画像() {
-        for (key, bytes) in IMAGES {
+        for (key, bytes) in AVATARS {
             let image = image::load_from_memory(bytes).unwrap().to_rgba8();
             assert_eq!(image.dimensions(), (128, 128), "{key}");
             assert_eq!(image.get_pixel(0, 0).0[3], 0, "{key}");
@@ -323,8 +190,8 @@ mod tests {
             }
         }
         wide.save(&source).unwrap();
-        let file = import(&source, &dir_in(dir.path())).unwrap();
-        let saved = image::open(dir_in(dir.path()).join(&file))
+        let file = import(&source, &crate::image_dirs::avatars(dir.path())).unwrap();
+        let saved = image::open(crate::image_dirs::avatars(dir.path()).join(&file))
             .unwrap()
             .to_rgba8();
         assert_eq!(saved.dimensions(), (128, 128));

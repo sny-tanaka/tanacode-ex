@@ -587,6 +587,11 @@ fn spawn(command: &str) -> std::io::Result<tokio::process::Child> {
         .args(["-c", "\"$@\"; exit $?", "sh"])
         .arg(shell.get_program())
         .args(shell.get_args())
+        .envs(
+            shell
+                .get_envs()
+                .filter_map(|(key, value)| Some((key, value?))),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

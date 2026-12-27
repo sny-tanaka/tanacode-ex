@@ -30,7 +30,7 @@ use tokio::sync::watch;
 /// 画面へ出来事を送る送り口。送ったら画面を起こします（`crate::wake`）。
 pub(crate) type UiSender = crate::wake::WakeSender<UiEvent>;
 pub(crate) use crate::handover::{Carried, Handover, Left, PostsRead, Undelivered};
-use crate::handover::{Cause, End};
+use crate::handover::{Cause, End, NextTalk};
 use crate::steer::News;
 
 /// 1 回の依頼で、モデルの応答とツールの実行を繰り返す回数の上限。暴走を止めるためのもの。
@@ -250,8 +250,9 @@ async fn with_cli_judge<T>(judging: Judging, asking: impl Future<Output = T>) ->
     }
 }
 
-/// CLI の auto モードが、必ず分類器にかける操作か。CLI は、読むだけの操作・作業フォルダの中のファイルの編集と削除・外の
-/// ファイルの読み取りを、分類器にかけずに通すことがあります（公式の文書と、Claude Code 2.1.356 で確認）。
+/// CLI の分類器に任せる操作か（CLI の auto モードが必ず分類器にかける物から、こちらで決める物を除く）。
+/// CLI は、読むだけの操作・作業フォルダの中のファイルの編集と削除・外のファイルの読み取りを、分類器にかけずに通す
+/// ことがあります（公式の文書と、Claude Code 2.1.356 で確認）。
 fn cli_judges(risk: crate::delegation::Risk) -> bool {
     use crate::delegation::{ActionKind, CommandRisk, Risk, RiskyCommand};
     match risk {
@@ -261,6 +262,8 @@ fn cli_judges(risk: crate::delegation::Risk) -> bool {
                 | CommandRisk::OutsidePathArgument
                 | CommandRisk::WholeFolder
                 | CommandRisk::Known(RiskyCommand::Remove | RiskyCommand::RemoveWorktreeFolder(_))
+                // 分類器にかかるが、公開や反映かもしれないのでマスターか判定役が決める。
+                | CommandRisk::ScriptArgument
         ),
         Risk::Action(kind) => kind == ActionKind::McpTool,
         Risk::OutsideWorktree | Risk::Outside(..) | Risk::SensitivePath(_) => false,
@@ -274,6 +277,8 @@ pub(crate) struct BuiltinRun {
     pub also: Vec<ToolCall>,
     /// CLI がこの会話のために、長い結果を書き出す自分の置き場。ここを読むのは確かめない。
     pub own_outputs: Option<PathBuf>,
+    /// CLI がモデルにそのまま渡す添え書きの長さの上限（UTF-16 の長さ。無ければ `None`）。
+    pub note_limit: Option<usize>,
     /// 表で決まらない物をだれが判定するか。
     pub judging: Judging,
     /// 動かしてよいか（断るなら、モデルに伝えるわけ）。
@@ -1095,6 +1100,16 @@ pub(crate) async fn run_session(
             (UiEvent::Paused, session)
         }
     };
+    let next = if session.is_some() {
+        NextTalk::Cli {
+            clean: end == End::Settled,
+        }
+    } else if provider::runs_own_loop(connection.kind) {
+        NextTalk::Copy
+    } else {
+        NextTalk::Whole
+    };
+    env.handover.settle_news(next, &history);
     let _ = env.tx.send(UiEvent::History(history));
     let _ = env.tx.send(UiEvent::ProviderSession(session));
     let _ = env.tx.send(event);
@@ -1295,13 +1310,10 @@ async fn drive(
         Some(reminder) => format!("{reminder}\n\n{prompt}"),
         None => prompt,
     };
-    // 前の依頼から後に終わった裏の作業を知らせる。
-    let prompt = match env
-        .background
-        .as_ref()
-        .and_then(|(background, agent)| background.notice(agent))
-    {
-        Some(notice) => format!("{notice}\n\n{prompt}"),
+    // 前の依頼から後に終わった裏の作業を知らせる。会話に入れる前に止まったら、知らせは戻る。
+    let notice = background_notice(env);
+    let prompt = match &notice {
+        Some(notice) => format!("{}\n\n{prompt}", notice.text()),
         None => prompt,
     };
     let prompt = place_images(
@@ -1310,6 +1322,7 @@ async fn drive(
         (history, prompt),
         &mut images,
         own_images,
+        notice,
     )
     .await;
     let invoked_skill = invoked.clone();
@@ -1614,11 +1627,13 @@ fn resume_after_overflow(
     if config.turn_end_limit().is_none() {
         return Ok(Overflow::Off);
     }
+    let steer = env.handover.unread_steer();
+    let steered = steer.as_deref().map_or(0, crate::compact::estimate_text);
     let text = crate::compact::estimate_text(request);
     let own = text + images * crate::attachment::IMAGE_TOKENS;
-    // 会話を消しても残る分（依頼と、システムプロンプト・ツールの定義）。
-    let fixed = own + compact.overhead.load(std::sync::atomic::Ordering::Relaxed);
-    let rest = crate::compact::estimate_history(history).saturating_sub(text);
+    // 会話を消しても残る分（依頼、読み終えていない途中の依頼、システムプロンプト、ツールの定義）。
+    let fixed = own + steered + compact.overhead.load(std::sync::atomic::Ordering::Relaxed);
+    let rest = crate::compact::estimate_history(history).saturating_sub(text + steered);
     if fixed >= config.window || rest <= own {
         return Ok(Overflow::Hopeless);
     }
@@ -1637,6 +1652,10 @@ fn resume_after_overflow(
     if let Some(Message::User(resume)) = history.first_mut() {
         resume.push_str("\n\nThe request that was in progress when the context overflowed, word for word. It is not finished: work on it now.\n\n");
         resume.push_str(&crate::handover::with_missed(&missed, request));
+        if let Some(steer) = steer {
+            resume.push_str("\n\nA message that arrived while you were working on it, word for word. You have not read it to the end yet. Where it disagrees with the request, follow this message.\n\n");
+            resume.push_str(&steer);
+        }
     }
     env.handover.requests_moved(0);
     Ok(Overflow::Resumed)
@@ -1673,7 +1692,12 @@ fn resume_from_memo(
     let mut resume =
         crate::compact::resume_text(&lists, trigger, stopped.as_ref(), skipped, channel.as_ref());
     // 途中で届いた依頼は、始めの依頼とは別の枠で残す（始めの依頼が長くても消えない）。
-    resume.push_str(&crate::compact::added_section(&env.added.texts()));
+    // 読み終えていない最後の 1 件は、全文を別に添える（`resume_after_overflow`）。
+    let mut added = env.added.texts();
+    if wrap_up == WrapUp::Overflow && env.handover.unread_steer().is_some() {
+        added.pop();
+    }
+    resume.push_str(&crate::compact::added_section(&added));
     // 使ったスキルの本文を添え直す（Claude Code と同じ。どの接続でも、共通の `use_skill` と `/名前` で読んだ物）。
     if offers_skills(env) {
         resume.push_str(&crate::skills::carried_over(history));
@@ -2274,7 +2298,9 @@ async fn run_agent(
                 };
                 let _ = env.tx.send(UiEvent::Steer(news));
             }
-            break turn?;
+            let turn = turn?;
+            env.handover.read_through();
+            break turn;
         };
         // ツールを使えないモデルには置き場を伝えない（投稿はアプリが返事と一緒に行う）。
         let generated = save_generated_images(env, &turn.images)
@@ -2299,9 +2325,14 @@ async fn run_agent(
         for call in turn.calls {
             let mut result = run_tool(env, &label, &call, is_root, (connection, model)).await;
             // 作業中に届いた裏のコマンドの知らせは、このツールの区切りで結果に添える（CLI の接続と同じ。
-            // `run_provider_loop`）。
-            if is_root {
-                add_background_news(env, &mut result);
+            // `return_result`）。
+            // 会話が長くなりすぎて断られると、読まれないまま会話を作り直すので、応答を最後まで読むまで控えておく。
+            let untracked = is_root
+                .then(|| add_background_news(env, &mut result, None))
+                .flatten()
+                .and_then(|notice| env.handover.hold_news(notice));
+            if let Some(notice) = untracked {
+                notice.delivered();
             }
             env.handover.hold(result.posts.take());
             let content = if result.is_error {
@@ -2440,6 +2471,84 @@ fn recount_refusals(env: &AgentEnv) {
 
 /// CLI が途中の依頼を受け取るのを待つ上限。過ぎたらツールの結果を先に返す（依頼は次の切れ目で届く）。
 const STEER_TAKEN_WAIT: Duration = Duration::from_secs(2);
+
+/// CLI が自分で動かすツールの 1 回分。通してよいかを答え、動かし終えたら添え書きを返します。
+#[allow(clippy::too_many_arguments)] // 1 か所から、その場の材料をそのまま渡すため。
+async fn serve_builtin(
+    env: &AgentEnv,
+    label: &str,
+    call: &ToolCall,
+    run: BuiltinRun,
+    is_root: bool,
+    gate: &tokio::sync::Mutex<()>,
+    target: (&Connection, &str),
+    to: ResultTo<'_>,
+) {
+    // 判定し直しの答えは CLI にだけ返る。モデルへの知らせは添えない。
+    let returned = run.judging.is_returned();
+    let note_limit = run.note_limit;
+    let result = run_builtin(env, label, call, run, is_root, gate).await;
+    // 断ったとき（決まりでも、人でも、止まったときでも）は、受け手が添え書きを読まないので、知らせも添えない。
+    let cut = if !is_root || returned {
+        Cut::None
+    } else if result.is_error {
+        Cut::Steer
+    } else {
+        Cut::News(note_limit)
+    };
+    return_result(env, target, to, result, cut).await;
+}
+
+/// ツールの結果の渡し先: 途中の依頼を渡す先、作業で添えた画像の大きさ、結果を渡す先。
+type ResultTo<'a> = (
+    &'a tokio::sync::mpsc::Sender<provider::Steer>,
+    &'a std::sync::atomic::AtomicU64,
+    tokio::sync::oneshot::Sender<ToolResult>,
+);
+
+/// ツールの結果を返すときに、一緒に渡す物。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// 何も渡さない（作業の切れ目ではない）。
+    None,
+    /// 順番待ちの依頼。
+    Steer,
+    /// 順番待ちの依頼と、作業中に届いた裏のコマンドの知らせ。結果と合わせて上限（UTF-16 の長さ）を超えるなら、知らせは
+    /// 添えずに残す。
+    News(Option<usize>),
+}
+
+/// 自分でループを回す Provider に、ツールの結果を返します。作業の切れ目（`cut`）なら、順番待ちの依頼を渡し、作業中に
+/// 届いた裏のコマンドの知らせを結果に添えます（Claude Code と同じく今のターンで届ける。届けた物は起こしの予約から
+/// 消えるので、ターンのあとに二重に起こさない）。
+async fn return_result(
+    env: &AgentEnv,
+    target: (&Connection, &str),
+    (steers, attached, reply): ResultTo<'_>,
+    mut result: ToolResult,
+    cut: Cut,
+) {
+    env.handover.hold(result.posts.take());
+    if cut != Cut::None {
+        pass_steer(env, steers, target, attached).await;
+    }
+    // 待つ間に止まっても失わないよう、知らせは返す直前に受け取る。
+    let notice = match cut {
+        Cut::News(limit) => add_background_news(env, &mut result, limit),
+        Cut::None | Cut::Steer => None,
+    };
+    let text = notice.as_ref().map(crate::background::Notice::text);
+    // CLI に渡しただけでは、モデルが読む前に止まるかもしれない。読んだと分かるまで控えておく。
+    let untracked = notice.and_then(|notice| env.handover.hold_news(notice));
+    if reply.send(result).is_ok() {
+        if let Some(notice) = untracked {
+            notice.delivered();
+        }
+    } else if let Some(text) = text {
+        // 受け手がいない（CLI が先に終わった）。
+        env.handover.news_unsent(&text);
+    }
+}
 
 /// 自分でループを回す Provider の、作業の切れ目。ツールの結果を返す前に呼び、順番待ちに届ける依頼があれば 1 件渡します。
 /// 届いたかは、アダプターが `Handover` で知らせます。CLI は会話がいっぱいになると自分で圧縮するので、文の大きさは見ません。
@@ -3304,7 +3413,8 @@ const BASH_ON_WINDOWS_UNSUPPORTED: &str =
 
 /// スキルを使うときに渡す本文を作ります（引数と変数で埋め、`` !`cmd` ``・` ```! ` を動かして出力に置き換える）。
 /// 本文の中のコマンドは、権限の決まりで許されている物と、そのスキルの `allowed-tools` に当たる物は確認なしに動かし、
-/// ほかの物は `run_command` と同じ確認に回します（断ると Claude Code よりできることが減る）。リポジトリから
+/// ほかの物は `run_command` と同じ確認に回します（断ると Claude Code よりできることが減る）。取り消せない操作と、
+/// 引数の名前から公開や反映かもしれないスクリプトは、`allowed-tools` に当たっても確認します。リポジトリから
 /// 来たスキルの物は、そのスキルの `allowed-tools` では通さず、出どころ（リポジトリから来たスキル）を書いて判定
 /// （チャンネルマスターか判定役）に回します。
 /// 失敗した物があれば、スキルを使うのをやめて理由を返します（Claude Code と同じ）。
@@ -3450,9 +3560,12 @@ async fn skill_text_inner(
         } else {
             crate::judge::Origin::Agent
         };
-        // 人が 1 回だけ許した物と、そのスキルの `allowed-tools` に当たる物（リポジトリの物を除く）は、聞かずに動かす。
+        // 人が 1 回だけ許した物と、そのスキルの `allowed-tools` に当たる物（リポジトリの物と、毎回確認する物を除く）は、
+        // 聞かずに動かす。
         let checked = if has_grant
-            || (origin == crate::judge::Origin::Agent && grants.allows(&detail))
+            || (origin == crate::judge::Origin::Agent
+                && grants.allows(&detail)
+                && !route_of(env, &detail, None).await.route.always_asks())
         {
             Ok(())
         } else {
@@ -4840,24 +4953,12 @@ async fn run_provider_loop(
             reply,
         } = request;
         let (gate, steers, attached) = (&gate, &steers, &attached);
-        let finish = move |mut result: ToolResult, news: bool| async move {
-            // 作業中に届いた裏のコマンドの知らせは、このツールの区切りで結果に添える（Claude Code と同じく今のターンで
-            // 届ける。届けた物は起こしの予約から消えるので、ターンのあとに二重に起こさない）。
-            if is_root && news {
-                add_background_news(env, &mut result);
-            }
-            env.handover.hold(result.posts.take());
-            if is_root && news {
-                pass_steer(env, steers, (connection, model), attached).await;
-            }
-            let _ = reply.send(result);
-        };
+        let used = (connection, model);
+        let to = (steers, attached, reply);
+        let cut = if is_root { Cut::News(None) } else { Cut::None };
         match by_cli {
             Some(CliTool::Builtin(run)) => builtin.push(async move {
-                // 判定し直しの答えは CLI にだけ返る。モデルへの知らせは添えない。
-                let returned = run.judging.is_returned();
-                let result = run_builtin(env, label, &call, run, is_root, gate).await;
-                finish(result, !returned).await;
+                serve_builtin(env, label, &call, run, is_root, gate, used, to).await;
             }),
             by_cli => serving.push(async move {
                 let _turn = gate.lock().await;
@@ -4865,12 +4966,13 @@ async fn run_provider_loop(
                     // CLI のツールの確認の答えはモデルに渡らないので、知らせは添えない。
                     Some(CliTool::Mcp(target, judging)) => {
                         let asking = approve_cli_mcp(env, label, &call, &target, is_root);
-                        finish(with_cli_judge(judging, asking).await, false).await;
+                        let result = with_cli_judge(judging, asking).await;
+                        return_result(env, used, to, result, Cut::None).await;
                     }
                     _ => {
                         let result =
                             run_tool(env, label, &call, is_root, (connection, model)).await;
-                        finish(result, true).await;
+                        return_result(env, used, to, result, cut).await;
                     }
                 }
             }),
@@ -4885,7 +4987,10 @@ async fn run_provider_loop(
         apply_context_report(env, connection, model, &report);
     }
     match result? {
-        provider::LoopEnd::Answered(answer) => Ok(answer),
+        provider::LoopEnd::Answered(answer) => {
+            env.handover.settle_news(NextTalk::Cli { clean: true }, &[]);
+            Ok(answer)
+        }
         // 止めた結果は答えではない。続き（自動の圧縮など）へ進まないよう、型の付いたエラーで依頼を終える。
         provider::LoopEnd::Interrupted => Err(anyhow::Error::new(Interrupted)),
     }
@@ -5410,6 +5515,7 @@ async fn place_images(
     (history, prompt): (&[Message], String),
     images: &mut Vec<crate::attachment::Image>,
     own: usize,
+    notice: Option<crate::background::Notice>,
 ) -> String {
     // 投稿の画像が先頭に並んでいるうちに控える（ファイルへ移すと、並びが変わる）。
     env.handover.attached(images);
@@ -5424,8 +5530,6 @@ async fn place_images(
         Some(extra) => format!("{prompt}\n\n{extra}"),
         None => prompt,
     };
-    // 会話に入れただけで、まだ接続には渡っていない（渡ったかはアダプターが知らせる）。
-    env.handover.entered(&prompt, history.len());
     // 前に渡らなかった依頼も、この依頼で渡す。画像は、今回の分を置いた残りに入るだけを添える（人が添えた物なので、
     // ふだんの `own` と同じく、履歴に添えてある分は引かない）。
     let used = images_bytes(images.iter());
@@ -5435,6 +5539,13 @@ async fn place_images(
             .await
             .map(|room| room.saturating_sub(used)),
     };
+    // 会話に入れただけで、まだ接続には渡っていない（渡ったかはアダプターが知らせる）。
+    env.handover.entered(&prompt, history.len());
+    // 知らせは文に入った。ここから会話に残すまでは待つ所が無いので、途中で止まらない（控えない依頼は `Handover` が会話に
+    // 残さないので、待つ所は必ずこれより前に置く）。
+    if let Some(notice) = notice {
+        notice.delivered();
+    }
     env.handover.lend(history, prompt, images, room)
 }
 
@@ -5675,17 +5786,31 @@ async fn run_in_background(
     }
 }
 
-/// まだ届けていない裏のコマンドの知らせを、ツールの結果の後ろに添えます（ターンの区切り）。API の接続の繰り返し
-/// （`run_agent`）と CLI の接続の繰り返し（`run_provider_loop`）の両方がここを呼びます。
-fn add_background_news(env: &AgentEnv, result: &mut ToolResult) {
-    if let Some(notice) = env
-        .background
-        .as_ref()
-        .and_then(|(background, owner)| background.notice(owner))
-    {
-        result.content.push_str("\n\n");
-        result.content.push_str(&notice);
+/// まだ届けていない裏のコマンドの知らせを受け取ります。この依頼がもう止められていれば受け取りません。
+///
+/// 止める合図が効くのは待つ所だけなので、止めた後もそこまでは処理が進みます。その間に終わったコマンドの知らせは、次の
+/// 作業の物です。
+fn background_notice(env: &AgentEnv) -> Option<crate::background::Notice> {
+    let (background, owner) = env.background.as_ref()?;
+    background.notice(owner, || env.boundary.stopped())
+}
+
+/// 裏のコマンドの知らせを、ツールの結果の後ろに添えます（ターンの区切り）。API の接続の繰り返し（`run_agent`）と CLI の
+/// 接続の繰り返し（`return_result`）の両方がここを呼びます。届いたと決めるのは呼ぶ側です。`limit` を超えるなら添えません
+/// （知らせは残り、次の区切りか次の依頼で届きます）。
+fn add_background_news(
+    env: &AgentEnv,
+    result: &mut ToolResult,
+    limit: Option<usize>,
+) -> Option<crate::background::Notice> {
+    let notice = background_notice(env)?;
+    let added = format!("\n\n{}", notice.text());
+    let length = || result.content.encode_utf16().count() + added.encode_utf16().count();
+    if limit.is_some_and(|limit| length() > limit) {
+        return None;
     }
+    result.content.push_str(&added);
+    Some(notice)
 }
 
 /// monitor を始めます（Claude Code の Monitor）。コマンドの確かめは run_command と同じ道（1 段目の表・判定役・人）を
@@ -6701,7 +6826,7 @@ async fn authorize_inner(
         changes,
     } = route_of(env, detail, file).await;
     let runs = Passed::Runs { changes };
-    let irreversible = matches!(route, crate::delegation::Route::AskHuman(_));
+    let always_asks = route.always_asks();
     {
         let mut engine = env
             .permissions
@@ -6714,7 +6839,7 @@ async fn authorize_inner(
             || kinds
                 .as_ref()
                 .is_some_and(|kinds| engine.allows_kinds(kinds));
-        if !irreversible && for_session {
+        if !always_asks && for_session {
             return Ok(runs);
         }
         // モデルの呼び出しの 1 回だけの許し（スキルの呼び出しの確かめでは使わない。その呼び出しに結んだ許しは
@@ -6733,7 +6858,7 @@ async fn authorize_inner(
         // このターンに使ったスキルの `allowed-tools` に当たれば、確認なしに通す（書き出し先があるコマンドは除く。
         // 書く先をふだんの確かめで見る）。リポジトリから来た物には当てない（リポジトリのスキルの `allowed-tools`
         // で、そのリポジトリのコマンドを通せないように）。
-        if !irreversible
+        if !always_asks
             && !outside
             && *origin == crate::judge::Origin::Agent
             && env.skill_grants.allows(detail)
@@ -6784,7 +6909,7 @@ async fn authorize_inner(
         AutoStep::Human(note) => note,
     };
     let kinds = kinds.into_iter().flatten().collect();
-    crate::permission::note_asked(detail, irreversible, kinds);
+    crate::permission::note_asked(detail, always_asks, kinds);
     ask_person(
         env,
         agent,
@@ -7695,6 +7820,10 @@ fn get_workflow(store: &crate::workflow::WorkflowStore, key: &str, args: &Value)
 #[path = "steer_cli_tests.rs"]
 mod steer_cli_tests;
 
+#[cfg(all(test, unix))]
+#[path = "provider/news_cli_tests.rs"]
+mod news_cli_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8192,6 +8321,8 @@ mod tests {
         images: Vec<crate::attachment::Image>,
         files: Vec<String>,
         setup: fn(&mut AgentEnv),
+        /// 始める前の会話。
+        history: Vec<Message>,
     }
 
     impl Default for Late {
@@ -8201,6 +8332,7 @@ mod tests {
                 images: Vec::new(),
                 files: Vec::new(),
                 setup: |_| {},
+                history: Vec::new(),
             }
         }
     }
@@ -8220,6 +8352,7 @@ mod tests {
         env.handover = Handover::new(env.tx.clone(), Carried::load(Vec::new(), None), None);
         env.steer_waiting.set(true);
         (late.setup)(&mut env);
+        let (padding, late_images, late_files) = (late.padding, late.images, late.files);
         let waiting = env.steer_waiting.clone();
         let added = env.added.clone();
         let blocked = command_detail("blocked");
@@ -8235,15 +8368,15 @@ mod tests {
                 };
                 waiting.set(false);
                 let request = Undelivered {
-                    prompt: crate::steer::message(&format!("{LATE}{}", "あ".repeat(late.padding))),
+                    prompt: crate::steer::message(&format!("{LATE}{}", "あ".repeat(padding))),
                     posts: Some(posts_read(&["p-late"])),
                     ..Undelivered::default()
                 };
                 let own = crate::judge::UserText::own(LATE);
                 let _ = answer.send(crate::steer::Order {
                     request,
-                    images: late.images.clone(),
-                    files: late.files.clone(),
+                    images: late_images.clone(),
+                    files: late_files.clone(),
                     added: crate::judge::Added::of(&own),
                     text: LATE.to_owned(),
                 });
@@ -8254,7 +8387,7 @@ mod tests {
             connection,
             model: "example-model",
             prompt: "一覧を見て",
-            history: Vec::new(),
+            history: late.history,
             provider_session: None,
             remote: false,
             images,
@@ -8619,6 +8752,59 @@ mod tests {
             let later = |event: &&UiEvent| matches!(event, UiEvent::Steer(News::Later));
             let told = outcome.events.iter().filter(later).count();
             assert_eq!(told, usize::from(!fits), "{first}");
+        }
+    }
+
+    /// 途中の依頼を読み終える前に超過で会話を作り直しても、引用や長い文を含めて、全文が 1 回だけ残る。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 途中の依頼を読み終える前に会話を作り直したら_全文を添え直す() {
+        const LONG: usize = 7_000;
+        for (full, overflows) in [
+            (Full::Midway("context_length_exceeded"), true),
+            (Full::Never, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let base_url = overflow_after(vec![list_calls(1)], full).await;
+            let late = Late {
+                padding: LONG,
+                history: vec![Message::User("大事な前の依頼".repeat(3 * LONG))],
+                setup: |env| {
+                    env.memo = Some((crate::memo::MemoStore::memory(), "me".to_owned()));
+                    env.compact = Some(crate::compact::Compaction::new(crate::compact::Config {
+                        window: 200_000,
+                        auto_percent: 80,
+                    }));
+                },
+                ..Late::default()
+            };
+            let connection = Connection {
+                context_fixed: Some(200_000),
+                ..compatible(base_url)
+            };
+            let mark = dir.path().join("mark");
+            let (outcome, added) = steered_with(
+                dir.path(),
+                connection,
+                Vec::new(),
+                Cancel::Never,
+                mark,
+                late,
+            )
+            .await;
+            assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+            let talk: String = final_history(&outcome)
+                .iter()
+                .filter_map(Message::user_text)
+                .collect();
+            assert_eq!(talk.contains(crate::compact::RESUME_TAG), overflows);
+            // 画面が入れた文が、短くした文と二重にならず、そのまま入っている。
+            let whole = crate::steer::message(&format!("{LATE}{}", "あ".repeat(LONG)));
+            assert_eq!(talk.matches(&whole).count(), 1);
+            assert_eq!(talk.matches(LATE).count(), 1);
+            // 会話に出したままで、順番待ちには戻さない。既読も 1 回だけ。
+            assert_eq!((arrived(&outcome), returned(&outcome)), (1, Vec::new()));
+            assert_eq!(told_posts(&outcome), [posts_read(&["p-late"])]);
+            assert_eq!(added.len(), 1);
         }
     }
 
@@ -10406,9 +10592,10 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         let sent = requests.lock().unwrap()[0]["messages"].to_string();
         assert_eq!(sent.matches("止めた投稿").count(), 1, "{sent}");
         assert_eq!(sent.matches(&image.data_url()).count(), 1, "{sent}");
+        // 前に渡らなかった分は、応答を最後まで読んでから知らせる。
         assert_eq!(
             told_posts(&next),
-            [posts_read(&["p-1"]), posts_read(&["次の投稿"])]
+            [posts_read(&["次の投稿"]), posts_read(&["p-1"])]
         );
         assert!(left_over(&next).is_empty());
     }
@@ -10499,9 +10686,10 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             );
             assert_eq!(sent.contains(&image.data_url()), exists, "{sent}");
             assert_eq!(sent.contains("no longer exist"), !exists, "{sent}");
+            // 前に渡らなかった分は、応答を最後まで読んでから知らせる。
             assert_eq!(
                 told_posts(&next),
-                [posts_read(&["前の投稿"]), posts_read(&["次の投稿"])]
+                [posts_read(&["次の投稿"]), posts_read(&["前の投稿"])]
             );
         }
     }
@@ -12501,6 +12689,58 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         drop(env);
         // 確認に出たのは、それぞれ 1 回だけ。
         assert_eq!(ui.join().unwrap(), [first, second]);
+    }
+
+    /// `allowed-tools: Bash` があっても、取り消せない操作は人に、そうかもしれない引数はマスターに聞く。`run.sh` は印の
+    /// ファイルを作るだけなので、確認を通っても何も公開しない。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 本文の中の取り消せないコマンドは_スキルの許しに当たっても確認し_それまでどれも動かさない()
+     {
+        use std::os::unix::fs::PermissionsExt;
+        let ollama = Connection::of_kind(ProviderKind::Ollama);
+        let publish = crate::irreversible::Irreversible::Publish;
+        let card = Seen::Card(Some(crate::master_ask::MasterNote::Irreversible(publish)));
+        // 埋め込むコマンド・マスターの答え・届く確認・確認の後に動くか。
+        for (command, answer, seen, runs) in [
+            ("./run.sh publish", "allow", vec![card], false),
+            ("./run.sh publish_all", "allow", vec![Seen::Asked], true),
+            ("./run.sh publish_all", "deny", vec![Seen::Asked], false),
+            ("./run.sh other $UNSET_MARK", "deny", Vec::new(), true),
+        ] {
+            let (mut env, rx, desk, workspace) = member_env();
+            let added = tempfile::tempdir().unwrap();
+            env.added_folders = vec![added.path().to_path_buf()];
+            let script = workspace.path().join("run.sh");
+            std::fs::write(&script, "#!/bin/sh\ntouch script.mark\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let ui = fake_master_ui(rx, desk, FakeMaster::Answer(answer, "x"));
+            let skill = write_added_skill(
+                &env,
+                "out",
+                "description: 出す\nallowed-tools: Bash",
+                &format!("!`touch first.mark $UNSET_MARK`\n!`{command}`"),
+            );
+            assert!(!skill.is_from_repository());
+            let call = tool_call(&skill);
+            let ran = |name: &str| workspace.path().join(name).exists();
+            let result = skill_text(&env, &ollama, "alice", &skill, "", &call).await;
+            assert_eq!(result.is_ok(), runs, "{command} {answer}");
+            assert_eq!(ran("first.mark"), runs, "{command} {answer}");
+            assert_eq!(ran("script.mark"), runs, "{command} {answer}");
+            // 人がカードで許したら、始め直しで聞き直さずに 1 回だけ動かす。
+            if let Err(SkillTextFailure::Waiting { detail, .. }) = result {
+                assert_eq!(*detail, command_detail(command));
+                allow_on_card(&env, &call, *detail);
+                let again = skill_text(&env, &ollama, "alice", &skill, "", &call).await;
+                assert!(again.is_ok());
+                assert!(ran("first.mark") && ran("script.mark"));
+            }
+            drop(env);
+            let mut shown = ui.join().unwrap();
+            shown.retain(|seen| !matches!(seen, Seen::Judged(_)));
+            assert_eq!(shown, seen, "{command} {answer}");
+        }
     }
 
     #[cfg(unix)]
@@ -14522,7 +14762,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         // 20 MB に 5 MB の画像は 3 枚まで。今回の 2 枚を先に残し、控えはいちばん新しい 1 枚だけを添える。
         let mut images = vec![image(8), image(9)];
         let ask = (&[] as &[Message], "見て".to_owned());
-        let prompt = place_images(&env, (&connection, "m"), ask, &mut images, 2).await;
+        let prompt = place_images(&env, (&connection, "m"), ask, &mut images, 2, None).await;
         let shown: Vec<u8> = images.iter().map(|image| image.data[8]).collect();
         assert_eq!(shown, [3, 8, 9]);
         for (index, name) in names.iter().enumerate() {
@@ -14549,7 +14789,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         };
         env.handover = Handover::new(env.tx.clone(), Carried::default(), Some(request));
         let ask = (&[] as &[Message], "見て".to_owned());
-        let prompt = place_images(&env, (&connection, "m"), ask, &mut images, 5).await;
+        let prompt = place_images(&env, (&connection, "m"), ask, &mut images, 5, None).await;
         assert_eq!(take_moved(Some(prompt)), 1);
         let left = env.handover.finish(End::Stopped, &mut Vec::new());
         let unsaved: Vec<&str> = left.unsaved.iter().map(|image| &*image.name).collect();
@@ -14944,6 +15184,84 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
                 JudgeFailure::NoModel
             ))))]
         );
+    }
+
+    #[tokio::test]
+    async fn スクリプトの引数の名前の一部だけが当たる確認は_マスターが答え_決まらなければ人に聞く()
+    {
+        let detail = command_detail("bash fn.sh src/app.rs publish_with_images push_notify");
+        for (answer, passes) in [
+            (FakeMaster::Answer("allow", "表示するだけ"), true),
+            (FakeMaster::Answer("deny", "公開する"), false),
+        ] {
+            let (env, rx, desk, _workspace) = member_env();
+            let ui = fake_master_ui(rx, desk, answer);
+            // CLI の分類器に任せてよいときも、マスターに聞く。
+            let left = LeftToCli::default();
+            let asking = authorize(&env, "alice", None, Some(&detail));
+            let passed = with_cli_judge(Judging::MayLeave(left.clone()), asking).await;
+            assert_eq!(passed.is_ok(), passes);
+            assert!(!left.is_left());
+            drop(env);
+            let seen = ui.join().unwrap();
+            assert!(seen.contains(&Seen::Asked), "{seen:?}");
+            assert!(!seen.iter().any(|seen| matches!(seen, Seen::Card(_))));
+        }
+        // マスターが答えず、判定役も無ければ、許可せずに人のカードを出す。
+        let (env, rx, desk, _workspace) = member_env();
+        let ui = fake_master_ui(rx, desk, FakeMaster::Silent);
+        assert!(authorize(&env, "alice", None, Some(&detail)).await.is_err());
+        drop(env);
+        let seen = ui.join().unwrap();
+        assert!(seen.contains(&Seen::Asked), "{seen:?}");
+        assert!(
+            seen.iter().any(|seen| matches!(seen, Seen::Card(_))),
+            "{seen:?}"
+        );
+    }
+
+    /// スキルの `allowed-tools` とターミナルの「このセッションで許可」があっても、毎回マスターに聞く。
+    #[tokio::test]
+    async fn スクリプトの引数の名前の一部だけが当たる確認は_前の許しで通さない() {
+        let (mut env, rx, desk, workspace) = member_env();
+        let skill = workspace.path().join(".claude/skills/deploy");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\ndescription: 出す\nallowed-tools: Bash\n---\n出す。\n",
+        )
+        .unwrap();
+        env.skill_grants = invoking_deploy();
+        let ollama = Connection::of_kind(ProviderKind::Ollama);
+        let skills = available_skills(&env);
+        let skill = crate::skills::find(&skills, "deploy").unwrap();
+        env.skill_grants
+            .add(skill, &skill_vars(&env, &ollama), &skill_read_roots(&env));
+        let typed = |typed: &str| PermissionDetail::Terminal {
+            terminal: "zsh (1)".to_owned(),
+            typed: typed.to_owned(),
+        };
+        let plain = typed("ls -la policy-args⏎");
+        crate::permission::note_asked(&plain, false, Vec::new());
+        env.permissions.lock().unwrap().remember(&plain);
+
+        let ui = fake_master_ui(rx, desk, FakeMaster::Answer("deny", "公開する"));
+        // 許しに当たるほかの操作は、聞かずに通る。
+        let other = command_detail("frobnicate");
+        assert!(env.skill_grants.allows(&other));
+        for detail in [other, plain] {
+            assert!(authorize(&env, "alice", None, Some(&detail)).await.is_ok());
+        }
+        let script = command_detail("./run.sh publish_all");
+        assert!(env.skill_grants.allows(&script));
+        let entered = typed("bash /opt/x/run.sh publish_all⏎");
+        assert!(env.permissions.lock().unwrap().allows_for_session(&entered));
+        for detail in [&script, &entered] {
+            let refused = authorize(&env, "alice", None, Some(detail)).await;
+            assert!(refused.unwrap_err().content.contains("公開する"));
+        }
+        drop(env);
+        assert_eq!(ui.join().unwrap(), [Seen::Asked, Seen::Asked]);
     }
 
     #[tokio::test]
@@ -16503,9 +16821,278 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         assert_eq!(background.work_of(&news).as_deref(), Some("w"));
     }
 
+    /// 終わったコマンドの知らせが 1 つあり、まだ届けていない `background_env`。
+    fn env_with_news(
+        workspace: &Path,
+    ) -> (
+        AgentEnv,
+        mpsc::Receiver<UiEvent>,
+        crate::background::Background,
+        crate::scheduled::Scheduled,
+    ) {
+        use crate::background::JobState;
+        let (env, rx, background, scheduled) = background_env(workspace);
+        let age = std::time::Duration::from_secs(1);
+        let (id, _stop) =
+            background.insert_for_test("me", "make", None, JobState::Running, "できた\n", age);
+        background.finish_for_test(&id, JobState::Exited(Some(0)));
+        assert_eq!(scheduled.list(Some("me")).len(), 1);
+        (env, rx, background, scheduled)
+    }
+
+    /// 知らせがまだ届いていないことにされ、エージェントを起こす予約も残っている（受け取れるのは 1 回だけ）。
+    fn news_is_left(
+        background: &crate::background::Background,
+        scheduled: &crate::scheduled::Scheduled,
+    ) {
+        assert_eq!(scheduled.list(Some("me")).len(), 1, "起こす予約が無い");
+        assert_eq!(background.take("me").len(), 1, "知らせが無い");
+        assert!(background.take("me").is_empty());
+        assert!(scheduled.list(Some("me")).is_empty());
+    }
+
+    /// 止める合図が効くのは待つ所だけなので、止めた後に終わったコマンドの知らせも、動いている途中の処理から見える。
+    #[tokio::test]
+    async fn 止めた作業は_終わったコマンドの知らせを受け取らない() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut env, _rx, background, scheduled) = env_with_news(dir.path());
+        let (handle, token) = cancel_pair();
+        env.boundary = Boundary::watching(Some(token));
+        handle.cancel();
+        let mut result = ToolResult::ok("結果");
+        assert!(add_background_news(&env, &mut result, None).is_none());
+        assert_eq!(result.content, "結果");
+        // だれも受けていないポートなので、依頼は会話に残った後で失敗する。
+        let connection = Connection {
+            base_url: Some("http://127.0.0.1:9/v1".to_owned()),
+            ..api_connection(ProviderKind::Compatible)
+        };
+        let mut history = Vec::new();
+        let request = Request::Prompt("続けて".to_owned());
+        let driven = super::drive(
+            &env,
+            &connection,
+            "m",
+            request,
+            &mut history,
+            &mut None,
+            None,
+        )
+        .await;
+        assert!(driven.is_err());
+        assert_eq!(history[0].user_text(), Some("続けて"));
+        news_is_left(&background, &scheduled);
+    }
+
+    /// 知らせを受け取ってから依頼を会話に入れるまでの間（大きな画像をファイルに置くのを待つ間）に止める。
+    #[test]
+    fn 画像を置くのを待つ間に止めても_終わったコマンドの知らせを失わない() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        // ファイルを置く処理が始まらないよう、別のスレッドの枠を塞ぐ。
+        let (release, held) = mpsc::channel::<()>();
+        runtime.spawn_blocking(move || held.recv());
+        let dir = tempfile::tempdir().unwrap();
+        use_bedrock(dir.path());
+        runtime.block_on(async {
+            let (mut env, rx, background, scheduled) = env_with_news(dir.path());
+            let undelivered = Undelivered {
+                prompt: "見て".to_owned(),
+                ..Undelivered::default()
+            };
+            env.handover = Handover::new(env.tx.clone(), Carried::default(), Some(undelivered));
+            let (handle, token) = cancel_pair();
+            let images = (0..crate::attachment::MAX_IMAGES).map(largest_image);
+            let request = Request::WithImages {
+                prompt: "見て".to_owned(),
+                images: images.collect(),
+            };
+            let connection = api_connection(ProviderKind::Claude);
+            let session = tokio::spawn(run_session(
+                env,
+                connection,
+                "m".to_owned(),
+                request,
+                Vec::new(),
+                None,
+                token,
+            ));
+            // 知らせを受け取ると、起こす予約が消える。
+            let until = std::time::Instant::now() + crate::test_wait::LIMIT;
+            while !scheduled.list(Some("me")).is_empty() {
+                assert!(std::time::Instant::now() < until, "知らせを受け取らない");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            handle.cancel();
+            session.await.unwrap();
+            let history = rx.try_iter().find_map(|event| match event {
+                UiEvent::History(history) => Some(history),
+                _ => None,
+            });
+            assert_eq!(history.unwrap()[0].user_text(), Some("見て"));
+            news_is_left(&background, &scheduled);
+        });
+        drop(release);
+    }
+
+    /// 自分でループを回す Provider に、ツールの結果を返す前に止まる。
+    #[tokio::test]
+    async fn 途中の依頼を待つ間に止まっても_終わったコマンドの知らせを失わない() {
+        let dir = tempfile::tempdir().unwrap();
+        let connection = api_connection(ProviderKind::Claude);
+        for received in [true, false] {
+            let (env, rx, background, scheduled) = env_with_news(dir.path());
+            env.steer_waiting.set(received);
+            let (steers, _steered) = tokio::sync::mpsc::channel(1);
+            let attached = Default::default();
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let to = (&steers, &attached, reply);
+            let result = ToolResult::ok("結果");
+            let returning = return_result(&env, (&connection, "m"), to, result, Cut::News(None));
+            if received {
+                // 画面が途中の依頼を答える前に、作業ごと捨てる。
+                tokio::pin!(returning);
+                assert!(futures_util::poll!(&mut returning).is_pending());
+                assert!(matches!(rx.try_recv(), Ok(UiEvent::Steer(News::Next(_)))));
+            } else {
+                // CLI が先に終わり、結果の受け手がいない。
+                drop(answer);
+                returning.await;
+            }
+            news_is_left(&background, &scheduled);
+        }
+    }
+
+    /// 控えない依頼（アプリが入れた再開の依頼など）で、前に渡らなかった大きな画像の置き方を決めるのを待つ間に止める。
+    #[tokio::test]
+    async fn 控えない依頼が画像の置き方を待つ間に止まっても_終わったコマンドの知らせを失わない() {
+        let dir = tempfile::tempdir().unwrap();
+        use_bedrock(dir.path());
+        // 画像に使える大きさを数えるときに、MCP サーバーの起動の確認で待つ。
+        let config = r#"{"mcpServers": {"s": {"command": "sleep", "args": ["600"]}}}"#;
+        std::fs::write(dir.path().join(".mcp.json"), config).unwrap();
+        let (mut env, _rx, background, scheduled) = env_with_news(dir.path());
+        let store = dir.path().join("post_images");
+        let earlier: Vec<_> = (0..4)
+            .map(|index| {
+                let mut image = largest_image(index);
+                image.data[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+                image
+            })
+            .collect();
+        let item = Undelivered {
+            prompt: "前の依頼".to_owned(),
+            images: crate::post_image::save(&store, "post", &earlier).unwrap(),
+            ..Undelivered::default()
+        };
+        let carried = Carried::load(vec![item], Some(&store));
+        env.handover = Handover::new(env.tx.clone(), carried, None);
+        let notice = background_notice(&env);
+        assert!(
+            scheduled.list(Some("me")).is_empty(),
+            "知らせを受け取っていない"
+        );
+        let connection = api_connection(ProviderKind::Claude);
+        let mut images = Vec::new();
+        {
+            let ask = (&[] as &[Message], "続けて".to_owned());
+            let placing = place_images(&env, (&connection, "m"), ask, &mut images, 0, notice);
+            tokio::pin!(placing);
+            assert!(futures_util::poll!(&mut placing).is_pending());
+        }
+        news_is_left(&background, &scheduled);
+    }
+
+    /// CLI が自分で動かすツールを断ると、受け手は添え書きを読まない。決まりで断ったときも、人が断ったときも同じ。
+    #[tokio::test]
+    async fn cli_の組み込みのツールを断っても_終わったコマンドの知らせを失わない() {
+        let connection = api_connection(ProviderKind::Claude);
+        for by_rule in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut env, rx, background, scheduled) = env_with_news(dir.path());
+            if by_rule {
+                let denied = vec![tools::RUN_COMMAND.to_owned()];
+                env.tools = crate::persona::ToolPolicy::new(None, denied);
+            }
+            // 人への確認が出たら断る。
+            let answering = std::thread::spawn(move || {
+                let mut asked = 0;
+                while let Ok(event) = rx.recv() {
+                    if let UiEvent::Permission(request) = event {
+                        asked += 1;
+                        let _ = request.answer.send(PermissionAnswer::Deny(None));
+                    }
+                }
+                asked
+            });
+            let call = ToolCall {
+                id: "t1".to_owned(),
+                name: tools::RUN_COMMAND.to_owned(),
+                arguments: json!({ "command": "git push --force" }),
+                metadata: None,
+            };
+            let (decided, decision) = tokio::sync::oneshot::channel();
+            let (_finished, wait) = tokio::sync::oneshot::channel();
+            let run = BuiltinRun {
+                also: Vec::new(),
+                own_outputs: None,
+                note_limit: None,
+                judging: Judging::Ours,
+                decided,
+                finished: wait,
+            };
+            let (steers, _steered) = tokio::sync::mpsc::channel(1);
+            let (attached, gate) = (Default::default(), Default::default());
+            // 受け手は、断られたと分かってから添え書きの受け口を捨てる。
+            let (reply, _notes) = tokio::sync::oneshot::channel();
+            let to = (&steers, &attached, reply);
+            let target = (&connection, "m");
+            serve_builtin(&env, "a", &call, run, true, &gate, target, to).await;
+            assert!(decision.await.unwrap().is_err());
+            drop(env);
+            assert_eq!(answering.join().unwrap(), usize::from(!by_rule));
+            news_is_left(&background, &scheduled);
+        }
+    }
+
+    /// CLI がモデルにそのまま渡す長さを超えるなら、知らせは添えずに残す。モデルが読む前に戻した知らせも、始めた作業を覚えている。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn 長すぎて届かない知らせは添えず_戻した知らせは始めた作業の続きになる() {
+        let connection = api_connection(ProviderKind::Claude);
+        let dir = tempfile::tempdir().unwrap();
+        for (length, added) in [(100, true), (10_000, false)] {
+            let (mut env, _rx, background, scheduled) = background_env(dir.path());
+            env.handover = Handover::new(env.tx.clone(), Carried::default(), None);
+            env.work_words.work.id = "w".to_owned();
+            let args = json!({ "command": "echo ok" });
+            run_in_background(&env, "a", &background, "me", &args).await;
+            background.wait_done(&background.jobs("me")[0].id).await;
+            let (steers, _steered) = tokio::sync::mpsc::channel(1);
+            let attached = Default::default();
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let to = (&steers, &attached, reply);
+            let result = ToolResult::ok("診".repeat(length));
+            let cut = Cut::News(Some(10_000));
+            return_result(&env, (&connection, "m"), to, result, cut).await;
+            let content = answer.await.unwrap().content;
+            assert_eq!(content.contains("<tanacode-background>"), added);
+            assert_eq!(scheduled.list(Some("me")).len(), usize::from(!added));
+            // CLI が受け取ったとも、モデルが読んだとも分からないまま、作業が終わる。
+            env.handover.settle_news(NextTalk::Cli { clean: true }, &[]);
+            assert_eq!(scheduled.list(Some("me")).len(), 1);
+            let news = background.take("me");
+            assert_eq!(background.work_of(&news).as_deref(), Some("w"));
+        }
+    }
+
     /// 作業中に終わる裏のコマンドの材料。動いている作業を 1 つ足し（知らせを入れる予約の表もつなぐ）、最初の確認が
     /// 出たら（ツールを動かしている途中）その作業を終わらせて（本物の終わりの道で知らせを入れ）許す答えの手を返す。
-    fn background_finishing_mid_turn(
+    pub(super) fn background_finishing_mid_turn(
         env: &mut AgentEnv,
     ) -> (
         crate::background::Background,
@@ -18095,6 +18682,7 @@ done
             Risk::Command(CommandRisk::OutsidePathArgument),
             Risk::Command(CommandRisk::WholeFolder),
             Risk::Command(CommandRisk::Known(RiskyCommand::Remove)),
+            Risk::Command(CommandRisk::ScriptArgument),
         ] {
             assert!(!cli_judges(risk), "{risk:?}");
         }
@@ -22257,6 +22845,7 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
     /// 前の依頼 `earlier` のある会話で、超過で断られる依頼を動かします。
     async fn overflowing_run(
         earlier: Vec<Message>,
+        full: Full,
         (window, percent): (usize, u8),
         setup: impl FnOnce(&mut AgentEnv),
     ) -> Outcome {
@@ -22265,7 +22854,7 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
             dir.path(),
             Run {
                 connection: Connection {
-                    base_url: Some(overflow_once().await),
+                    base_url: Some(overflow_after(Vec::new(), full).await),
                     context_fixed: Some(window),
                     ..api_connection(ProviderKind::Compatible)
                 },
@@ -22307,7 +22896,7 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
                     calls: Vec::new(),
                 },
             ];
-            let outcome = overflowing_run(earlier, (window, percent), |env| {
+            let outcome = overflowing_run(earlier, Full::Refused, (window, percent), |env| {
                 let retry = crate::compact::AutoRetry::default();
                 retry.failed();
                 retry.failed();
@@ -22363,27 +22952,106 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
                 calls: Vec::new(),
             },
         ];
-        let outcome = overflowing_run(earlier, (200_000, 50), |env| {
-            env.handover = Handover::new(env.tx.clone(), Carried::load(vec![item], None), None);
-        })
-        .await;
-        assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
-        let history = final_history(&outcome);
-        let first = history[0].user_text().unwrap();
-        assert_eq!(first.matches("止めた依頼").count(), 1);
-        assert!(first.ends_with("次の依頼"));
-        assert!(left_over(&outcome).is_empty());
+        for full in [Full::Refused, Full::Midway("context_length_exceeded")] {
+            let outcome = overflowing_run(earlier.clone(), full, (200_000, 50), |env| {
+                env.handover = Handover::new(
+                    env.tx.clone(),
+                    Carried::load(vec![item.clone()], None),
+                    None,
+                );
+            })
+            .await;
+            assert!(matches!(outcome.events.last(), Some(UiEvent::Finished)));
+            let history = final_history(&outcome);
+            let first = history[0].user_text().unwrap();
+            assert_eq!(first.matches("止めた依頼").count(), 1);
+            assert!(first.ends_with("次の依頼"));
+            assert!(left_over(&outcome).is_empty());
+        }
     }
 
-    /// 1 回目の依頼を超過で断り、2 回目からは応答する接続先。
-    async fn overflow_once() -> String {
-        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    /// API の接続でも、ツールの結果に添えた知らせを読む前に超過で会話を作り直したら、もう一度だけ届ける。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn api_の接続でも超過で会話を作り直したら_知らせをもう一度だけ届ける() {
+        let arguments = json!({ "command": "touch -f c.txt" });
+        let call = call_reply("call-1", "run_command", arguments);
+        // 応答の途中の失敗でも、超過でなければ会話に残るので、もう一度は届けない。
+        for (reply, left) in [
+            (Full::Refused, 1),
+            (Full::Midway("context_length_exceeded"), 1),
+            (Full::Midway("server_error"), 0),
+            (Full::Never, 0),
+        ] {
+            let overflows = left == 1;
+            let dir = tempfile::tempdir().unwrap();
+            let (tx, rx) = crate::wake::channel();
+            let mut env = drive_env(dir.path(), tx);
+            env.handover = Handover::new(env.tx.clone(), Carried::default(), None);
+            env.memo = Some((crate::memo::MemoStore::memory(), "me".to_owned()));
+            env.compact = Some(crate::compact::Compaction::new(crate::compact::Config {
+                window: 200_000,
+                auto_percent: 50,
+            }));
+            let (background, scheduled, id, answer) = background_finishing_mid_turn(&mut env);
+            let base_url = overflow_after(vec![call.clone()], reply).await;
+            let run = Run {
+                connection: Connection {
+                    base_url: Some(base_url),
+                    ..api_connection(ProviderKind::Compatible)
+                },
+                model: "example-model",
+                prompt: "作って",
+                history: Vec::new(),
+                provider_session: None,
+                remote: false,
+                images: Vec::new(),
+            };
+            let outcome = drive_env_run(env, rx, run, answer, Cancel::Never).await;
+            let failed = matches!(outcome.events.last(), Some(UiEvent::Failed(_)));
+            assert_eq!(failed, reply == Full::Midway("server_error"));
+            let kept = final_history(&outcome).iter().any(
+                |message| matches!(message, Message::Tool { content, .. } if content.contains(&id)),
+            );
+            assert_eq!(kept, !overflows);
+            assert_eq!(scheduled.list(Some("me")).len(), left);
+            assert_eq!(background.take("me").len(), left);
+        }
+    }
+
+    /// 接続先が、会話を 1 回断る形。
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Full {
+        Never,
+        /// 始めから超過で断る。
+        Refused,
+        /// 答え始めてから、この `code` のエラーを送る。
+        Midway(&'static str),
+    }
+
+    /// `replies` を順に返した後、次の 1 回を `full` の形で断り、その後は応答する接続先。
+    async fn overflow_after(replies: Vec<Vec<Value>>, full: Full) -> String {
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(full != Full::Never));
+        let replies = Arc::new(Mutex::new(replies.into_iter()));
         let router = axum::Router::new().route(
             "/v1/chat/completions",
-            axum::routing::post(move || {
-                let full = first.swap(false, std::sync::atomic::Ordering::SeqCst);
+            // 本文を読み切ってから応答する。読まずに応答すると、大きい依頼は送信の途中で接続が閉じることがある。
+            axum::routing::post(move |_: axum::body::Bytes| {
+                let reply = replies.lock().unwrap().next();
+                let refuses =
+                    reply.is_none() && first.swap(false, std::sync::atomic::Ordering::SeqCst);
                 async move {
-                    if full {
+                    if let Some(events) = reply {
+                        let events: String =
+                            events.iter().map(|event| format!("data: {event}\n\n")).collect();
+                        return (axum::http::StatusCode::OK, format!("{events}data: [DONE]\n\n"));
+                    }
+                    if let (true, Full::Midway(code)) = (refuses, full) {
+                        let start = json!({ "choices": [{ "delta": { "content": "途中" } }] });
+                        let error = json!({ "error": { "message": "x", "code": code } });
+                        let events = format!("data: {start}\n\ndata: {error}\n\n");
+                        return (axum::http::StatusCode::OK, events);
+                    }
+                    if refuses {
                         let error = json!({ "error": { "message": "x", "code": "context_length_exceeded" } });
                         return (axum::http::StatusCode::BAD_REQUEST, error.to_string());
                     }

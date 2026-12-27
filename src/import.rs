@@ -1,14 +1,15 @@
 //! 既存の会話の取り込みの窓の状態と、画面から離せる決め。
 //!
 //! 会話ログの読み方は Provider の側（`provider::ConversationSource`）にあり、ここは窓の状態（どの接続・どのチャンネル・
-//! 何を選んでいるか）と、候補の絞り込み・もう取り込んだかの判定だけを持ちます。窓を描くのとエージェントを作るのは
-//! `app.rs`（`import_dialog`・`finish_imports`）です。読むのはどれも裏の糸で、結果は `ImportEvent` で届きます。
+//! 何を選んでいるか）と、候補の絞り込み・もう取り込んだかの判定だけを持ちます。ダイアログを描くのは `app.rs`（`import_dialog`）、
+//! エージェントを作るのは `core/imports.rs`（`finish_imports`）です。読むのはどれも裏の糸で、結果は `ImportEvent` で届きます。
 
+use crate::core::ShownSpot;
 use crate::provider::{FoundConversation, ImportError, ImportedConversation};
 use std::collections::HashSet;
 
 /// 取り込みの窓の状態。
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ImportDialog {
     /// 探す Claude の接続の ID。
     pub connection: String,
@@ -30,18 +31,10 @@ pub(crate) struct ImportDialog {
 }
 
 impl ImportDialog {
-    /// 絞り込みの語に合う候補（題か作業フォルダに、大文字と小文字を区別せずに含む物）。
+    /// 絞り込みの語に合う候補。
     pub(crate) fn shown(&self) -> Vec<&FoundConversation> {
-        let query = self.query.trim().to_lowercase();
-        self.found
-            .iter()
-            .flatten()
-            .filter(|found| {
-                query.is_empty()
-                    || found.title.to_lowercase().contains(&query)
-                    || found.cwd.to_string_lossy().to_lowercase().contains(&query)
-            })
-            .collect()
+        let found = self.found.as_deref().unwrap_or_default();
+        matching(found, &self.query).collect()
     }
 
     /// 選んでいる候補（絞り込みで隠れていれば `None`。見えない物は取り込まない）。
@@ -61,6 +54,44 @@ impl ImportDialog {
     }
 }
 
+/// ダイアログの入力。文字の入力が遅れないよう、画面が持ちます。
+pub(crate) struct ImportInput {
+    /// 入力した相手のダイアログ（`ImportDialog::generation`）。
+    pub generation: u64,
+    pub channel: String,
+    pub query: String,
+    /// 選んでいる候補の会話 ID。
+    pub selected: Option<String>,
+    /// 選び直したときに出ていた、もう出さない失敗の理由。後から届いた理由は出す。
+    pub hidden_error: Option<String>,
+}
+
+impl ImportInput {
+    /// 開いたか、接続を替えたダイアログの入力。接続を替えただけなら、絞り込みの語は残します。
+    pub(crate) fn of(dialog: &ImportDialog, previous: Option<Self>) -> Self {
+        Self {
+            generation: dialog.generation,
+            channel: dialog.channel.clone(),
+            query: previous.map_or_else(|| dialog.query.clone(), |input| input.query),
+            selected: dialog.selected.clone(),
+            hidden_error: None,
+        }
+    }
+}
+
+/// 絞り込みの語に合う候補（題か作業フォルダに、大文字と小文字を区別せずに含む物）。
+pub(crate) fn matching<'a>(
+    found: &'a [FoundConversation],
+    query: &str,
+) -> impl Iterator<Item = &'a FoundConversation> {
+    let query = query.trim().to_lowercase();
+    found.iter().filter(move |found| {
+        query.is_empty()
+            || found.title.to_lowercase().contains(&query)
+            || found.cwd.to_string_lossy().to_lowercase().contains(&query)
+    })
+}
+
 /// 裏の糸から届く結果。
 #[derive(Debug)]
 pub(crate) enum ImportEvent {
@@ -76,6 +107,8 @@ pub(crate) enum ImportEvent {
         connection: String,
         channel: String,
         found: FoundConversation,
+        /// 「取り込む」を押したときに見ていた場所。移っていたら、作った会話を開かない。スマホで始めたなら `None`。
+        from: Option<Box<ShownSpot>>,
         /// 写した会話は大きいので、箱に入れて送る（ほかの結果と大きさをそろえる）。
         result: Box<Result<ImportedConversation, ImportError>>,
     },

@@ -494,7 +494,8 @@ impl<U: Clone> Toasts<U> {
         taken
     }
 
-    /// 取り消しできる操作のうち、まだ消えていないもの（消すまでの間、画面から隠すのに使う）。
+    /// 取り消しできる操作のうち、まだ消えていないもの（テストで確かめる）。
+    #[cfg(test)]
     pub(crate) fn pending(&self) -> impl Iterator<Item = &U> {
         self.items.iter().filter_map(|toast| toast.undo.as_ref())
     }

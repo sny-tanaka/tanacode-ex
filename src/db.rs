@@ -632,7 +632,7 @@ impl Orphan {
     pub(crate) fn path_in(&self, data_dir: &Path) -> PathBuf {
         match self {
             Self::PostImage(name) => crate::post_image::dir_in(data_dir).join(name),
-            Self::Avatar(name) => crate::avatar::dir_in(data_dir).join(name),
+            Self::Avatar(name) => crate::image_dirs::avatars(data_dir).join(name),
         }
     }
 }

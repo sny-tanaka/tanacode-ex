@@ -71,15 +71,19 @@ pub(crate) fn check(command: &str, around: &Surroundings) -> Checked {
     checker.finish()
 }
 
-/// 動くフォルダの分からない文（ターミナルに打つ文）に取り消せない操作があるか。
-pub(crate) fn irreversible_in(command: &str, around: &Surroundings) -> Option<Irreversible> {
+/// 動くフォルダの分からない文（ターミナルに打つ文）に、取り消せない操作か、そうかもしれないスクリプトの引数があるか。
+/// ほかの理由は返さない（ターミナルの操作として判定に回るため）。
+pub(crate) fn irreversible_in(command: &str, around: &Surroundings) -> Option<Outcome> {
     let mut checker = Checker::new(around);
     let mut state = State {
         vars: BTreeMap::new(),
         cwds: None,
     };
     checker.text(&mut state, command, &Stream::default());
-    checker.human
+    match checker.finish().outcome {
+        found @ (Outcome::Human(_) | Outcome::Judge(CommandRisk::ScriptArgument)) => Some(found),
+        Outcome::Judge(_) | Outcome::Safe => None,
+    }
 }
 
 /// 値の分からない所に置く文字。コマンドの文には来ない（`shell_script` が制御文字を断る）。
@@ -270,6 +274,87 @@ enum Role {
     Delete,
 }
 
+/// 1 つのコマンドの、引数の並びの組み合わせ。
+///
+/// 語を足すたびに並びを作り直すと語の数の 2 乗の時間がかかるので、選び方が 1 通りの語はその場で後ろに足します。
+/// 時間の上限はここでは確かめません。途中でやめると後ろの語の秘密の変数を見落とすためです。
+struct Combinations {
+    lists: Vec<Vec<String>>,
+    /// 組み合わせの数。多すぎる並びを `lists` から捨てた後も数え続ける。
+    count: usize,
+    /// いちばん長い並びの語の数。
+    longest: usize,
+    /// 並びに書いた語の数（テストで調べた量を確かめる）。
+    #[cfg(test)]
+    copied: usize,
+}
+
+impl Combinations {
+    fn new(lists: Vec<Vec<String>>) -> Self {
+        let mut new = Self {
+            count: lists.len(),
+            longest: lists.iter().map(Vec::len).max().unwrap_or_default(),
+            #[cfg(test)]
+            copied: lists.iter().map(Vec::len).sum(),
+            lists,
+        };
+        new.trim();
+        new
+    }
+
+    /// 語が多すぎれば最初の並びだけを調べる。残りは作り続けない。
+    fn trim(&mut self) {
+        if self.too_many() {
+            self.lists.truncate(1);
+        }
+    }
+
+    /// 次の語の取りうる値を後ろに足す。組み合わせが多すぎれば、分からない値 1 つにする。
+    fn push(&mut self, values: Vec<Vec<String>>) {
+        if self.count * values.len() > MAX_COMBINATIONS {
+            for list in &mut self.lists {
+                list.push(UNKNOWN.to_string());
+                #[cfg(test)]
+                {
+                    self.copied += 1;
+                }
+            }
+            self.longest += 1;
+        } else {
+            self.count *= values.len();
+            self.longest += values.iter().map(Vec::len).max().unwrap_or_default();
+            if let [only] = values.as_slice() {
+                for list in &mut self.lists {
+                    list.extend_from_slice(only);
+                    #[cfg(test)]
+                    {
+                        self.copied += only.len();
+                    }
+                }
+            } else {
+                self.lists = self
+                    .lists
+                    .iter()
+                    .flat_map(|head| {
+                        values
+                            .iter()
+                            .map(move |tail| head.iter().chain(tail).cloned().collect())
+                    })
+                    .collect();
+                #[cfg(test)]
+                {
+                    self.copied += self.lists.iter().map(Vec::len).sum::<usize>();
+                }
+            }
+        }
+        self.trim();
+    }
+
+    fn too_many(&self) -> bool {
+        self.count * self.longest > MAX_WORDS
+    }
+}
+
 struct Checker<'a> {
     around: &'a Surroundings,
     documents: Vec<Word>,
@@ -378,7 +463,11 @@ impl<'a> Checker<'a> {
         self.parts > MAX_PARTS || self.paths > MAX_PATHS || self.started.elapsed() > MAX_TIME
     }
 
-    fn finish(self) -> Checked {
+    fn finish(mut self) -> Checked {
+        // 上限で抜ける所や、中の文だけが上限に達した所が、理由を残していないことがある。調べ残しを安全としない。
+        if self.is_over() {
+            self.unreadable();
+        }
         let outcome = match (self.human, self.judge) {
             (Some(kind), _) => Outcome::Human(kind),
             (None, Some(risk)) => Outcome::Judge(risk),
@@ -396,12 +485,13 @@ impl<'a> Checker<'a> {
         self.human.get_or_insert(kind);
     }
 
-    /// 判定に回す。判定できなかったときの扱いが重い理由を優先して残す。
+    /// 判定に回す。判定できなかったときの扱いが重い理由を優先して残す。`ScriptArgument` はほかの理由より優先する。
+    /// 別の理由で上書きすると、CLI の分類器だけで決まることがある（`runtime::cli_judges`）。
     fn ask_judge(&mut self, risk: CommandRisk) {
-        if self
-            .judge
-            .is_none_or(|known| known.unjudged() < risk.unjudged())
-        {
+        if self.judge.is_none_or(|known| {
+            known != CommandRisk::ScriptArgument
+                && (risk == CommandRisk::ScriptArgument || known.unjudged() < risk.unjudged())
+        }) {
             self.judge = Some(risk);
         }
         // 中身で働きが決まる物は、同じ文だけを許す。
@@ -411,6 +501,7 @@ impl<'a> Checker<'a> {
                 | CommandRisk::LocalCode
                 | CommandRisk::Downloaded
                 | CommandRisk::AllVariables
+                | CommandRisk::ScriptArgument
         );
         if self.kind.is_empty() {
             self.exact_only = true;
@@ -1008,8 +1099,9 @@ impl<'a> Checker<'a> {
         };
         self.secret_used = false;
         self.file_embedded = false;
-        let mut combinations = self.word(state, first);
+        let mut combinations = Combinations::new(self.word(state, first));
         let reads = combinations
+            .lists
             .first()
             .and_then(|list| list.first())
             .is_some_and(|name| name == "read");
@@ -1027,27 +1119,12 @@ impl<'a> Checker<'a> {
             }
         }
         for word in others {
-            let lists = self.word(state, word);
-            if combinations.len() * lists.len() > MAX_COMBINATIONS {
-                for list in &mut combinations {
-                    list.push(UNKNOWN.to_string());
-                }
-                continue;
-            }
-            combinations = combinations
-                .iter()
-                .flat_map(|head| {
-                    lists
-                        .iter()
-                        .map(move |tail| head.iter().chain(tail).cloned().collect())
-                })
-                .collect();
+            combinations.push(self.word(state, word));
         }
-        let longest = combinations.iter().map(Vec::len).max().unwrap_or_default();
-        if combinations.len() * longest > MAX_WORDS {
+        if combinations.too_many() {
             self.unreadable();
-            combinations.truncate(1);
         }
+        let combinations = combinations.lists;
         let secret = self.secret_used;
         // `export X=$KEY` のように、組み込みのコマンドで決める変数。
         for words in &combinations {
@@ -1257,38 +1334,7 @@ impl<'a> Checker<'a> {
             "--dry-run=client",
             "--dry-run=server",
         ];
-        let words = tables::Words::of(name, args);
-        // `kubectl rollout status` は様子を見るだけ。
-        let looks = name == "kubectl"
-            && (words.has(&["rollout", "status"]) || words.has(&["rollout", "history"]));
-        let hit = tables::IRREVERSIBLE
-            .iter()
-            .find(|(program, sub, _)| *program == name && (sub.is_empty() || words.has(sub)))
-            .map(|(_, _, kind)| *kind)
-            .or_else(|| tables::deletes_cloud(name, &words).then_some(Irreversible::DeleteData))
-            .or_else(|| {
-                // `docker buildx build --push`。
-                (["docker", "podman", "nerdctl", "buildah"].contains(&name)
-                    && args
-                        .iter()
-                        .any(|arg| arg == "--push" || arg == "--push=true"))
-                .then_some(Irreversible::Publish)
-            })
-            .or_else(|| {
-                (name == "fastlane" && !tables::harmless_lane(&words))
-                    .then_some(Irreversible::Deploy)
-            })
-            .or_else(|| {
-                (name == "aws" && tables::sends_to_s3(&words)).then_some(Irreversible::SendFile)
-            })
-            .or_else(|| {
-                // 引数なしの `vercel` は反映する。
-                (name == "vercel"
-                    && (words.sure().is_empty() || args.iter().any(|arg| arg == "--prod")))
-                .then_some(Irreversible::Deploy)
-            })
-            .filter(|_| !looks);
-        let Some(kind) = hit else {
+        let Some(kind) = tables::irreversible_kind(name, args) else {
             return;
         };
         let rehearses = args.iter().any(|arg| REHEARSALS.contains(&arg.as_str()));
@@ -1343,6 +1389,10 @@ impl<'a> Checker<'a> {
             };
             if let Some(kind) = inner.human.filter(reaches) {
                 self.ask_human(kind);
+            }
+            // 外側のコマンドが安全でも、中のスクリプトの引数は判定に回す。
+            if inner.judge == Some(CommandRisk::ScriptArgument) {
+                self.ask_judge(CommandRisk::ScriptArgument);
             }
             // コンテナの名前がコマンドの名前と同じこともあるので、後ろも見る。
             if contained {

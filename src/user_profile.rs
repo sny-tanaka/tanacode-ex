@@ -163,37 +163,6 @@ pub(super) fn suggested_name() -> Option<String> {
 }
 
 impl TanacodeApp {
-    /// 自分の名前として使えるか確かめ、そろえた名前（前後の空白と頭の `@` を除き、空なら既定の名前）を返します。
-    /// どのチャンネルのエージェント（アーカイブしたものも含む）とも、大文字と小文字・全角と半角の違いを除いて重ならない
-    /// ようにします（`channel::same_name`。今の名前のままなら確かめない）。メンションの相手は
-    /// 投稿するときに名前から決めるので、同じ名前だと、どちらに宛てたのか決められないためです。
-    pub(super) fn check_user_name(&self, name: &str) -> Result<String, String> {
-        let name = name.trim().trim_start_matches('@');
-        let name = if name.is_empty() {
-            settings::DEFAULT_USER_NAME
-        } else {
-            name
-        };
-        if name == self.user_name() {
-            return Ok(name.to_owned());
-        }
-        if !channel::valid_name(name) {
-            return Err(self.l.t("name_invalid"));
-        }
-        let taken = self
-            .agents
-            .iter()
-            .any(|agent| channel::same_name(&agent.name, name))
-            || self
-                .archived_agents
-                .values()
-                .any(|agent| !agent.departed && channel::same_name(&agent.name, name));
-        if taken {
-            return Err(self.l.t("name_taken_by_agent").replace("{name}", name));
-        }
-        Ok(name.to_owned())
-    }
-
     /// アイコンと名前の欄。自分のときは、使えない名前の理由も出します。欄の下の説明と投稿の見本は `notes` で選びます。
     pub(super) fn profile_fields(
         &self,
@@ -202,17 +171,18 @@ impl TanacodeApp {
         draft: &mut String,
         notes: ProfileNotes<'_>,
     ) -> ProfileInput {
+        let public = self.snapshot();
         let mut input = ProfileInput::default();
-        let (current, _) = self.avatar_of(member);
-        widgets::form_label(ui, &self.l.t("profile_icon"), None);
+        let (current, _) = public.avatar_of(member);
+        widgets::form_label(ui, &self.public.l.t("profile_icon"), None);
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(tokens::AV_64), Sense::hover());
             self.paint_avatar(ui, rect, member);
             ui.vertical(|ui| {
-                if icon_text_button(ui, Icon::Folder, &self.l.t("avatar_import")).clicked() {
+                if icon_text_button(ui, Icon::Folder, &self.public.l.t("avatar_import")).clicked() {
                     input.import = true;
                 }
-                if icon_text_button(ui, Icon::Undo, &self.l.t("avatar_reset")).clicked() {
+                if icon_text_button(ui, Icon::Undo, &self.public.l.t("avatar_reset")).clicked() {
                     input.avatar = Some(None);
                 }
             });
@@ -223,9 +193,11 @@ impl TanacodeApp {
             input.avatar = Some(Some(picked));
         }
         ui.add_space(tokens::SP_12);
-        widgets::form_label(ui, &self.l.t("profile_name"), None);
+        widgets::form_label(ui, &self.public.l.t("profile_name"), None);
         let is_user = *member == Member::User;
-        let error = is_user.then(|| self.check_user_name(draft).err()).flatten();
+        let error = is_user
+            .then(|| public.check_user_name(draft).err())
+            .flatten();
         let width = ui.available_width();
         let mut field = TextField::single(draft)
             .id_salt("profile_name")
@@ -244,17 +216,18 @@ impl TanacodeApp {
             None if is_user => widgets::form_help(
                 ui,
                 &self
+                    .public
                     .l
                     .t("profile_name_note_user")
                     .replace("{name}", settings::DEFAULT_USER_NAME),
             ),
-            None => widgets::form_help(ui, &self.l.t("profile_name_note")),
+            None => widgets::form_help(ui, &self.public.l.t("profile_name_note")),
         }
         if let ProfileNotes::Settings(saved_when) = notes {
             widgets::form_help(ui, saved_when);
         }
         if is_user && notes != ProfileNotes::Welcome {
-            widgets::form_label(ui, &self.l.t("profile_preview"), None);
+            widgets::form_label(ui, &self.public.l.t("profile_preview"), None);
             self.profile_preview(ui, draft);
         }
         input
@@ -268,7 +241,7 @@ impl TanacodeApp {
         shape: avatar::Shape,
         current: Option<&Avatar>,
     ) -> Option<Avatar> {
-        let label = self.l.t("avatar_template");
+        let label = self.public.l.t("avatar_template");
         widgets::grid_picker(
             ui,
             id_salt,
@@ -296,40 +269,35 @@ impl TanacodeApp {
     /// 決まる別の顔になるので、窓の見本と同じ顔を選んだように見せないため）。
     pub(super) fn template_icon_field(&self, ui: &mut Ui, icon: &mut Option<String>) -> bool {
         let current = icon.as_deref().and_then(Avatar::from_id);
-        widgets::form_label(ui, &self.l.t("profile_icon"), None);
+        widgets::form_label(ui, &self.public.l.t("profile_icon"), None);
         let shape = avatar::Shape::Square;
         if let Some(picked) = self.avatar_grid(ui, "template_avatars", shape, current.as_ref()) {
             *icon = Some(picked.id());
         }
         let mut import = false;
         ui.horizontal(|ui| {
-            import = icon_text_button(ui, Icon::Folder, &self.l.t("avatar_import")).clicked();
+            import =
+                icon_text_button(ui, Icon::Folder, &self.public.l.t("avatar_import")).clicked();
             // 選んでいなければ、戻す物が無い。
             let reset = ui
                 .add_enabled_ui(current.is_some(), |ui| {
-                    icon_text_button(ui, Icon::Undo, &self.l.t("avatar_reset"))
+                    icon_text_button(ui, Icon::Undo, &self.public.l.t("avatar_reset"))
                 })
                 .inner;
             if reset.clicked() {
                 *icon = None;
             }
         });
-        widgets::form_help(ui, &self.l.t("template_icon_note"));
+        widgets::form_help(ui, &self.public.l.t("template_icon_note"));
         import
-    }
-
-    /// アイコンにする画像のファイルを選んでもらいます。
-    pub(super) fn pick_avatar_file(&self) -> Option<PathBuf> {
-        rfd::FileDialog::new()
-            .add_filter(self.l.t("avatar_images"), &avatar::EXTENSIONS)
-            .pick_file()
     }
 
     /// 自分の投稿の見え方の見本（投稿の行と同じ、アバター 36・名前・時刻・本文）。使えない名前の間は、今の名前で出します。
     fn profile_preview(&self, ui: &mut Ui, draft: &str) {
-        let name = self
+        let public = self.snapshot();
+        let name = public
             .check_user_name(draft)
-            .unwrap_or_else(|_| self.user_name().to_owned());
+            .unwrap_or_else(|_| public.user_name().to_owned());
         let label = |role: TextRole, text: String, color| {
             egui::Label::new(RichText::new(text).font(role.font()).color(color)).selectable(false)
         };
@@ -363,7 +331,7 @@ impl TanacodeApp {
                         });
                         ui.add(wrapped(
                             TextRole::Chat,
-                            self.l.t("profile_preview_body"),
+                            self.public.l.t("profile_preview_body"),
                             theme::TEXT_PRIMARY,
                         ));
                     });
@@ -371,15 +339,18 @@ impl TanacodeApp {
             });
     }
 
-    /// 欄で選んだアイコンを保存します（選んだらすぐ）。
-    pub(super) fn apply_profile_avatar(&mut self, member: &Member, input: &ProfileInput) {
+    /// 欄で選んだアイコンを保存します（選んだらすぐ）。画像のファイルは、欄のある `form` に結び付けて選びます。
+    pub(super) fn apply_profile_avatar(
+        &mut self,
+        member: &Member,
+        input: &ProfileInput,
+        form: picker::Form,
+    ) {
         if let Some(avatar) = input.avatar.clone() {
             self.set_avatar(member, avatar);
         }
-        if input.import
-            && let Some(path) = self.pick_avatar_file()
-        {
-            self.import_avatar(member, &path);
+        if input.import {
+            self.pick_field(form);
         }
     }
 
@@ -395,7 +366,7 @@ impl TanacodeApp {
             ..ProfileStepAction::default()
         };
         ui.add_space(tokens::SP_8);
-        let ready = self.check_user_name(&step.draft).is_ok();
+        let ready = self.snapshot().check_user_name(&step.draft).is_ok();
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), tokens::CTL_MD),
             Layout::right_to_left(Align::Center),
@@ -405,7 +376,7 @@ impl TanacodeApp {
                         text_button(
                             ui,
                             Icon::Check,
-                            &self.l.t("welcome_profile_decide"),
+                            &self.public.l.t("welcome_profile_decide"),
                             ButtonTone::Primary,
                         )
                     })
@@ -414,7 +385,7 @@ impl TanacodeApp {
                 action.skip = text_button(
                     ui,
                     Icon::ArrowRight,
-                    &self.l.t("welcome_profile_skip"),
+                    &self.public.l.t("welcome_profile_skip"),
                     ButtonTone::Quiet,
                 )
                 .clicked();
@@ -425,7 +396,7 @@ impl TanacodeApp {
     }
 
     pub(super) fn apply_profile_step(&mut self, action: &ProfileStepAction) {
-        self.apply_profile_avatar(&Member::User, &action.input);
+        self.apply_profile_avatar(&Member::User, &action.input, picker::Form::ProfileStep);
         if action.decide {
             self.decide_profile_step();
         }
@@ -433,9 +404,10 @@ impl TanacodeApp {
             self.profile_step.close();
         }
         if action.reopen {
-            self.profile_step.draft = self.user_name().to_owned();
+            self.profile_step.draft = self.snapshot().user_name().to_owned();
             self.profile_step.suggested = self.profile_step.draft.clone();
             self.profile_step.open = true;
+            self.picker.opened(picker::Form::ProfileStep);
         }
     }
 
@@ -458,29 +430,42 @@ impl TanacodeApp {
 
     /// 設定の「プロフィール」。アイコンは選んだら、名前は欄を離れたら保存します。
     pub(super) fn profile_page(&mut self, ui: &mut Ui) {
-        let mut draft = self
-            .settings_profile
-            .take()
-            .unwrap_or_else(|| self.user_name().to_owned());
+        let public = self.snapshot();
+        let mut draft = match self.settings_profile.take() {
+            Some(draft) => draft,
+            None => {
+                self.picker.opened(picker::Form::ProfilePage);
+                public.user_name().to_owned()
+            }
+        };
         ui.add_space(tokens::SP_4);
-        section_title(ui, self.l.t("profile_title"));
-        let saved_when = self.l.t("profile_saved_when");
+        section_title(ui, self.public.l.t("profile_title"));
+        let saved_when = self.public.l.t("profile_saved_when");
         let input = self.profile_fields(
             ui,
             &Member::User,
             &mut draft,
             ProfileNotes::Settings(&saved_when),
         );
-        self.apply_profile_avatar(&Member::User, &input);
+        self.apply_profile_avatar(&Member::User, &input, picker::Form::ProfilePage);
         if input.escaped {
             // 打ちかけだけを捨てる。同じ Esc で窓まで閉じないよう、ここで使い切る。
-            draft = self.user_name().to_owned();
+            draft = public.user_name().to_owned();
             ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         }
         // 使えない名前は、欄の下に理由を出したまま残す（毎フレームのトーストにしない）。
-        if !input.focused && draft != self.user_name() && self.check_user_name(&draft).is_ok() {
-            self.rename_user(&draft);
-            draft = self.user_name().to_owned();
+        if !input.focused
+            && draft != public.user_name()
+            // 結果が届くまでは前の名前が見えているので、重ねて頼まない。
+            && !self.saves.waits(SaveForm::ProfilePage)
+            && let Ok(name) = public.check_user_name(&draft)
+        {
+            let ticket = self.saves.begin(SaveForm::ProfilePage);
+            self.request(Command::Settings(SettingsCommand::RenameUser {
+                ticket: Some(ticket),
+                name: name.clone(),
+            }));
+            draft = name;
         }
         self.settings_profile = Some(draft);
     }
@@ -497,7 +482,7 @@ impl TanacodeApp {
     /// ので保存しない）。
     pub(super) fn save_profile_on_exit(&mut self) {
         if let Some(draft) = self.settings_profile.take()
-            && self.check_user_name(&draft).is_ok()
+            && self.snapshot().check_user_name(&draft).is_ok()
         {
             self.rename_user(&draft);
         }

@@ -58,8 +58,11 @@ const CLOSE_TOO_BIG: u16 = 1009;
 /// つないでから券を示すまでの時間。
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// スマホが開いたチャンネルやスレッドが Mac の写しに入るのを待つ時間の上限。ふつうは次のフレームで入る。
-/// Mac の画面が止まっていても、伝文を受け取れないままにしないための上限（決めた値）。
+/// Mac の画面が止まっていても、伝文を扱えないままにしないための上限（決めた値）。
 const PLACE_WAIT: Duration = Duration::from_secs(3);
+
+/// `PLACE_WAIT` の間に受け取って、あとで扱うために取っておく伝文の数の上限（決めた値。超えたら、扱えるようになるまで受け取らない）。
+const MAX_HELD: usize = 64;
 
 /// セッションが生きているかを確かめる間隔。
 const ALIVE_CHECK: Duration = Duration::from_secs(10);
@@ -95,7 +98,8 @@ const APP_CSS: &str = include_str!("../assets/remote/app.css");
 const APP_SERVICE_WORKER: &str = include_str!("../assets/remote/sw.js");
 
 /// スマホの画面の文言の鍵（ロケールの `remote_app_` の後ろ）。画面のスクリプトでも同じ名前で引く。
-const APP_MESSAGE_KEYS: [&str; 281] = [
+const APP_MESSAGE_KEYS: [&str; 287] = [
+    "loading",
     "logout_offline",
     "working_now",
     "terminal_new",
@@ -238,6 +242,7 @@ const APP_MESSAGE_KEYS: [&str; 281] = [
     "placeholder",
     "busy",
     "waiting",
+    "background",
     "unread",
     "connecting",
     "disconnected",
@@ -351,6 +356,10 @@ const APP_MESSAGE_KEYS: [&str; 281] = [
     "me_picture_failed",
     "me_stamp_add",
     "me_stamp_confirm",
+    "usage_title",
+    "usage_lead",
+    "usage_used",
+    "usage_empty",
     "memo_section",
     "memo_context_more",
     "memo_remove_list_confirm",
@@ -456,7 +465,7 @@ const APP_ICONS: [(&str, Icon); 65] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 305] = [
+const APP_SHARED_KEYS: [&str; 304] = [
     "image_viewer_title",
     "image_previous",
     "image_next",
@@ -653,7 +662,6 @@ const APP_SHARED_KEYS: [&str; 305] = [
     "profile_name",
     "profile_name_note_user",
     "avatar_reset",
-    "usage_resume_section",
     "stamps_title",
     "stamps_note",
     "stamp_image",
@@ -848,9 +856,11 @@ struct Shared {
     icon: Vec<u8>,
     /// ホーム画面のアイコン。
     home_icon: Vec<u8>,
+    /// 「チャンネル」画面の見出しのロゴ。
+    logo: Vec<u8>,
     link: Link,
     /// 承認を待つ頼みが届いたときなどに、Mac の画面を描き直す。
-    repaint: Option<eframe::egui::Context>,
+    repaint: Option<crate::wake::Repaint>,
     /// スマホからの git の操作を断るときの文（Mac のソース管理と同じロケールの文）。
     git_texts: crate::remote_git::Texts,
     /// 作業フォルダごとに、書く git の操作を 1 つずつ動かすための鍵。
@@ -871,7 +881,7 @@ pub(crate) fn start(
     port: u16,
     link: Link,
     messages: impl Fn(&str) -> String,
-    repaint: Option<eframe::egui::Context>,
+    repaint: Option<crate::wake::Repaint>,
 ) -> RemoteServer {
     let status = Arc::new(Mutex::new(ServerStatus::Starting));
     let watchers = Watchers::default();
@@ -883,8 +893,8 @@ pub(crate) fn start(
             if let Ok(mut status) = shared_status.lock() {
                 *status = value;
             }
-            if let Some(ctx) = &repaint {
-                ctx.request_repaint();
+            if let Some(repaint) = &repaint {
+                repaint.request_repaint();
             }
         };
         let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
@@ -964,8 +974,9 @@ struct Clock {
 #[cfg(test)]
 struct ManualClock {
     now: std::time::Instant,
-    /// 応答があったと数えた回数。
+    /// 応答があったと数えた回数と、最後に数えた時刻。
     marks: usize,
+    marked: std::time::Instant,
 }
 
 impl Clock {
@@ -983,6 +994,7 @@ impl Clock {
         if let Some(manual) = &self.manual {
             let mut manual = manual.lock().unwrap();
             manual.marks += 1;
+            manual.marked = manual.now;
             return manual.now;
         }
         self.now()
@@ -1062,7 +1074,7 @@ fn router_with(
     rp: RelyingParty,
     link: Link,
     messages: &dyn Fn(&str) -> String,
-    repaint: Option<eframe::egui::Context>,
+    repaint: Option<crate::wake::Repaint>,
     watchers: Watchers,
 ) -> Router {
     let host = rp
@@ -1084,6 +1096,7 @@ fn router_with(
         app_csp,
         icon: icon_png(),
         home_icon: home_icon_png(),
+        logo: logo_png(),
         mirrors: Arc::new(crate::remote_browser::Registry::new(link.mirrored.clone())),
         link,
         repaint,
@@ -1109,6 +1122,7 @@ fn router_with(
         .route("/manifest.webmanifest", get(page_manifest))
         .route("/icon.png", get(page_icon))
         .route(HOME_ICON_PATH, get(page_home_icon))
+        .route(LOGO_PATH, get(page_logo))
         .route(FONT_PATH, get(page_font))
         .route(BOLD_FONT_PATH, get(page_bold_font))
         .route("/app", get(app_page))
@@ -1265,7 +1279,11 @@ async fn page_bold_font() -> Response {
 }
 
 fn font(bytes: &'static [u8], content_type: &'static str) -> Response {
-    let mut response = file(bytes, content_type);
+    keep_long(file(bytes, content_type))
+}
+
+/// スマホに長く覚えさせる（中身を替えるときは、パスの番号も変える）。
+fn keep_long(mut response: Response) -> Response {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=31536000, immutable"),
@@ -1275,6 +1293,11 @@ fn font(bytes: &'static [u8], content_type: &'static str) -> Response {
 
 async fn page_home_icon(State(shared): State<Arc<Shared>>) -> Response {
     file(shared.home_icon.clone(), "image/png")
+}
+
+/// 開くたびに取り直すと見出しが遅れて出るので、書体と同じく長く覚えさせる。
+async fn page_logo(State(shared): State<Arc<Shared>>) -> Response {
+    keep_long(file(shared.logo.clone(), "image/png"))
 }
 
 /// ログインしたあとの画面。セッションが無ければ、ログインの画面へ戻す。
@@ -1417,7 +1440,7 @@ async fn ws_upgrade(
             json!({ "error": "too many clients" }),
         );
     }
-    let guard = ClientGuard(clients);
+    let guard = ClientGuard(shared.clone());
     // つながった数が増えたので、画面を起こして一覧と会話を作らせる（画面は見回りで待たない）。
     repaint(&shared);
     upgrade
@@ -1448,7 +1471,7 @@ static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 /// 接続が見ている会話の控え。接続が終わったら消す。
 struct ViewingGuard {
     viewing: crate::remote_app::Viewing,
-    commands: std::sync::mpsc::Sender<Command>,
+    commands: crate::remote_app::Commands,
     connection: u64,
     heard: Heard,
 }
@@ -1740,11 +1763,16 @@ fn quiet(viewing: &ViewingGuard, pulse: &Pulse, moved: std::time::Instant) -> Du
 }
 
 /// つないでいる数を、接続が終わったら戻す。
-struct ClientGuard(Arc<std::sync::atomic::AtomicUsize>);
+struct ClientGuard(Arc<Shared>);
 
 impl Drop for ClientGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let link = &self.0.link;
+        if link.clients.fetch_sub(1, Ordering::SeqCst) == 1 {
+            link.stall.disconnected();
+            // 先に作っておいた一覧を捨てさせる。
+            repaint(&self.0);
+        }
     }
 }
 
@@ -1755,6 +1783,26 @@ async fn close(socket: &mut WebSocket, code: u16) {
             reason: "".into(),
         })))
         .await;
+}
+
+/// 次に扱う伝文。
+enum Incoming {
+    /// 開いた場所が写しに入るのを待つ間に受け取っておいた物と、届いた時刻。
+    Held(Value, std::time::Instant),
+    /// 今届いた物。
+    Received(Option<Result<Message, axum::Error>>),
+}
+
+/// 取っておいた伝文 `held` があれば先に返し、無ければ届くのを待つ。`place_missing` の間は `held` を扱わない。
+async fn next_message(
+    socket: &mut WebSocket,
+    held: &mut std::collections::VecDeque<(Value, std::time::Instant)>,
+    place_missing: bool,
+) -> Incoming {
+    if !place_missing && let Some((message, at)) = held.pop_front() {
+        return Incoming::Held(message, at);
+    }
+    Incoming::Received(socket.recv().await)
 }
 
 /// 1 つのスマホの画面とのやりとり。最初の伝文で券を示させ、あとは一覧と開いている会話を出し、頼みを Mac の画面へ渡す。
@@ -1797,6 +1845,9 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
     };
     let mut snapshot = shared.link.snapshot.clone();
     let mut opened: Option<String> = None;
+    // スマホが頼んだ件数と、開いてから中身を送り始めるまでの計測（種類と、開いた伝文が届いた時刻）
+    let mut opened_depth = 0;
+    let mut opening: Option<(crate::stall::Wait, std::time::Instant)> = None;
     let mut sent_list: Option<Arc<str>> = None;
     // 送った自分のアイコン（画像なので、前に出たときにも送り直さず、変わったときだけ送る。画面は接続の間、持ち続ける）
     let mut sent_icon: Arc<str> = Arc::default();
@@ -1905,8 +1956,10 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
     });
     let mut window = tokio::time::Instant::now();
     let mut received = 0u32;
-    // 開いたチャンネルやスレッドが Mac の写し（`Snapshot`）に入るまで、続きの伝文を受け取らずに待つ期限
+    // 開いたチャンネルやスレッドが Mac の写し（`Snapshot`）に入るまで、続きの伝文を扱わずに待つ期限
     let mut place_deadline = tokio::time::Instant::now();
+    // その間に届いた伝文（数え終えて、まだ扱っていない物。届いた順）
+    let mut held = std::collections::VecDeque::new();
     loop {
         // 見張りが要るのに付いていなければ、付け直しを決める（付いていれば試した回数を戻す）
         let missing = visible
@@ -1990,10 +2043,9 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
         }
         // Mac がまだ作っていない会話（読んでいない・前に出たばかりで作られていない）は、作られるまで待つ（null を出すと、
         // スマホが無い会話として閉じるため）
-        if let Some(key) = opened
-            .as_ref()
-            .filter(|key| visible && !current.waits_for(key))
-        {
+        if let Some(key) = opened.as_ref().filter(|key| {
+            visible && !current.waits_for(key) && !current.is_short(key, opened_depth)
+        }) {
             // ずれの備えの番号が進んだら、差分でなく全部を送り直す
             if current.resync != resync {
                 resync = current.resync;
@@ -2008,6 +2060,9 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                 patches,
                 &mut conversation_seq,
             ) {
+                if let Some((wait, since)) = opening.take() {
+                    shared.link.stall.record(wait, since.elapsed());
+                }
                 if !wire.send(message).await {
                     return;
                 }
@@ -2016,7 +2071,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
         }
         // チャンネルとスレッドの作業フォルダやターミナルは、スマホが開いている間だけ写しに入る。つなぎ直した直後は
         // まだ入っていないので、入る前に続きの伝文（ターミナルを見る・ファイルを読むなど）を扱うと、場所が無い物として
-        // 捨ててしまう。伝文は届いた順に扱うので、受け取るのを待てば順番も変わらない
+        // 捨ててしまう。届いた順のまま `held` に取っておき、接続の確認（`check`）にだけすぐ答える
         let place_missing = opened
             .as_deref()
             .is_some_and(|key| current.lacks_posts(key))
@@ -2027,7 +2082,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                     return close(&mut wire.socket, 1001).await;
                 }
             }
-            // 期限が来たら、写しに無いまま受け取りを再開する（上で判定し直す）
+            // 期限が来たら、写しに無いまま続きを扱う（上で判定し直す）
             _ = tokio::time::sleep_until(place_deadline), if place_missing => {}
             Some(reply) = answered_rx.recv() => {
                 if !wire.send(reply).await {
@@ -2230,53 +2285,71 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                     return;
                 }
             }
-            message = wire.socket.recv(), if !place_missing => {
-                wire.viewing.answered();
-                let message = match message {
-                    Some(Ok(message)) => message,
-                    // 伝文が上限より大きければ、閉じる印（1009）を送ってから切る。ほかの読めなさ（切れた）は、そのまま終える
-                    Some(Err(error)) if too_big(&error) => {
-                        return close(&mut wire.socket, CLOSE_TOO_BIG).await;
-                    }
-                    _ => return,
-                };
-                let text = match message {
-                    Message::Text(text) => text,
-                    Message::Close(_) => return,
-                    _ => continue,
-                };
-                let parsed = body(text.as_str());
-                // ターミナルに打つ頼みは、伝文の数の上限に数えない（直に打つと 1 字で 1 通になるため）。
-                // 打つ頼みは、ターミナルごとの書き込みの列のバイトの上限（`terminal::MAX_PENDING_INPUT`）で守る
-                // 映しているタブへの操作と描き終えた知らせも数えない（描き終えた知らせは絵ごとに 1 通、操作はなぞると続く。
-                // 操作は並べておける数、知らせは送った絵の数で溜まる量が決まる）
-                // ファイルの添付と保存の頼みも数えない（小さなファイルをたくさん添える・大きなファイルを分けて頼むと続く。
-                // 前の返事を待って次を頼み、同時に動く数は `MAX_RUNNING_CALLS` で決まる）
-                let is_typing = parsed.as_ref().is_some_and(|message| {
-                    (message["type"] == "call"
-                        && (is_term_write(message)
-                            || message["kind"]
-                                .as_str()
-                                .and_then(crate::remote_files::FileCall::from_id)
-                                .is_some()))
-                        || message["type"] == "mirror_input"
-                        || message["type"] == "mirror_done"
-                });
-                if !is_typing {
-                    let now = tokio::time::Instant::now();
-                    if now.duration_since(window) > Duration::from_secs(10) {
-                        window = now;
-                        received = 0;
-                    }
-                    received += 1;
-                    if received > MAX_MESSAGES_PER_10S {
-                        return close(&mut wire.socket, 1008).await;
-                    }
-                }
+            incoming = next_message(&mut wire.socket, &mut held, place_missing), if !place_missing || held.len() < MAX_HELD => {
                 if !shared.auth.lock().session_alive(&session_id) {
                     return close(&mut wire.socket, 4401).await;
                 }
-                let Some(message) = parsed else { continue };
+                let (message, heard_at) = match incoming {
+                    Incoming::Held(message, at) => (message, at),
+                    Incoming::Received(message) => {
+                        let heard_at = std::time::Instant::now();
+                        wire.viewing.answered();
+                        let message = match message {
+                            Some(Ok(message)) => message,
+                            // 伝文が上限より大きければ、閉じる印（1009）を送ってから切る。ほかの読めなさ（切れた）は、そのまま終える
+                            Some(Err(error)) if too_big(&error) => {
+                                return close(&mut wire.socket, CLOSE_TOO_BIG).await;
+                            }
+                            _ => return,
+                        };
+                        let text = match message {
+                            Message::Text(text) => text,
+                            Message::Close(_) => return,
+                            _ => continue,
+                        };
+                        let parsed = body(text.as_str());
+                        // ターミナルに打つ頼みは、伝文の数の上限に数えない（直に打つと 1 字で 1 通になるため）。
+                        // 打つ頼みは、ターミナルごとの書き込みの列のバイトの上限（`terminal::MAX_PENDING_INPUT`）で守る
+                        // 映しているタブへの操作と描き終えた知らせも数えない（描き終えた知らせは絵ごとに 1 通、操作はなぞると続く。
+                        // 操作は並べておける数、知らせは送った絵の数で溜まる量が決まる）
+                        // ファイルの添付と保存の頼みも数えない（小さなファイルをたくさん添える・大きなファイルを分けて頼むと続く。
+                        // 前の返事を待って次を頼み、同時に動く数は `MAX_RUNNING_CALLS` で決まる）
+                        let is_typing = parsed.as_ref().is_some_and(|message| {
+                            (message["type"] == "call"
+                                && (is_term_write(message)
+                                    || message["kind"]
+                                        .as_str()
+                                        .and_then(crate::remote_files::FileCall::from_id)
+                                        .is_some()))
+                                || message["type"] == "mirror_input"
+                                || message["type"] == "mirror_done"
+                        });
+                        if !is_typing {
+                            let now = tokio::time::Instant::now();
+                            if now.duration_since(window) > Duration::from_secs(10) {
+                                window = now;
+                                received = 0;
+                            }
+                            received += 1;
+                            if received > MAX_MESSAGES_PER_10S {
+                                return close(&mut wire.socket, 1008).await;
+                            }
+                        }
+                        let Some(message) = parsed else { continue };
+                        // 接続が生きているかの確認（`link.js`）。Mac の画面を待たずに、ここだけで答える
+                        if message["type"] == "check" {
+                            if !wire.send(json!({ "type": "alive" }).to_string()).await {
+                                return;
+                            }
+                            continue;
+                        }
+                        if place_missing {
+                            held.push_back((message, heard_at));
+                            continue;
+                        }
+                        (message, heard_at)
+                    }
+                };
                 if message["type"] == "call" {
                     // 人の操作なので、使わない時間を数え直す（人が触っていない間に、画面がひとりでに送る頼みは数えない）
                     if message["idle"] != true {
@@ -2459,11 +2532,17 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                     if opened != before {
                         sent_conversation = None;
                         place_deadline = tokio::time::Instant::now() + PLACE_WAIT;
+                        opening = opened
+                            .as_deref()
+                            .filter(|_| visible)
+                            .and_then(crate::remote_app::open_wait)
+                            .map(|wait| (wait, heard_at));
                     }
                     let agent = opened.clone();
                     let depth = message["depth"].as_u64().unwrap_or_default().min(crate::remote_app::MAX_POSTS as u64) as usize;
                     // 以前のバージョンの画面は `panel` を送らない（会話を見ているとみなす）
                     let panel = message["panel"] == true;
+                    opened_depth = depth;
                     wire.viewing.update(|seen| {
                         seen.agent = agent;
                         seen.depth = depth;
@@ -2481,6 +2560,8 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                     wire.viewing.update(|seen| seen.visible = shown);
                     // 裏に回ったら、映すのもやめる（tanacode と同じ。前に出たらスマホが映し直す）
                     if !shown {
+                        // 前に出るまで送らないので、待ち時間に数えない
+                        opening = None;
                         mirror_turn += 1;
                         mirroring.clear();
                     }
@@ -3105,8 +3186,9 @@ fn text<'a>(body: &'a Value, key: &str) -> &'a str {
 }
 
 fn repaint(shared: &Shared) {
-    if let Some(ctx) = &shared.repaint {
-        ctx.request_repaint();
+    if let Some(repaint) = &shared.repaint {
+        shared.link.stall.asked();
+        repaint.request_repaint();
     }
 }
 
@@ -3375,7 +3457,7 @@ fn app_html(messages: &dyn Fn(&str) -> String) -> String {
 <header class="bar">
   <button class="bar-button" id="back" hidden></button>
   <span class="bar-where" id="bar-where" aria-hidden="true" hidden></span>
-  <div class="bar-title" id="bar-title">tanacode-ex</div>
+  <div class="bar-title" id="bar-title"><img class="title-logo" id="title-logo" src="{LOGO_PATH}" alt="tanacode-ex" width="{LOGO_WIDTH}" height="{LOGO_HEIGHT}"></div>
   <div class="bar-tools">
   <button class="bar-button icon-button" id="terminal" hidden></button>
   <button class="bar-button icon-button" id="files" hidden></button>
@@ -3383,6 +3465,7 @@ fn app_html(messages: &dyn Fn(&str) -> String) -> String {
   <button class="bar-button icon-button" id="web" hidden></button>
   <button class="bar-button icon-button" id="push" hidden></button>
   <button class="bar-button" id="me"></button>
+  <button class="bar-button" id="usage"></button>
   <button class="bar-button" id="logout"></button>
   <button class="bar-button" id="more" aria-haspopup="menu" aria-expanded="false" aria-controls="bar-menu" hidden></button>
   </div>
@@ -3454,6 +3537,52 @@ fn icon_png() -> Vec<u8> {
     .clone()
 }
 
+/// 「チャンネル」画面の見出しのロゴのパス。絵を変えるときは番号も変える（スマホに長く覚えさせるため）。
+const LOGO_PATH: &str = "/logo-1.png";
+/// 見出しのロゴを表示する大きさ（CSS の px）。
+const LOGO_WIDTH: u32 = LOGO_HEIGHT + LOGO_GAP + LOGO_TEXT_WIDTH;
+const LOGO_HEIGHT: u32 = 30;
+/// アイコン（高さと同じ幅）と文字のロゴの間。
+const LOGO_GAP: u32 = 8;
+/// 文字のロゴの大きさ（`assets/logo-text.png` と同じ縦横の比）。
+const LOGO_TEXT_WIDTH: u32 = 146;
+const LOGO_TEXT_HEIGHT: u32 = 24;
+/// 画像の密度（iPhone の画面に合わせる）。
+const LOGO_DENSITY: u32 = 3;
+
+/// 「チャンネル」画面の見出しのロゴ。Mac の上の帯と同じく、アイコンの右に文字のロゴを並べる。
+/// 1 枚にまとめるのは、アイコンと文字が別々に表示されるのを防ぐため。
+fn logo_png() -> Vec<u8> {
+    static LOGO: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    LOGO.get_or_init(|| {
+        let (Ok(icon), Ok(text)) = (
+            image::load_from_memory(include_bytes!("../assets/icon.png")),
+            image::load_from_memory(include_bytes!("../assets/logo-text.png")),
+        ) else {
+            return Vec::new();
+        };
+        let side = LOGO_HEIGHT * LOGO_DENSITY;
+        let left = side + LOGO_GAP * LOGO_DENSITY;
+        let filter = image::imageops::FilterType::Lanczos3;
+        let icon = icon.resize_exact(side, side, filter).into_rgba8();
+        let text = text
+            .resize_exact(
+                LOGO_TEXT_WIDTH * LOGO_DENSITY,
+                LOGO_TEXT_HEIGHT * LOGO_DENSITY,
+                filter,
+            )
+            .into_rgba8();
+        let mut logo = image::RgbaImage::new(LOGO_WIDTH * LOGO_DENSITY, side);
+        let top = (side - text.height()) / 2;
+        image::imageops::replace(&mut logo, &icon, 0, 0);
+        image::imageops::replace(&mut logo, &text, i64::from(left), i64::from(top));
+        let mut out = std::io::Cursor::new(Vec::new());
+        let _ = logo.write_to(&mut out, image::ImageFormat::Png);
+        out.into_inner()
+    })
+    .clone()
+}
+
 /// ホーム画面のアイコンの場所。画面の `<link rel="apple-touch-icon">` と manifest が指す。
 const HOME_ICON_PATH: &str = "/home-icon.png";
 
@@ -3508,7 +3637,7 @@ mod tests {
     async fn serve_repainting(
         auth: RemoteAuth,
         link: Link,
-        repaint: Option<eframe::egui::Context>,
+        repaint: Option<crate::wake::Repaint>,
     ) -> String {
         serve_watching(auth, link, repaint, Watchers::default()).await
     }
@@ -3517,14 +3646,24 @@ mod tests {
     async fn serve_watching(
         auth: RemoteAuth,
         link: Link,
-        repaint: Option<eframe::egui::Context>,
+        repaint: Option<crate::wake::Repaint>,
+        watchers: Watchers,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        serve_on(listener, auth, link, repaint, watchers)
+    }
+
+    fn serve_on(
+        listener: tokio::net::TcpListener,
+        auth: RemoteAuth,
+        link: Link,
+        repaint: Option<crate::wake::Repaint>,
         watchers: Watchers,
     ) -> String {
         let clock = watchers.pulse.clock.clone();
         let router = router_with(auth, rp(), link, &|key| key.to_owned(), repaint, watchers);
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             let _ = listen(listener, router, clock).await;
@@ -3829,6 +3968,16 @@ mod tests {
         >,
         tokio_tungstenite::tungstenite::Error,
     > {
+        tokio_tungstenite::connect_async(ws_request(base, cookie, origin))
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    fn ws_request(
+        base: &str,
+        cookie: Option<&str>,
+        origin: Option<&str>,
+    ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut request = format!("{}/ws", base.replace("http://", "ws://"))
             .into_client_request()
@@ -3841,9 +3990,7 @@ mod tests {
         if let Some(cookie) = cookie {
             headers.insert(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
         }
-        tokio_tungstenite::connect_async(request)
-            .await
-            .map(|(stream, _)| stream)
+        request
     }
 
     /// ターミナルの中身の 1 行の字（字だけの行か、見た目のひと続きの並び）。
@@ -3900,7 +4047,8 @@ mod tests {
                 .clear();
         }
         assert!(!ctx.has_requested_repaint());
-        let base = serve_repainting(auth.clone(), app.link(), Some(ctx.clone())).await;
+        let base =
+            serve_repainting(auth.clone(), app.link(), Some(crate::app::repaint_of(&ctx))).await;
         let rp = rp();
         let mut phone = Phone::new();
         phone.pair(&auth, &rp);
@@ -4089,7 +4237,8 @@ mod tests {
         let app = crate::remote_app::AppSide::default();
         // 待ち受けが起こす Mac の画面
         let ctx = eframe::egui::Context::default();
-        let base = serve_repainting(auth.clone(), app.link(), Some(ctx.clone())).await;
+        let base =
+            serve_repainting(auth.clone(), app.link(), Some(crate::app::repaint_of(&ctx))).await;
         let rp = rp();
         let mut phone = Phone::new();
         phone.pair(&auth, &rp);
@@ -5720,6 +5869,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 接続の確認には_開いた場所を待つ間もすぐ答え_ほかの伝文は届いた順に扱う() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let (app, mut stream) = opened_with(Pulse::default()).await;
+        // Mac の画面は `channel:c1` を作らない（待つ上限まで、続きの頼みは扱われない）
+        for message in [
+            json!({ "type": "open", "agent": "channel:c1" }),
+            json!({ "type": "call", "id": 1, "kind": "list_dir", "agent": "channel:c1", "path": "" }),
+            json!({ "type": "open", "agent": "a2" }),
+            json!({ "type": "check" }),
+        ] {
+            stream.send(Ws::text(message.to_string())).await.unwrap();
+        }
+        let mut seen = Vec::new();
+        while !seen.contains(&"a2".to_owned()) {
+            let message = next_text(&mut stream).await.unwrap();
+            match message["type"].as_str().unwrap() {
+                "conversation" => seen.push(message["agent"].as_str().unwrap().to_owned()),
+                "beat" => {}
+                other => seen.push(other.to_owned()),
+            }
+        }
+        // 返事は別のタスクが作るので、次の会話との順は決まらない
+        seen.retain(|kind| kind != "reply" && kind != "a1");
+        assert_eq!(seen, ["alive", "a2"]);
+        assert_eq!(app.link().viewing.devices_on("a2").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn 先に作った一覧は_画面が動かなくても届き_作り直すと新しくなる() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let (app, mut stream) = opened_with(Pulse::default()).await;
+        let keys = crate::remote_app::LISTS.map(|place| place.key());
+        let snapshot = |made: &str, depth: usize| Snapshot {
+            places: keys.iter().cloned().collect(),
+            list_depths: keys.iter().map(|key| (key.clone(), depth)).collect(),
+            conversations: keys
+                .iter()
+                .map(|key| {
+                    let text = json!({ "key": key, "made": made, "items": [] }).to_string();
+                    let list = crate::remote_app::Conversation::parse(&text);
+                    (key.clone(), Arc::new(list))
+                })
+                .collect(),
+            ..Default::default()
+        };
+        async fn list(stream: &mut WsStream) -> Value {
+            loop {
+                let message = next_text(stream).await.unwrap();
+                let kind = message["type"].as_str().unwrap_or_default();
+                if kind.starts_with("conversation") && message["agent"] != "a1" {
+                    return message;
+                }
+            }
+        }
+        let open = |key: &str, depth: usize| {
+            Ws::text(json!({ "type": "open", "agent": key, "depth": depth }).to_string())
+        };
+        app.publish(snapshot("before", crate::remote_app::FIRST_POSTS));
+        for key in &keys {
+            stream.send(open(key, 0)).await.unwrap();
+            let message = list(&mut stream).await;
+            assert_eq!(
+                (&message["agent"], &message["data"]["made"]),
+                (&json!(key), &json!("before"))
+            );
+        }
+        app.publish(snapshot("after", crate::remote_app::FIRST_POSTS));
+        let message = list(&mut stream).await;
+        assert!(message.to_string().contains("after"), "{message}");
+        // 先に作った件数より多く頼まれたら、足りる物ができるまで待つ。
+        stream.send(open(&keys[0], 200)).await.unwrap();
+        let early = tokio::time::timeout(Duration::from_millis(300), list(&mut stream)).await;
+        assert!(early.is_err(), "足りない件数で届いた: {early:?}");
+        app.publish(snapshot("deep", 200));
+        assert_eq!(list(&mut stream).await["data"]["made"], "deep");
+    }
+
+    #[tokio::test]
+    async fn 一覧を開くと待ち時間を_1_件数え_切断すると画面を起こして記録を書く() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let ctx = eframe::egui::Context::default();
+        let (app, mut stream) =
+            opened_through(Pulse::default(), None, Some(crate::app::repaint_of(&ctx))).await;
+        let data = tempfile::tempdir().unwrap();
+        let path = crate::stall::path_in(data.path());
+        app.stall().save_to(path.clone());
+        let key = "view:threads";
+        app.publish(Snapshot {
+            places: [key.to_owned()].into_iter().collect(),
+            conversations: [(key.to_owned(), Arc::default())].into_iter().collect(),
+            ..Default::default()
+        });
+        // 同じ一覧の件数だけを増やしても、開いた数には数えない。
+        for depth in [0, 100] {
+            let open = json!({ "type": "open", "agent": key, "depth": depth });
+            stream.send(Ws::text(open.to_string())).await.unwrap();
+        }
+        while next_text(&mut stream).await.unwrap()["agent"] != key {}
+        until(|| app.depth(key) == 100).await;
+        stream.send(Ws::text(r#"{"type":"check"}"#)).await.unwrap();
+        while next_text(&mut stream).await.unwrap()["type"] != "alive" {}
+        // 接続から時間がたつと、画面が動かないこのテストでは停止の行も書かれるので、件数の行だけを見る。
+        let summaries = || -> Vec<Value> {
+            std::fs::read_to_string(&path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .filter(|line: &Value| line["kind"] == "summary")
+                .collect()
+        };
+        assert!(summaries().is_empty());
+        // ここまでに起こした分を消す。
+        for _ in 0..3 {
+            ctx.run_ui(eframe::egui::RawInput::default(), |_| {})
+                .textures_delta
+                .clear();
+        }
+        assert!(!ctx.has_requested_repaint());
+        drop(stream);
+        until(|| ctx.has_requested_repaint()).await;
+        assert!(!app.watched());
+        until(|| !summaries().is_empty()).await;
+        let written = summaries();
+        assert_eq!(written.len(), 1);
+        let opened = written[0]["counts"]["open_list"].as_array().unwrap();
+        assert_eq!(opened.iter().filter_map(Value::as_u64).sum::<u64>(), 1);
+    }
+
+    #[tokio::test]
     async fn チャンネルからつなぎ直した直後の依頼は_場所が写しに入るまで待ってから扱う() {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message as Ws;
@@ -6291,6 +6572,88 @@ mod tests {
     }
 
     #[test]
+    fn スマホのページは_待っている間だけ読み込み中を出し_切れている間と届いた後は出さない() {
+        let loading = "読み込んでいます…";
+        assert_eq!(
+            run_scene("loading"),
+            json!({
+                "early": "", "shown": [loading, 3, "status"], "redrawn": loading, "arrived": [0, true],
+                "quick": 0, "agent": [loading, false], "gone": [0, true],
+                "offline": ["", true], "rejoined": ["", loading],
+                "files": loading, "failed": [0, true], "terminal": [loading, 0],
+            })
+        );
+    }
+
+    #[test]
+    fn スマホのページは_バックグラウンドのコマンドを待つエージェントを_作業中の後に出す() {
+        assert_eq!(
+            run_scene("background_agents"),
+            json!({
+                "faces": ["awaits:w", ":b", "background:x"],
+                "more": "+1",
+                "said": "確認を待っています: w 作業中: b バックグラウンド実行中: x, y",
+                "badges": ["バックグラウンド実行中", "作業中", "バックグラウンド実行中"],
+                "ended": [["awaits:w", ":b"], null],
+            })
+        );
+    }
+
+    #[test]
+    fn スマホのページは_応答の無い接続を数秒で見つけてつなぎ直し_開いた一覧が届く() {
+        assert_eq!(
+            run_scene("dead_link"),
+            json!({
+                "checks": 1, "answered": 1, "before": 1, "after": true,
+                "reopened": ["view:threads"], "shown": true, "resumed": [1, true], "old_mac": [1, 1],
+            })
+        );
+    }
+
+    #[test]
+    fn スマホの接続の確認は_何か届けば切らず_切るたびに長く待ち_答えない_mac_では使わない() {
+        let link = |script: &str| {
+            run_js(format!(
+                "{}\nJSON.stringify((() => {{ const link = Link.create(0); Link.answered(link, 0); {script} }})())",
+                include_str!("../assets/remote/link.js")
+            ))
+        };
+        // 数秒なにも届かなければ切れている。続けて画面を開いても、送り直さず期限も延びない
+        assert_eq!(
+            link(
+                "return [Link.check(link, 1000, false), Link.check(link, 4000, false), Link.lost(link, 4999), Link.lost(link, 5000)];"
+            ),
+            json!([4000, 0, false, true])
+        );
+        // 確認の返事でなくても、何か届けば切らない。そのまま途絶えたら 25 秒で切る
+        assert_eq!(
+            link(
+                "Link.check(link, 0, false); Link.heard(link, 3000); return [5000, 15000, 27000, 28000].map((at) => Link.lost(link, at));"
+            ),
+            json!([false, false, false, true])
+        );
+        // 切るたびに待つ長さが倍になり（上限 25 秒）、すぐ返事が来たら戻る。遅い返事では戻らない
+        assert_eq!(
+            link(
+                "let now = 0; let at = link; const waits = [];
+                 const cut = () => { waits.push(Link.check(at, now, true)); now += 30000; at.tickAt = now; Link.lost(at, now); at = Link.create(now, at); at.answers = true; };
+                 cut(); cut(); cut(); cut();
+                 waits.push(Link.check(at, now, true)); Link.answered(at, now + 6000);
+                 waits.push(Link.check(at, now, true)); Link.answered(at, now + 100);
+                 waits.push(Link.check(at, now, true)); return waits;"
+            ),
+            json!([4000, 8000, 16000, 25000, 25000, 25000, 4000])
+        );
+        // 答えたことの無い Mac には確認を使わず、前に出たときは今までどおり 25 秒待つ
+        assert_eq!(
+            link(
+                "const old = Link.create(0); return [Link.check(old, 0, false), Link.check(old, 0, true), Link.lost(old, 15000), Link.lost(old, 24999), Link.lost(old, 25000)];"
+            ),
+            json!([0, 0, false, false, true])
+        );
+    }
+
+    #[test]
     fn スマホのページは_保存を待つ間の入力を残す() {
         assert_eq!(
             run_scene("typed_while_saving"),
@@ -6314,6 +6677,88 @@ mod tests {
             })
         );
         assert_eq!(run_scene("idle_calls"), json!([false, true, false]));
+    }
+
+    #[tokio::test]
+    async fn スマホの見出しのロゴは_3_倍の密度の透明な絵で_長く覚えさせる() {
+        let base = serve(RemoteAuth::memory()).await;
+        let logo = client()
+            .get(format!("{base}{LOGO_PATH}"))
+            .header(header::HOST, "mac.example.ts.net")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logo.status(), StatusCode::OK);
+        assert_eq!(logo.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(
+            logo.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        let bytes = logo.bytes().await.unwrap();
+        assert!(bytes.len() < 100_000, "{}", bytes.len());
+        let logo = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(logo.dimensions(), (LOGO_WIDTH * 3, LOGO_HEIGHT * 3));
+        // アイコンと文字の両方が入り、間は透明
+        let drawn = |from: u32, to: u32| {
+            logo.enumerate_pixels()
+                .any(|(x, _, pixel)| (from..to).contains(&x) && pixel.0[3] == 255)
+        };
+        assert!(drawn(0, 90) && !drawn(90, 114) && drawn(114, 552));
+        // 文字のロゴの縦横の比を変えない
+        let text = image::load_from_memory(include_bytes!("../assets/logo-text.png")).unwrap();
+        let ratio = f64::from(text.width()) / f64::from(text.height());
+        assert!((f64::from(LOGO_TEXT_WIDTH) / f64::from(LOGO_TEXT_HEIGHT) - ratio).abs() < 0.01);
+    }
+
+    #[test]
+    fn スマホの見出しは_チャンネルの画面だけロゴにし_読み込めなければ文字にする() {
+        let logo = json!(["", "tanacode-ex", true]);
+        assert_eq!(
+            run_scene("title_logo"),
+            json!({
+                "first": logo, "home": logo,
+                "agents": ["エージェント", null, false], "back": logo,
+                "agents_again": ["エージェント", null, false],
+                "channel": ["# app3 人", null, false], "again": logo,
+                "failed": ["tanacode-ex", null, false],
+                "away": ["エージェント", null, false], "failed_again": ["tanacode-ex", null, false],
+            })
+        );
+        // 別の画面を出している間に失敗しても、その見出しは変えない
+        assert_eq!(
+            run_scene("title_logo_failed_away"),
+            json!([["エージェント", null, false], ["tanacode-ex", null, false]])
+        );
+        // ページのスクリプトが動く前に失敗していた
+        assert_eq!(
+            run_scene("title_logo_failed_early"),
+            json!([["tanacode-ex", null, false], ["tanacode-ex", null, false]])
+        );
+    }
+
+    #[test]
+    fn スマホの残高の画面は_メニューから開いて使った割合を出し_接続が無ければ空の案内を出す() {
+        assert_eq!(
+            run_scene("usage"),
+            json!({
+                "menu": ["push", "me", "usage", "logout"],
+                "wide": [false, false, false],
+                "opened": ["#v=usage", "残高"],
+                "lead": ["使用した割合"],
+                "hue": ["#111111", "#222222", "#333333", "#444444"],
+                "shown": ["Claude Code", "12:00 時点"],
+                "cells": [
+                    ["usage-cell normal", "62%", ["62", null], "5h", 0, "13:00", "5 時間枠 · 62% 使用 · あと 1 時間 でリセット"],
+                    ["usage-cell near", "80%", [null, "80 100"], "週", 1, "12/29 9:00", "週間の枠 · 80% 使用 · 12/29 9:00 にリセット"],
+                    ["usage-cell full", "100%", [null, "100 100"], "30日", 1, "", "30 日の枠 · 100% 使用"],
+                ],
+                "failed": ["Mac の応答がありません。もう一度お試しください。", 0],
+                "refreshed": ["70%"],
+                "rejoined": ["71%"],
+                "empty": ["利用枠を確認できる接続はありません。", 0],
+                "back": "",
+            })
+        );
     }
 
     #[test]
@@ -6349,9 +6794,11 @@ mod tests {
 
     impl Clock {
         fn manual() -> Self {
+            let now = std::time::Instant::now();
             let clock = ManualClock {
-                now: std::time::Instant::now(),
+                now,
                 marks: 0,
+                marked: now,
             };
             Self {
                 manual: Some(Arc::new(Mutex::new(clock))),
@@ -6385,12 +6832,21 @@ mod tests {
             }
         }
 
-        /// さらに進めて、切れるのを待つ。
+        /// 時計を、最後の応答から本番と同じ「切る時間」が過ぎた所まで進め、切れるのを待つ。`silence` と同じく、読むのを
+        /// やめる前の分の応答が遅れて数えられたら、そこから測り直す。
         async fn cut(&self, viewing: &crate::remote_app::Viewing) {
             assert!(viewing.opened().contains("a1"), "まだつながっている");
-            let pulse = Pulse::default();
-            self.advance(pulse.lost - pulse.silent);
-            until(|| !viewing.opened().contains("a1")).await;
+            loop {
+                let marks = {
+                    let mut manual = self.manual.as_ref().unwrap().lock().unwrap();
+                    manual.now = manual.marked + Pulse::default().lost;
+                    manual.marks
+                };
+                until(|| !viewing.opened().contains("a1") || self.marks() > marks).await;
+                if !viewing.opened().contains("a1") {
+                    return;
+                }
+            }
         }
     }
 
@@ -6408,6 +6864,15 @@ mod tests {
 
     /// `pulse` で生存を確かめる待ち受けにつなぎ、会話 a1 を開いた接続。
     async fn opened_with(pulse: Pulse) -> (crate::remote_app::AppSide, WsStream) {
+        opened_through(pulse, None, None).await
+    }
+
+    /// `opened_with` の、OS の送受信のバッファを `buffer` バイトにし、`repaint` の画面を起こす接続。
+    async fn opened_through(
+        pulse: Pulse,
+        buffer: Option<u32>,
+        repaint: Option<crate::wake::Repaint>,
+    ) -> (crate::remote_app::AppSide, WsStream) {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message as Ws;
         let auth = RemoteAuth::memory();
@@ -6416,7 +6881,14 @@ mod tests {
             pulse,
             ..Watchers::default()
         };
-        let base = serve_watching(auth.clone(), app.link(), None, watchers).await;
+        let listening = tokio::net::TcpSocket::new_v4().unwrap();
+        if let Some(buffer) = buffer {
+            listening.set_send_buffer_size(buffer).unwrap();
+        }
+        listening.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let listener = listening.listen(1024).unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = serve_on(listener, auth.clone(), app.link(), repaint, watchers);
         let mut phone = Phone::new();
         phone.pair(&auth, &rp());
         let token = phone.login(&auth, &rp()).unwrap().token;
@@ -6426,9 +6898,17 @@ mod tests {
             .lock()
             .ticket(&token, &challenge, &phone.binding_sign(&challenge))
             .unwrap();
-        let mut stream = ws_connect(&base, Some(&cookie), Some("https://mac.example.ts.net"))
-            .await
-            .unwrap();
+        let connecting = tokio::net::TcpSocket::new_v4().unwrap();
+        if let Some(buffer) = buffer {
+            connecting.set_recv_buffer_size(buffer).unwrap();
+        }
+        let socket = connecting.connect(address).await.unwrap();
+        let (mut stream, _) = tokio_tungstenite::client_async(
+            ws_request(&base, Some(&cookie), Some("https://mac.example.ts.net")),
+            tokio_tungstenite::MaybeTlsStream::Plain(socket),
+        )
+        .await
+        .unwrap();
         for message in [
             json!({ "type": "hello", "ticket": ticket, "patch": true, "parts": true }),
             json!({ "type": "open", "agent": "a1" }),
@@ -6523,9 +7003,12 @@ mod tests {
     async fn 圏外になったら_大きな伝文の後や途中でも_決めた時間で見ていないとみなす() {
         // 大きな伝文を全部受け取ってから・途中まで受け取ってから、読むのをやめる
         let list = json!({ "pad": "x".repeat(12 * 1024 * 1024) }).to_string();
+        // 分けた伝文 1 つ（64 KB）が収まらないバッファにする。どの書き込みも詰まり、受け取るまで進まないので、待ち受けの
+        // 速さによらず、読んだ分だけ応答が数えられる。余裕があると、待ち受けが遅いときに詰まらず、数えられないことがある
+        const BUFFER: u32 = 8 * 1024;
         for whole in [true, false] {
             let (pulse, clock) = by_hand();
-            let (app, mut stream) = opened_with(pulse).await;
+            let (app, mut stream) = opened_through(pulse, Some(BUFFER), None).await;
             let viewing = app.link().viewing;
             publish_list(&app, &list);
             let mut parts = 0;
@@ -6541,7 +7024,7 @@ mod tests {
                 }
                 // 遅い回線。全部で切る時間より長くかかっても、読んでいる間は見ているまま
                 if parts % 10 == 0 {
-                    clock.marked(marks).await;
+                    assert!(clock.marks() > marks, "読んでいるのに数えられていない");
                     clock.advance(Duration::from_secs(20));
                     marks = clock.marks();
                     assert_eq!(viewing.devices_on("a1").len(), 1);
@@ -8535,8 +9018,8 @@ mod tests {
         assert_eq!(
             run_bar("[Bar.rows(['web', 'push']), Bar.rows([])]"),
             json!([
-                ["web", "push", "me", "line", "logout"],
-                ["me", "line", "logout"]
+                ["web", "push", "me", "usage", "line", "logout"],
+                ["me", "usage", "line", "logout"]
             ])
         );
         // 同じ行が残っていればそこに、消えたら「…」のボタンへ（ログアウトには移さない）

@@ -31,7 +31,9 @@ pub(crate) const TEXT_TERTIARY: Color32 = Color32::from_rgb(0x6e, 0x6c, 0x66);
 
 // アクセント。
 /// エージェントが動いていることを示す場所。
-pub(crate) const AGENT: Color32 = Color32::from_rgb(0xd4, 0x83, 0x5c);
+pub(crate) const AGENT: Color32 = Color32::from_rgb(AGENT_RGB[0], AGENT_RGB[1], AGENT_RGB[2]);
+/// `AGENT` の値（ページの中の枠など、画面の外で描く所で使う）。
+pub(crate) const AGENT_RGB: [u8; 3] = [0xd4, 0x83, 0x5c];
 /// IDE 側の操作（選択など）。
 pub(crate) const IDE: Color32 = Color32::from_rgb(0x90, 0x83, 0xcf);
 /// 色で塗った面（`IDE`・`WARN` などの地）の上の字（tanacode の text-on-fill）。数の印・ページに出す札の字。

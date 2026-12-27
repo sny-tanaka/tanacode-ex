@@ -73,7 +73,9 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn gh(cwd: &Path, args: &[&str], input: Option<&str>) -> Result<String, String> {
-    let mut child = Command::new("gh")
+    let mut command = Command::new("gh");
+    crate::shell_path::apply(&mut command);
+    let mut child = command
         .args(args)
         .current_dir(cwd)
         .env("GH_PROMPT_DISABLED", "1")

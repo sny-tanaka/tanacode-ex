@@ -1018,6 +1018,14 @@ impl Turn<'_, '_> {
                             let done = method == "item/completed";
                             if let Some(id) = user_message(&params["item"]) {
                                 echoes.get_or_insert(id == own_id);
+                                // 組み込みのツールの添え書きも、会話に入ると人の発言の項目になる。受け付けの答えだけでは、
+                                // 止めると捨てられる。
+                                for part in
+                                    params["item"]["content"].as_array().into_iter().flatten()
+                                {
+                                    handover
+                                        .news_entered(part["text"].as_str().unwrap_or_default());
+                                }
                                 if done
                                     && let Some(mut sent) =
                                         steering.take_if(|sent| sent.written.id == id)

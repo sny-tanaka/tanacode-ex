@@ -1,0 +1,204 @@
+//! チャンネルの作成と編集。
+
+use super::{Core, Effect, Shown};
+use crate::{
+    channel,
+    store::{self, StoredTemplate},
+};
+use std::path::{Path, PathBuf};
+
+/// チャンネルを作るダイアログの書きかけ。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ChannelDraft {
+    pub name: String,
+    /// チャンネルの作業フォルダ（必須）。
+    pub workspace: Option<PathBuf>,
+    /// チャンネルマスターを作るテンプレの ID（必須。選ぶまでダイアログの次へ進めない）。
+    pub master: Option<String>,
+    /// ほかに参加させるエージェント。テンプレの ID ごとの人数（同じテンプレから何人でも）。
+    pub members: Vec<(String, usize)>,
+    /// 作れなかった理由（文言のキー）。
+    pub problem: Option<&'static str>,
+    /// Slack と同じく 2 段で作る。false は名前・フォルダ・マスター、true はエージェントの追加。
+    pub adding: bool,
+}
+
+/// まだ使っていないチャンネルの名前（general、channel-2、…）。
+pub(crate) fn next_channel_name<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let names: Vec<&str> = names.collect();
+    (1..)
+        .map(|n| {
+            if n == 1 {
+                "general".to_owned()
+            } else {
+                format!("channel-{n}")
+            }
+        })
+        .find(|name| !names.contains(&name.as_str()))
+        .unwrap_or_default()
+}
+
+/// `Core::check_channel_draft` の中身。`taken` は、その名前のチャンネルがあるかを答えます。
+pub(crate) fn check_channel_draft(
+    draft: &ChannelDraft,
+    taken: impl FnOnce(&str) -> bool,
+    templates: &[StoredTemplate],
+) -> Result<(String, PathBuf), &'static str> {
+    let name = draft.name.trim().trim_start_matches('#').to_owned();
+    if !channel::valid_name(&name) {
+        return Err("channel_name_invalid");
+    }
+    if taken(&name) {
+        return Err("channel_name_taken");
+    }
+    let Some(workspace) = draft.workspace.clone().filter(|path| path.is_dir()) else {
+        return Err("channel_folder_choose");
+    };
+    if let Some(id) = &draft.master
+        && !templates.iter().any(|template| &template.id == id)
+    {
+        return Err("template_missing");
+    }
+    Ok((name, workspace))
+}
+
+impl Core {
+    /// まだ使っていないチャンネルの名前（general、channel-2、…）。
+    pub(crate) fn next_channel_name(&self) -> String {
+        next_channel_name(self.channels.iter().map(|channel| channel.name.as_str()))
+    }
+
+    /// チャンネルを作るダイアログの 1 段目（名前・フォルダ・マスター）を確かめ、名前と作業フォルダを返します。使えない物が
+    /// あれば、理由の文言のキーを返します。
+    pub(crate) fn check_channel_draft(
+        &self,
+        draft: &ChannelDraft,
+    ) -> Result<(String, PathBuf), &'static str> {
+        let mut names = self.channels.iter().map(|channel| channel.name.as_str());
+        check_channel_draft(
+            draft,
+            |name| names.any(|known| known == name),
+            &self.templates,
+        )
+    }
+
+    /// `create_channel_with` の中身。作ったチャンネルを選ばず、見ている画面は変えません（スマホからの作成でも使う）。
+    pub(crate) fn make_channel(&mut self, draft: &ChannelDraft) -> Result<usize, &'static str> {
+        let (name, workspace) = self.check_channel_draft(draft)?;
+        let index = self.add_channel(name, workspace, draft.master.as_deref(), &draft.members);
+        Ok(index)
+    }
+
+    /// チャンネルの名前と作業フォルダを変えます。使えない名前なら何も変えず、理由の文言のキーを返します。
+    pub(crate) fn apply_channel_edit(
+        &mut self,
+        index: usize,
+        name: &str,
+        workspace: Option<PathBuf>,
+        shown: &Shown,
+    ) -> Result<(), &'static str> {
+        let name = name.trim().trim_start_matches('#');
+        if !channel::valid_name(name) {
+            return Err("channel_name_invalid");
+        }
+        let id = &self.channels[index].id;
+        if self
+            .channels
+            .iter()
+            .any(|channel| &channel.id != id && channel.name == name)
+        {
+            return Err("channel_name_taken");
+        }
+        if self.channels[index].name != name {
+            self.channels[index].name = name.to_owned();
+            self.channels[index].updated_at = store::now_secs();
+            self.save_channel(index);
+        }
+        if let Some(path) = workspace
+            && self.channels[index].workspace.as_ref() != Some(&path)
+        {
+            self.set_channel_folder(index, path, shown);
+        }
+        Ok(())
+    }
+
+    /// チャンネルの作業フォルダを決めます（チャンネルのフォルダを変える入口はここだけ）。チャンネルマスターに
+    /// フォルダがまだ無ければ（フォルダを決めずに始めたとき）、同じフォルダで働かせます。
+    pub(crate) fn set_channel_folder(&mut self, channel: usize, path: PathBuf, shown: &Shown) {
+        let previous = self.channels[channel].workspace.replace(path.clone());
+        self.save_channel(channel);
+        let master = self.channels[channel].master.clone();
+        if let Some(index) = self.agent_index(&master)
+            && self.agents[index].workspace.is_none()
+        {
+            self.agents[index].workspace = Some(path.clone());
+            self.save_agent(index);
+        }
+        let _ = self.persist(shown);
+        self.release_previous_folder(previous, &path);
+    }
+
+    /// 作業フォルダを付け替えたあと、前のフォルダ `previous` をもう誰も使っていなければ、その言語サーバーを止めます。
+    pub(crate) fn release_previous_folder(&self, previous: Option<PathBuf>, current: &Path) {
+        if let Some(previous) = previous
+            && previous != current
+        {
+            self.release_workspace_servers(&previous, None);
+        }
+    }
+
+    /// チャンネルの「メンション以外にも反応する」を変えて保存します。次の投稿から効きます。
+    pub(crate) fn set_master_hears_all(&mut self, channel: usize, on: bool) {
+        self.channels[channel].master_hears_all = on;
+        self.save_channel(channel);
+    }
+
+    /// 人の操作でチャンネルをアーカイブし、「元に戻す」付きのトーストを出します（確認は出さない）。
+    pub(crate) fn archive_channel_with_undo(&mut self, index: usize, shown: &mut Shown) {
+        let id = self.channels[index].id.clone();
+        let name = self.channels[index].name.clone();
+        let has_worktree = self.channels[index]
+            .members
+            .iter()
+            .any(|key| self.archived_worktree(key).is_some());
+        self.archive_channel(index, shown);
+        if !self.channels.iter().any(|channel| channel.id == id) {
+            let mut text = self.l.t("archived_channel").replace("{name}", &name);
+            if has_worktree {
+                text = format!("{text}\n{}", self.l.t("archived_worktree_removes"));
+            }
+            self.effects.push(Effect::ChannelArchived {
+                channel: id,
+                position: index,
+                text,
+            });
+        }
+    }
+
+    /// チャンネルマスターを `agent` に交代し、「元に戻す」付きのトーストを出します（人の操作の入口）。
+    /// 今は交代できなければ、理由を注意として知らせます。
+    pub(crate) fn make_master_with_undo(&mut self, channel: usize, agent: usize) {
+        match self.swap_master(channel, agent) {
+            None => {}
+            Some(Err(block)) => self.warn(self.l.t(block.note_key())),
+            Some(Ok(previous)) => {
+                let text = format!(
+                    "{}\n{}",
+                    self.l
+                        .t("master_swap_done")
+                        .replace("{name}", &self.agents[agent].name)
+                        .replace("{channel}", &self.channels[channel].name),
+                    self.l.t("master_swap_undo_note")
+                );
+                let id = self.channels[channel].id.clone();
+                let replaced_by = self.agents[agent].key.clone();
+                self.effects.push(Effect::MasterSwapped {
+                    channel: id,
+                    previous,
+                    replaced_by,
+                    text,
+                });
+            }
+        }
+    }
+}

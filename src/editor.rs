@@ -19,6 +19,7 @@ use crate::{
 };
 use eframe::egui::{self, FontId, Frame, RichText, Sense, Ui};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -245,13 +246,6 @@ fn read_body(path: &Path, pdf: PageBackend) -> Body {
     }
 }
 
-/// ディスクの今の中身（文字として読めるときだけ）。
-pub(crate) fn read_text(path: &Path) -> Option<String> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-}
-
 /// 画面での操作の結果。
 enum Action {
     Select(usize),
@@ -388,7 +382,7 @@ impl Editor {
             // まだ見せていないタブは、見せるときに読む（`load`）。
             Body::Unread if index != self.active => {}
             Body::Text(file) if file.dirty() => {
-                if read_text(&tab.path).is_some_and(|disk| disk != file.saved) {
+                if crate::review::read_text(&tab.path).is_some_and(|disk| disk != file.saved) {
                     file.conflict = true;
                 }
             }
@@ -547,6 +541,21 @@ impl Editor {
         self.tabs.iter().filter(|tab| tab.dirty()).count()
     }
 
+    /// 保存していない変更があるファイルと、その内容のハッシュ。
+    pub(crate) fn unsaved(&self) -> crate::core::Unsaved {
+        let texts = self.tabs.iter().filter_map(|tab| match &tab.body {
+            Body::Text(file) if file.dirty() => Some((&tab.path, &file.text)),
+            _ => None,
+        });
+        texts
+            .map(|(path, text)| {
+                let mut hasher = DefaultHasher::new();
+                text.hash(&mut hasher);
+                (path.clone(), hasher.finish())
+            })
+            .collect()
+    }
+
     /// 保存していない変更をすべて保存します。保存できなかったもの（衝突を含む）があれば false。
     pub(crate) fn save_all(&mut self) -> bool {
         let mut all = true;
@@ -567,7 +576,7 @@ impl Editor {
             return false;
         };
         if !force {
-            let disk = read_text(&tab.path);
+            let disk = crate::review::read_text(&tab.path);
             // 消えたファイルは、そのまま書き直してよい。
             if tab.path.exists() && disk.as_deref() != Some(file.saved.as_str()) {
                 file.conflict = true;

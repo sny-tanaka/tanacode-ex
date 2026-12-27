@@ -203,13 +203,20 @@ pub(crate) struct Updater {
     data_dir: Option<PathBuf>,
 }
 
+impl PartialEq for Updater {
+    /// 同じ物か（状態は比べない）。
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
 impl Updater {
     /// 動いているアプリの場所とバージョンから始める（確かめるのは裏のスレッド）。
     pub(crate) fn start(
         bundle: PathBuf,
         current: &str,
         data_dir: Option<PathBuf>,
-        repaint: Option<eframe::egui::Context>,
+        repaint: Option<crate::wake::Repaint>,
     ) -> Self {
         let brew = find_brew(Path::exists);
         let run = brew.clone().map(runner);
@@ -222,7 +229,7 @@ impl Updater {
         data_dir: Option<PathBuf>,
         brew: Option<PathBuf>,
         run: Option<BrewRunner>,
-        repaint: Option<eframe::egui::Context>,
+        repaint: Option<crate::wake::Repaint>,
     ) -> Self {
         let inner = Arc::new(Mutex::new(Inner {
             status: Status::Detecting,
@@ -294,6 +301,20 @@ impl Updater {
             .lock()
             .map(|inner| inner.status.clone())
             .unwrap_or(Status::Failed)
+    }
+
+    /// テストで、新しいバージョンを用意できた形を作ります（確かめるスレッドは起動しない）。
+    #[cfg(test)]
+    pub(crate) fn ready_for_test(version: &str) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner {
+                status: Status::Ready(version.to_owned()),
+                brew: None,
+            })),
+            wake: mpsc::channel().0,
+            upgrading: AtomicBool::new(false),
+            data_dir: None,
+        }
     }
 
     /// 今すぐ確かめる。

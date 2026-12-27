@@ -56,7 +56,7 @@ fn filled(dir: &std::path::Path, channels: usize, posts: usize) -> TanacodeApp {
         app.add_member(index, None, None);
     }
     let per = posts / channels.max(1);
-    for channel in app.channels.iter_mut() {
+    for channel in app.core.channels.iter_mut() {
         let master = channel.master.clone();
         let mut root = String::new();
         for n in 0..per {
@@ -150,24 +150,25 @@ fn perf_bench_threads() {
         let data = tempfile::tempdir().unwrap();
         let mut app = filled(dir.path(), 1, posts);
         // `filled` は始めからあるチャンネルにも同じ数を置くので、1 つ目だけに残す。
-        for channel in app.channels.iter_mut().skip(1) {
+        for channel in app.core.channels.iter_mut().skip(1) {
             channel.posts.clear();
         }
         if windowed {
             let path = data.path().join("tanacode.db");
-            app.db = Some(Db::open(&path).unwrap());
+            app.core.db = Some(Db::open(&path).unwrap());
             app.save_channel(0);
-            app.channels[0].archive = channel::PostArchive::new(Db::open_reader(&path).unwrap());
+            app.core.channels[0].archive =
+                channel::PostArchive::new(Db::open_reader(&path).unwrap());
             let chunk = crate::channel_summary::SUMMARY_CHUNK;
             let first = (posts - 400) / chunk * chunk;
-            let chunks = app.channels[0].posts[..first]
+            let chunks = app.core.channels[0].posts.items()[..first]
                 .chunks(chunk)
                 .enumerate()
                 .map(|(index, posts)| {
                     crate::channel_summary::ChunkCounts::scan(index * chunk, posts)
                 })
                 .collect();
-            app.channels[0].shrink(first, chunks);
+            app.core.channels[0].shrink(first, chunks);
         }
         let step = |harness: &mut Harness<'static, TanacodeApp>| {
             let start = Instant::now();
@@ -183,13 +184,13 @@ fn perf_bench_threads() {
         let threads = harness.state().thread_list.rows().len();
         let reply = {
             let app = harness.state_mut();
-            let root = app.channels[0]
+            let root = app.core.channels[0]
                 .posts
                 .iter()
                 .rev()
                 .find(|post| post.parent.is_none());
             let root = root.unwrap().id.clone();
-            app.channels[0].post(
+            app.core.channels[0].post(
                 Member::User,
                 "新しい返信".to_owned(),
                 Some(root),
@@ -199,7 +200,7 @@ fn perf_bench_threads() {
         };
         // 窓の中の返信を 1 つ消したフレーム（数え直しも入る）と、そのうち並びの差し替えだけの時間。
         let delete = |app: &mut TanacodeApp| {
-            let posts = &mut app.channels[0].posts;
+            let posts = &mut app.core.channels[0].posts;
             let id = posts
                 .iter()
                 .rev()
@@ -216,28 +217,29 @@ fn perf_bench_threads() {
         delete(harness.state_mut());
         let removed = step(&mut harness);
         delete(harness.state_mut());
-        harness.state().channels[0].counts();
+        harness.state().core.channels[0].counts();
         let start = Instant::now();
         let app = harness.state_mut();
-        app.thread_list.refresh(&app.channels);
+        app.thread_list.refresh(&app.core.channels);
         let splice = start.elapsed().as_secs_f64() * 1000.0;
         // 既読のスタンプが 20 回続けて付いたフレーム（アプリの付け方と同じ道。窓の中と、窓より前）。並びは変わらない。
         let agent = harness
             .state()
-            .agent_index(&harness.state().channels[0].master);
+            .core
+            .agent_index(&harness.state().core.channels[0].master);
         let stamp = |harness: &mut Harness<'static, TanacodeApp>, from: usize| {
             let mut frames = Vec::new();
             for n in 0..20 {
                 let app = harness.state_mut();
-                let id = format!("{}-{}", app.channels[0].id, from + n * 6);
+                let id = format!("{}-{}", app.core.channels[0].id, from + n * 6);
                 let read = runtime::PostsRead {
-                    channel: app.channels[0].id.clone(),
+                    channel: app.core.channels[0].id.clone(),
                     posts: [id].into_iter().collect(),
                 };
                 app.mark_posts_read(agent.unwrap(), &read);
-                app.channels[0].counts();
+                app.core.channels[0].counts();
                 let start = Instant::now();
-                app.thread_list.refresh(&app.channels);
+                app.thread_list.refresh(&app.core.channels);
                 frames.push(start.elapsed().as_secs_f64() * 1000.0);
             }
             frames.iter().copied().fold(0.0, f64::max)
@@ -261,7 +263,7 @@ fn perf_bench_threads() {
         let jump = jumps.iter().copied().fold(0.0, f64::max);
         println!(
             "PERFTHREADS posts={posts} windowed={windowed} threads={threads} channel_frame={channel:.2}ms open={open:.2}ms frame_median={median:.2}ms frame_max={max:.2}ms new_reply={reply:.2}ms delete={removed:.2}ms splice={splice:.3}ms seen_near={seen_near:.3}ms seen_far={seen_far:.3}ms scroll_max={jump:.2}ms reads={}",
-            harness.state().channels[0].archive.reads()
+            harness.state().core.channels[0].archive.reads()
         );
     }
 }
@@ -283,7 +285,7 @@ fn measure(channels: usize, posts: usize, screen: Screen) {
     let per_sec = 1000.0 / delay.max(1000.0 / 60.0);
     println!(
         "PERF screen={screen:?} channels={channels} agents={} posts={posts} fill={fill:.0}ms frame_median={median:.2}ms frame_max={max:.2}ms idle_delay={delay:.0}ms idle_frames_per_sec={per_sec:.1} idle_cpu={:.2}%",
-        harness.state().agents.len(),
+        harness.state().core.agents.len(),
         median * per_sec / 10.0
     );
 }
@@ -298,6 +300,28 @@ fn perf_bench_frames() {
     }
 }
 
+/// 選んでいるエージェントの会話に、`turns` 往復（依頼と、出力が `chars` 字のツール）を置きます。
+fn fill_turns(app: &mut TanacodeApp, turns: usize, chars: usize) {
+    for n in 0..turns {
+        let agent = app.agent_mut();
+        agent.items.push(ChatItem::User(format!("{n} を調べて")));
+        agent.items.push(ChatItem::Tools(vec![ToolRow {
+            id: format!("t{n}"),
+            name: "read_workspace_file".to_owned(),
+            kind: ToolKind::Read,
+            summary: "README.md".to_owned(),
+            state: ToolState::Done,
+            output: Arc::from("x".repeat(chars)),
+            patch: None,
+            file: None,
+            arguments: Default::default(),
+            started_at: None,
+            finished_at: None,
+            judged: Vec::new(),
+        }]));
+    }
+}
+
 /// 長い 1 対 1 の会話（ツールを `turns` 回使い、出力は `chars` 文字ずつ）を開いたときの 1 フレーム。
 #[test]
 #[ignore = "測り（cargo test --release perf_bench_conversation -- --ignored --nocapture）"]
@@ -306,24 +330,7 @@ fn perf_bench_conversation() {
         let dir = workspace();
         let mut app = bench_app(dir.path());
         app.select_agent(0);
-        for n in 0..turns {
-            let agent = app.agent_mut();
-            agent.items.push(ChatItem::User(format!("{n} を調べて")));
-            agent.items.push(ChatItem::Tools(vec![ToolRow {
-                id: format!("t{n}"),
-                name: "read_workspace_file".to_owned(),
-                kind: ToolKind::Read,
-                summary: "README.md".to_owned(),
-                state: ToolState::Done,
-                output: Arc::from("x".repeat(chars)),
-                patch: None,
-                file: None,
-                arguments: Default::default(),
-                started_at: None,
-                finished_at: None,
-                judged: Vec::new(),
-            }]));
-        }
+        fill_turns(&mut app, turns, chars);
         let mut harness = harness(app);
         // 行の高さを測り終えるまで回す。
         for _ in 0..turns / 100 {
@@ -333,6 +340,219 @@ fn perf_bench_conversation() {
         println!(
             "PERFCONV turns={turns} chars={chars} frame_median={median:.2}ms frame_max={max:.2}ms"
         );
+    }
+}
+
+/// 出力中の会話。1 フレームごとに応答の続きが届く形で、届いた物の反映と描画を合わせた時間を測ります。
+/// `shown` は中央に出しているか（偽なら、チャンネルを見ていて会話は描かない）。
+#[test]
+#[ignore = "測り（cargo test --release perf_bench_streaming -- --ignored --nocapture）"]
+fn perf_bench_streaming() {
+    for turns in [20, 1_000, 3_000] {
+        for shown in [true, false] {
+            let dir = workspace();
+            let mut app = bench_app(dir.path());
+            app.select_agent(0);
+            fill_turns(&mut app, turns, 60);
+            if !shown {
+                app.select_channel(0);
+            }
+            app.agent_mut().busy = true;
+            let tx = app.agent().tx.clone();
+            let mut harness = harness(app);
+            for _ in 0..turns / 100 + 3 {
+                harness.step();
+            }
+            let mut times: Vec<f64> = (0..200)
+                .map(|n| {
+                    let text = format!("{n} つ目の続きです。`src/main.rs` を直しました。\n\n");
+                    tx.send(UiEvent::Delta(text)).unwrap();
+                    let start = Instant::now();
+                    harness.step();
+                    start.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            println!(
+                "PERFSTREAM turns={turns} shown={shown} frame_median={:.2}ms frame_p95={:.2}ms frame_max={:.2}ms",
+                times[100], times[190], times[199]
+            );
+        }
+    }
+    for calls in [20, 500] {
+        streaming_tool_group(calls);
+    }
+}
+
+/// 呼び出しが `calls` 回続いたツールのまとまり（会話では 1 行）の、最後の 1 つに進み具合が続けて届くときの 1 フレーム。
+fn streaming_tool_group(calls: usize) {
+    let dir = workspace();
+    let mut app = bench_app(dir.path());
+    app.select_agent(0);
+    app.agent_mut().busy = true;
+    let tx = app.agent().tx.clone();
+    let mut harness = harness(app);
+    let started = |n: usize| UiEvent::ToolStarted {
+        id: format!("t{n}"),
+        name: "run_command".to_owned(),
+        kind: ToolKind::Execute,
+        summary: format!("cargo test --bin tanacode-ex -- {n}"),
+        file: None,
+        arguments: Default::default(),
+    };
+    for n in 0..calls {
+        tx.send(started(n)).unwrap();
+        if n + 1 < calls {
+            tx.send(UiEvent::ToolFinished {
+                id: format!("t{n}"),
+                output: "ok".repeat(50),
+                is_error: false,
+                patch: None,
+            })
+            .unwrap();
+        }
+    }
+    for _ in 0..10 {
+        harness.step();
+    }
+    assert_eq!(harness.state().agent().items.len(), 1);
+    let from = instructions();
+    let mut times: Vec<f64> = (0..200)
+        .map(|n| {
+            let id = format!("t{}", calls - 1);
+            let text = format!("{n} 行目\n");
+            tx.send(UiEvent::ToolProgress { id, text }).unwrap();
+            let start = Instant::now();
+            harness.step();
+            start.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    let count = (instructions() - from) / 200;
+    times.sort_by(f64::total_cmp);
+    println!(
+        "PERFSTREAM case=tools{calls} frame_median={:.2}ms frame_p95={:.2}ms instructions={count}",
+        times[100], times[190]
+    );
+}
+
+/// 8 人が別々のスレッドの依頼で作業し、それぞれに途中で届けられる返信 3 件と 1 対 1 の依頼 2 件が待っている様子にします。
+fn queue_requests(app: &mut TanacodeApp) {
+    use crate::{steer, store::DeliveryReason};
+    for at in 2..10 {
+        let id = app.core.agents[at].channel.clone();
+        let channel = app.core.channels.iter().find(|channel| channel.id == id);
+        let posts: Vec<String> = (channel.unwrap().posts.iter())
+            .filter(|post| post.parent.is_none())
+            .take(1)
+            .map(|post| post.id.clone())
+            .collect();
+        let root = posts[0].clone();
+        let agent = &mut app.core.agents[at];
+        agent.busy = true;
+        agent.run_started = Some(0.0);
+        agent.steer_on = Some((
+            "compatible".to_owned(),
+            ProviderKind::Compatible,
+            "example-model".to_owned(),
+        ));
+        agent.steer_place = Some(steer::Place::Thread {
+            channel: id.clone(),
+            root: root.clone(),
+        });
+        for n in 0..5 {
+            let mut delivery = steer::tests::typed(BODY);
+            if n < 3 {
+                delivery.channel.clone_from(&id);
+                delivery.post.clone_from(&root);
+                delivery.read_posts = vec![root.clone()];
+                delivery.reason = DeliveryReason::Mention;
+            }
+            agent.inbox.push_back(delivery);
+        }
+        assert!(app.core.steer_pick(at).is_some());
+    }
+}
+
+/// 描かずに進める処理（`TanacodeApp::advance`。届いた物の反映から、会話の解放、既読、予約まで）の 1 回の時間。
+/// エージェント 101 人、投稿 1 万件で、何も無いとき、出力中、順番待ちがあるとき、スマホの接続中（毎回、一覧と開いた 2 か所を公開する）を測ります。
+/// 最後の場合では、公開する内容を作る時間（`remote_snapshot`。用意は含まない）も測ります。
+#[test]
+#[ignore = "測り（cargo test --release perf_bench_step -- --ignored --nocapture）"]
+fn perf_bench_step() {
+    use crate::remote_app::PhonePlace;
+    for case in ["idle", "streaming", "queued", "phone"] {
+        let dir = workspace();
+        let mut app = filled(dir.path(), 50, 10_000);
+        app.select_agent(1);
+        fill_turns(&mut app, 200, 60);
+        if case == "phone" {
+            let link = app.core.remote_app.link();
+            link.clients
+                .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+            let channel = PhonePlace::Channel(app.core.channels[0].id.clone()).key();
+            for (id, place) in [app.agent().key.clone(), channel].into_iter().enumerate() {
+                link.viewing
+                    .update(id as u64, |seen| seen.agent = Some(place));
+            }
+        }
+        if case == "queued" {
+            queue_requests(&mut app);
+        }
+        let tx = app.agent().tx.clone();
+        app.agent_mut().busy = case == "streaming";
+        let ctx = egui::Context::default();
+        let mut from = 0;
+        let mut times: Vec<f64> = (0..1_050)
+            .map(|n| {
+                if case == "streaming" {
+                    let text = format!("{n} つ目の続きです。");
+                    tx.send(UiEvent::Delta(text)).unwrap();
+                }
+                if case == "phone" {
+                    app.core.phone.published = f64::NEG_INFINITY;
+                }
+                if n == 50 {
+                    from = instructions();
+                }
+                let start = Instant::now();
+                app.advance(&ctx);
+                start.elapsed().as_secs_f64() * 1000.0
+            })
+            .skip(50)
+            .collect();
+        let count = (instructions() - from) / 1_000;
+        println!("PERFCOUNT case={case} instructions={count}");
+        times.sort_by(f64::total_cmp);
+        println!(
+            "PERFSTEP case={case} step_median={:.4}ms step_p95={:.4}ms step_max={:.3}ms",
+            times[500], times[950], times[999]
+        );
+        if case == "phone" {
+            let mut times: Vec<f64> = (0..1_000)
+                .map(|_| {
+                    let start = Instant::now();
+                    std::hint::black_box(app.remote_snapshot());
+                    start.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            println!(
+                "PERFSTEP case=snapshot step_median={:.4}ms step_p95={:.4}ms step_max={:.3}ms",
+                times[500], times[950], times[999]
+            );
+        }
+    }
+}
+
+/// このプロセスがこれまでに実行した命令の数。時間より揺れないので、1 回の処理の小さな差を見るのに使います。
+fn instructions() -> u64 {
+    // SAFETY: 自分のプロセスの、`RUSAGE_INFO_V4` に合う大きさの領域に書かせる。
+    unsafe {
+        let mut info: libc::rusage_info_v4 = std::mem::zeroed();
+        let done =
+            libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, (&raw mut info).cast());
+        assert_eq!(done, 0);
+        info.ri_instructions
     }
 }
 
@@ -369,21 +589,23 @@ fn perf_bench_idle() {
         .unwrap_or(0);
     println!(
         "PERFIDLE agents={} waiting_index={waiting} name={}",
-        harness.state().agents.len(),
-        harness.state().agents[waiting].name
+        harness.state().core.agents.len(),
+        harness.state().core.agents[waiting].name
     );
-    harness.state_mut().agents[waiting].pending_permission = Some(PendingPermission {
-        agent: "x".to_owned(),
-        description: None,
-        detail: PermissionDetail::Command {
-            command: "ls".to_owned(),
-            timeout_secs: 60,
-            background: false,
-        },
-        origin: None,
-        card: None,
-        skill_call: None,
-    });
+    harness.state_mut().core.agents[waiting].pending_permission =
+        Some(std::sync::Arc::new(crate::core::PendingPermission {
+            number: 1,
+            agent: "x".to_owned(),
+            description: None,
+            detail: PermissionDetail::Command {
+                command: "ls".to_owned(),
+                timeout_secs: 60,
+                background: false,
+            },
+            origin: None,
+            card: None,
+            skill_call: None,
+        }));
     for _ in 0..5 {
         harness.step();
     }
@@ -415,8 +637,8 @@ fn perf_bench_idle() {
         .entry(egui::ViewportId::ROOT)
         .or_default();
     root.focused = Some(true);
-    harness.state_mut().agents[waiting].pending_permission = None;
-    harness.state_mut().agents[waiting].busy = true;
+    harness.state_mut().core.agents[waiting].pending_permission = None;
+    harness.state_mut().core.agents[waiting].busy = true;
     for _ in 0..5 {
         harness.step();
     }
@@ -457,7 +679,7 @@ fn perf_bench_idle_usage() {
         server: Default::default(),
     };
     let key = crate::provider::usage_key(&profile).unwrap();
-    app.settings.connections.push(profile);
+    app.core.settings.connections.push(profile);
     let now = store::now_secs();
     crate::usage_limit::update(
         &key,
@@ -509,4 +731,107 @@ fn perf_bench_memory() {
     println!(
         "PERFMEM posts={posts} rss_before={before:.0}MB after_fill={after_fill:.0}MB after_frames={after_frames:.0}MB channel_frame_median={median:.2}ms max={max:.2}ms"
     );
+}
+
+/// スマホに出す一覧を 1 回作る費用。`ahead` は、開く前から作る物（`remote_app::LISTS_AHEAD`）の合計です。
+/// 投稿 `PERF_POSTS` 件（既定 100000）を、1 つのチャンネルに置いた形と 50 のチャンネルに分けた形で、全部を手元に
+/// 持つときと、読み込んだ範囲を末尾の 400 件まで縮めたときを測ります。1 回ごとに新しい返信とメンションを足し、
+/// 前に作った物を使い回せない形にします。
+#[test]
+#[ignore = "測り（cargo test --release perf_bench_phone_lists -- --ignored --nocapture）"]
+fn perf_bench_phone_lists() {
+    use crate::remote_app::{LISTS, LISTS_AHEAD};
+    let posts: usize = std::env::var("PERF_POSTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100_000);
+    for (channels, windowed) in [(1, false), (1, true), (50, false), (50, true)] {
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = filled(dir.path(), channels, posts);
+        // `filled` は始めからあるチャンネルにも同じ数を置くので、頼んだ数だけに残す。
+        for channel in app.core.channels.iter_mut().skip(channels) {
+            channel.posts.clear();
+        }
+        for n in 0..crate::remote_app::FIRST_POSTS {
+            let channel = &app.core.channels[n % channels];
+            let post = channel.posts[n * 7].id.clone();
+            let id = channel.id.clone();
+            app.core.saved.save(&post, &id, n as u64);
+        }
+        if windowed {
+            let path = data.path().join("tanacode.db");
+            app.core.db = Some(Db::open(&path).unwrap());
+            app.core.window = crate::post_window::Worker::new(Some(path.clone()));
+            for index in 0..channels {
+                app.save_channel(index);
+                let channel = &mut app.core.channels[index];
+                channel.archive = channel::PostArchive::new(Db::open_reader(&path).unwrap());
+                let chunk = crate::channel_summary::SUMMARY_CHUNK;
+                let first = channel.posts.len().saturating_sub(400) / chunk * chunk;
+                let chunks = channel.posts.items()[..first]
+                    .chunks(chunk)
+                    .enumerate()
+                    .map(|(index, posts)| {
+                        crate::channel_summary::ChunkCounts::scan(index * chunk, posts)
+                    })
+                    .collect();
+                channel.shrink(first, chunks);
+            }
+        }
+        let build = |app: &mut TanacodeApp, round: usize| {
+            // 数え直しは、一覧を先に作らなくても公開のたびにかかるので除く。
+            app.core.phone_unread();
+            let mut times = [0.0; 3];
+            // 先に作る物を続けて作り、受信箱が読んだ投稿の覚えに助けられないようにする。
+            let rest = LISTS
+                .into_iter()
+                .filter(|place| !LISTS_AHEAD.contains(place));
+            for place in LISTS_AHEAD.into_iter().chain(rest) {
+                let at = LISTS.iter().position(|list| *list == place).unwrap();
+                let start = Instant::now();
+                app.core.make_phone_list(place, round as f64);
+                times[at] = start.elapsed().as_secs_f64() * 1000.0;
+            }
+            times
+        };
+        let first = build(&mut app, 0);
+        // 裏の糸に頼んだ本文を受け取ったあとの形にする。
+        app.finish_window_jobs();
+        build(&mut app, 0);
+        let mut rounds: Vec<[f64; 3]> = Vec::new();
+        for round in 0..40 {
+            let index = round % channels;
+            let root = app.core.channels[index]
+                .posts
+                .iter()
+                .rev()
+                .find(|post| post.parent.is_none())
+                .map(|post| post.id.clone());
+            let from = Member::Agent(app.core.channels[index].master.clone());
+            app.core.channels[index].post(from, BODY.to_owned(), root, vec![Member::User]);
+            rounds.push(build(&mut app, round));
+        }
+        let stat = |mut times: Vec<f64>| {
+            times.sort_by(f64::total_cmp);
+            (times[times.len() / 2], times[times.len() - 1])
+        };
+        let of = |at: usize| stat(rounds.iter().map(|times| times[at]).collect());
+        let ahead = |times: &[f64; 3]| -> f64 {
+            LISTS
+                .iter()
+                .zip(times)
+                .filter(|(place, _)| LISTS_AHEAD.contains(place))
+                .map(|(_, time)| time)
+                .sum()
+        };
+        let first_ahead = ahead(&first);
+        let total = stat(rounds.iter().map(ahead).collect());
+        println!(
+            "PERFPHONELISTS posts={posts} channels={channels} windowed={windowed} ahead={total:.2?} first_ahead={first_ahead:.2} threads={:.2?} inbox={:.2?} later={:.2?} first={first:.2?} (中央値, 最大 ms)",
+            of(0),
+            of(1),
+            of(2)
+        );
+    }
 }

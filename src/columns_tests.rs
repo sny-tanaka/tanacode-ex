@@ -52,6 +52,7 @@ fn 最小のウィンドウを拡大しても_右に_1_つは出せる幅が残�
 #[test]
 fn 並べられない幅では後から選んだ方だけを出し_広げると元の並びと幅に戻る() {
     let (mut app, [first, _], _dir) = app();
+    app.update_public();
     app.open_thread(first);
     app.tab = WorkbenchTab::Explorer;
     let mut harness = harness(app);
@@ -87,6 +88,7 @@ fn 並べられない幅では後から選んだ方だけを出し_広げると�
 #[test]
 fn 画面に収めるために縮めた幅は覚えず_広げると人が動かした幅に戻る() {
     let (mut app, [first, _], _dir) = app();
+    app.update_public();
     app.open_thread(first);
     let mut harness = harness(app);
     resize(&mut harness, 1700.0, 900.0);
@@ -156,9 +158,9 @@ fn エディタが隠れている狭い幅では_ウォークスルーを帯で�
         seq: 1,
         shown: None,
     };
-    harness.state().walkthroughs.set(&key, walk);
+    harness.state().core.walkthroughs.set(&key, walk);
     harness.run_steps(3);
-    let answer = harness.state().walkthroughs.get(&key).unwrap().shown;
+    let answer = harness.state().core.walkthroughs.get(&key).unwrap().shown;
     assert_eq!(answer, Some((1, crate::walkthrough::Shown::Moved)));
     assert_eq!(shown(&harness), (false, true));
     let active = harness.state().editor.active_path().map(Path::to_path_buf);

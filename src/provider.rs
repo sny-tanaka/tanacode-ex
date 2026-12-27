@@ -13,6 +13,7 @@ mod claude_live;
 mod claude_transcript;
 pub(crate) use claude_transcript::MAX_TRANSCRIPT_BYTES;
 mod cli;
+pub(crate) use cli::copied_whole;
 mod cli_mcp;
 pub(crate) use cli_mcp::CliMcpCall;
 mod codex;
@@ -472,6 +473,11 @@ pub(crate) async fn claude_cli() -> Option<PathBuf> {
     }
 }
 
+/// CLI を起動するコマンド。PATH は会話で CLI を起動するときと同じです。
+pub(crate) fn cli_command(cli: &Path) -> tokio::process::Command {
+    cli::base_command(cli)
+}
+
 /// 登録した接続のうち、いま使えるもの（並べた順）。
 pub(crate) fn usable() -> Vec<ConnectionProfile> {
     crate::settings::load()
@@ -799,6 +805,19 @@ pub(crate) struct LiveSlot {
     changed: std::sync::Arc<tokio::sync::Notify>,
     /// Remote Control の様子（CLI を閉じても残す）。
     remote: std::sync::Arc<RemoteState>,
+}
+
+impl PartialEq for LiveSlot {
+    /// 同じ保存先を指すか（中の CLI の様子は比べない）。
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
+impl std::fmt::Debug for LiveSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LiveSlot")
+    }
 }
 
 /// エージェント 1 人ぶんの Remote Control の様子。画面が入れ切りと名前を書き、CLI の出力の読み手が、つながり・

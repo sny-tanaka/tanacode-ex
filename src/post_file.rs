@@ -681,6 +681,8 @@ impl PartialEq for Copying {
     }
 }
 
+impl Eq for Copying {}
+
 impl Copying {
     /// 見分けて、置き場 `dir` に写し始めます（裏の糸。`wake` は、進んだ割合が変わったときと終わったときに呼ぶ）。
     /// 依頼に中身を添えられる画像なら、写さずに中身を読みます（[`Self::take_image`]。置き場が無くても添えられる）。
@@ -782,6 +784,11 @@ impl Copying {
     /// 依頼に中身を添えられる画像だったなら、その中身を取り出します（1 度だけ）。
     pub(crate) fn take_image(&self) -> Option<attachment::Image> {
         self.progress.found().image.take()
+    }
+
+    /// [`Self::take_image`] と同じ中身を、取り出さずに複製します（入力欄とコアが同じ物を持つので、どちらからも使える）。
+    pub(crate) fn image(&self) -> Option<attachment::Image> {
+        self.progress.found().image.clone()
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -1039,6 +1046,21 @@ pub(crate) fn line_for_agent(dir: &Path, name: &str) -> String {
         line["size"] = info.size.into();
     }
     line.to_string()
+}
+
+/// ファイルの大きさ（画像の帯）。1024 で区切り、KB 以上は小数 1 桁、1 KB 未満は B で。
+pub(crate) fn file_size_text(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let value = bytes as f64;
+    if value >= KB.powi(3) {
+        format!("{:.1} GB", value / KB.powi(3))
+    } else if value >= KB.powi(2) {
+        format!("{:.1} MB", value / KB.powi(2))
+    } else if value >= KB {
+        format!("{:.1} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 #[cfg(test)]

@@ -254,7 +254,7 @@ You can operate tanacode-ex on this Mac from your phone's browser. It is off by 
 
 Switch screens with the tabs at the bottom of the phone.
 
-- **Channels**: your channels. Unread channels are bold, and mentions of you show as a number. When an agent inside is working or waiting for your reply, its small face shows on the right of the row (a waiting face has a yellow ring and dot). The cards at the top open posts with replies (threads), items waiting for you and posts saved for later.
+- **Channels**: your channels. Unread channels are bold, and mentions of you show as a number. When an agent inside is working, waiting for your reply or waiting for a background command to finish, its small face shows on the right of the row (a face waiting for your reply has a yellow ring and dot; one waiting for a background command has a terminal mark). The cards at the top open posts with replies (threads), items waiting for you and posts saved for later.
 - **Agents**: one-to-one conversations with agents, grouped under their channels. Agents waiting for your reply are gathered at the top. From "Agent definitions" at the top, you can add and edit definitions (the settings that agents start from when you add them to a channel).
 - **Inbox**: confirmations waiting for you, mentions of you and stamps on your posts.
 - **Search**: finds channels, agents and posts.
@@ -281,7 +281,7 @@ From the top right of a channel, a thread or a conversation with an agent, you c
 
 Tap a channel's title to see its members. From Add agents there, choose an agent definition to add an agent to the channel.
 
-In a conversation with an agent, tap its name to open its settings. You can edit its name, icon, connection, model and instructions, make it the channel master, save it as an agent definition, and archive it. You can also start optimized compaction, switch it online or offline, export the conversation, review finished tasks and change its added folders. Added folders are chosen from the Mac's home folder and external disks. Restore an archived agent from Archived agents in the channel's member list. An agent whose own worktree is still there shows Clean up worktree.
+In a conversation with an agent, tap its name to open its settings. You can edit its name, icon, connection, model and instructions, make it the channel master, save it as an agent definition, and archive it. You can also start optimized compaction, switch it online or offline, export the conversation, review finished tasks and change its added folders. Added folders are chosen from the Mac's home folder and external disks. Restore an archived agent from Archived agents in the channel's member list. When you archive an agent (or remove it from the channel), its own worktree is deleted automatically once you can no longer undo. While that agent's background commands are running, the deletion waits for them to finish. A folder that another agent or channel uses is not deleted. Uncommitted changes are backed up and branches with commits that exist only on this Mac are kept, but files git does not track, such as `.env`, are lost. Archiving a channel does the same for all of its members. A worktree stays if you quit the app before it is deleted, or if it could not be deleted. An agent whose worktree is still there shows Clean up worktree.
 
 Tools in an agent's settings turns provider tools such as web search on or off, and shows the state of MCP servers, where you can stop or reconnect a server and allow its tools one by one. You can also answer recommendations for language server plugins and confirm plugin commands on the cards above the message box.
 
@@ -291,7 +291,9 @@ In Files you can search by file name or file contents, and preview Markdown (inc
 
 In Search you can narrow posts by channel and author, and include archived channels.
 
-Under You in the … menu you can change your status, your name and icon, and your custom stamps, and check the usage limits of each account. Pictures for the icon and stamps come from the photos on your phone.
+Under You in the … menu you can change your status, your name and icon, and your custom stamps. Pictures for the icon and stamps come from the photos on your phone.
+
+Usage in the … menu shows how much of each account's usage limits you have used and when they reset.
 
 Settings at the bottom of You lets you change the default connection and model, language, notifications, automatic compaction, automatic deletion of old archives, and permissions, and shows plugins that could not be loaded. Adding connections, signing in, remote control and app updates stay in the settings on your Mac.
 

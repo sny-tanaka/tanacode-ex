@@ -2,8 +2,9 @@
 //!
 //! グラデーションは「エージェントが動いている場所」と「いま選んでいる場所」だけに使います
 //! （入力欄の枠・エディタの選択中タブの上辺・チャットの見出しの印・スピナー・「作業中…」の文字）。
-//! それ以外の場所は単色です。
+//! それ以外の場所は単色です。例外は利用枠の輪（`RingHue`）だけで、作業中の表示と間違えないよう、橙を使わず動かしません。
 
+use crate::core::usage::Hue;
 use crate::{theme, tokens};
 use eframe::egui::{
     self, Color32, FontId, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2,
@@ -46,14 +47,51 @@ pub(crate) fn grad_short(t: f32) -> Color32 {
     mix(GRAD_A, GRAD_C, t)
 }
 
-/// 真上から時計回りに `ratio`（0〜1 周）だけ、端の丸い弧を単色で描きます。動かしません。
+/// 利用枠の輪の色の組。値は `core::usage::Hue` にあり、スマホの「残高」と同じです。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RingHue {
+    /// 使った部分の始まり・真ん中・終わりの色。
+    pub(crate) stops: [Color32; 3],
+    /// 輪の中の割合の文字の色。
+    pub(crate) text: Color32,
+}
+
+impl RingHue {
+    pub(crate) const CLAUDE: Self = Self::of(Hue::CLAUDE);
+    pub(crate) const CODEX: Self = Self::of(Hue::CODEX);
+    pub(crate) const OTHER: Self = Self::of(Hue::OTHER);
+
+    const fn of(hue: Hue) -> Self {
+        const fn color([red, green, blue]: [u8; 3]) -> Color32 {
+            Color32::from_rgb(red, green, blue)
+        }
+        let [start, middle, end] = hue.stops;
+        Self {
+            stops: [color(start), color(middle), color(end)],
+            text: color(hue.text),
+        }
+    }
+
+    /// 使った部分の、始まりから終わりまでの `along`（0〜1）の位置の色。
+    pub(crate) fn at(self, along: f32) -> Color32 {
+        let [start, middle, end] = self.stops;
+        if along < 0.5 {
+            mix(start, middle, along * 2.0)
+        } else {
+            mix(middle, end, along * 2.0 - 1.0)
+        }
+    }
+}
+
+/// 真上から時計回りに `ratio`（0〜1 周）だけ、端の丸い弧を描きます。`color` は弧の始まりから終わりまで（0〜1）の
+/// 位置の色です。動かしません。
 pub(crate) fn paint_arc(
     ui: &Ui,
     center: Pos2,
     radius: f32,
     thickness: f32,
     ratio: f32,
-    color: Color32,
+    color: impl Fn(f32) -> Color32 + Copy + Send + Sync + 'static,
 ) {
     let ratio = ratio.clamp(0.0, 1.0);
     if ratio <= 0.0 {
@@ -66,16 +104,26 @@ pub(crate) fn paint_arc(
     let points: Vec<Pos2> = (0..=steps)
         .map(|step| at(ratio * step as f32 / steps as f32))
         .collect();
-    let stroke = Stroke::new(thickness, color);
+    let stroke = PathStroke::new_uv(thickness, move |_bounds: Rect, pos: Pos2| {
+        let offset = pos - center;
+        let turn = (offset.x.atan2(-offset.y) / TAU).rem_euclid(1.0);
+        // 線のにじみは弧の端の少し外にも出る。始まりより手前に出た分は、始まりの色にする。
+        color(if turn > (1.0 + ratio) / 2.0 {
+            0.0
+        } else {
+            (turn / ratio).min(1.0)
+        })
+    });
     let painter = ui.painter();
     if ratio >= 1.0 {
         // 閉じた輪に端は無い（最後の点は始まりと同じなので除く）。
-        painter.add(Shape::closed_line(points[..steps].to_vec(), stroke));
+        let ring = points[..steps].to_vec();
+        painter.add(Shape::Path(PathShape::closed_line(ring, stroke)));
         return;
     }
-    painter.add(Shape::line(points, stroke));
-    painter.circle_filled(at(0.0), thickness / 2.0, color);
-    painter.circle_filled(at(ratio), thickness / 2.0, color);
+    painter.add(Shape::Path(PathShape::line(points, stroke)));
+    painter.circle_filled(at(0.0), thickness / 2.0, color(0.0));
+    painter.circle_filled(at(ratio), thickness / 2.0, color(1.0));
 }
 
 /// `--grad-flow`: 端がつながる並び（#d4835c → #9083cf → #6d9ccf → #9083cf → #d4835c）。

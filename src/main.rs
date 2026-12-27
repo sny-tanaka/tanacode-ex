@@ -1,14 +1,17 @@
 mod app;
 mod app_menu;
+mod app_nap;
 mod app_update;
 mod archive_retention;
 mod aside;
 mod ask;
 mod attachment;
 mod avatar;
+mod avatar_id;
 mod background;
 mod browser;
 mod browser_act;
+mod browser_automation;
 mod browser_hosts;
 mod card;
 #[cfg_attr(
@@ -32,6 +35,7 @@ mod config_tools;
 mod context_view;
 mod context_window;
 mod control_chars;
+mod core;
 mod db;
 mod delegation;
 mod delegation_facts;
@@ -43,6 +47,7 @@ mod editor;
 mod elicitation;
 mod explorer;
 mod export;
+mod face_image;
 mod file_drop;
 mod file_links;
 mod file_ref;
@@ -51,13 +56,16 @@ mod fx;
 mod git;
 mod git_marks;
 mod handover;
+mod icon_id;
 mod icons;
+mod image_dirs;
 mod image_view;
 mod import;
 mod inbox;
 mod irreversible;
 mod judge;
 mod jump_latest;
+mod l10n;
 mod last_place;
 mod leftover;
 mod licenses;
@@ -70,6 +78,7 @@ mod local_page;
 mod locale;
 mod lsp;
 mod markdown;
+mod markdown_text;
 mod masking;
 mod master_ask;
 mod mcp;
@@ -77,6 +86,7 @@ mod mcp_auth;
 mod mcp_tools;
 mod memo;
 mod node_modules;
+mod notice;
 mod notify;
 mod onepassword;
 mod output_styles;
@@ -121,6 +131,7 @@ mod request_room;
 mod review;
 mod runtime;
 mod saved;
+mod saves;
 mod scheduled;
 mod scm_tree;
 mod scm_view;
@@ -128,11 +139,15 @@ mod search;
 mod search_view;
 mod session_scope;
 mod settings;
+mod shared;
+mod shell_path;
 mod shell_script;
 mod shortcuts;
 mod single_instance;
 mod skills;
+mod stall;
 mod stamp;
+mod stamp_view;
 mod status;
 mod status_ui;
 mod steer;
@@ -142,6 +157,8 @@ mod terminal;
 mod terminal_input;
 mod terminal_screen;
 mod terminal_view;
+#[cfg(test)]
+mod test_env;
 #[cfg(test)]
 mod test_wait;
 mod theme;
@@ -267,6 +284,8 @@ fn main() -> eframe::Result {
         }
         None => None,
     };
+    // CLI やコマンドを最初に起動するときに待たせないよう、先に取得しておく。
+    shell_path::warm_up();
     #[cfg(target_os = "macos")]
     repeat_held_keys();
     let viewport = egui::ViewportBuilder::default()

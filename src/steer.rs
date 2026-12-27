@@ -7,7 +7,7 @@
 //!   順番待ちに戻ります（[`News::Returned`]）。CLI が落ちたときなど、どちらか分からなければ（[`News::Unknown`]）自動では
 //!   送り直さず、もう一度送るかを人が選びます。だから失わず、二重にも届きません。
 //!
-//! ここは画面にも通信にも触らない判断だけを持ちます。順番待ちの書き換えは `app_steer`、切れ目の判断は `runtime` です。
+//! ここは画面にも通信にも触らない判断だけを持ちます。順番待ちの書き換えは `core::steering`、切れ目の判断は `runtime` です。
 
 use crate::handover::Undelivered;
 use crate::judge::Added;
@@ -39,24 +39,13 @@ enum Fit {
     Notice,
 }
 
-/// 依頼を誰が書いたか（`judge::Task` から決める）。
+/// 依頼を誰が書いたか（`Core::delivery_writer` が決める）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Writer {
     User,
     Agent,
     /// アプリの知らせと、質問への回答。
     Notice,
-}
-
-impl Writer {
-    pub(crate) fn of(task: &crate::judge::Task) -> Self {
-        use crate::judge::Task;
-        match task {
-            Task::User(_) => Self::User,
-            Task::OtherAgent(_) | Task::OwnNote => Self::Agent,
-            Task::App | Task::Resume | Task::Answers(_) => Self::Notice,
-        }
-    }
 }
 
 /// 依頼の投稿が全部同じスレッドにあれば、その場所。1 対 1 の依頼なら会話。

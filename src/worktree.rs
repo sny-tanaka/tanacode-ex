@@ -25,7 +25,7 @@ pub(crate) struct Worktree {
 }
 
 async fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let output = Command::from(crate::git::command())
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -406,7 +406,7 @@ async fn local_only(gitdir: &Path) -> bool {
     let data = |args: &'static [&'static str]| {
         let gitdir = gitdir.to_path_buf();
         async move {
-            let output = Command::new("git")
+            let output = Command::from(crate::git::command())
                 .arg("--git-dir")
                 .arg(&gitdir)
                 // deinit したあとは、データに書かれた作業フォルダ（core.worktree）がもう無く、git が動けない。
@@ -539,7 +539,7 @@ const BACKUP_INDEX: &str = "tanacode-ex-backup-index";
 
 /// `git` に環境変数を足して動かします（控えを作るときの一時的なインデックスと書き手）。
 async fn git_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
-    let output = Command::new("git")
+    let output = Command::from(crate::git::command())
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -607,6 +607,43 @@ pub(crate) mod tests {
         assert_eq!(slug("8d0bb523-1072-4563"), "8d0bb523-1072-4563");
         assert_eq!(slug("日本語だけ"), "");
         assert_eq!(slug(&"a".repeat(80)).len(), 40);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn 作成時のフックからユーザーの_path_のコマンドが見つかる() {
+        use crate::shell_path::tests::{FixedPath, script};
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path());
+        let tools = tempfile::tempdir().unwrap();
+        let ran = tools.path().join("ran");
+        script(
+            &tools.path().join("tanacode-ex-test-hook-tool"),
+            &format!("echo ran > '{}'", ran.display()),
+        );
+        let hooks = dir.path().join(".git/hooks");
+        script(
+            &hooks.join("post-checkout"),
+            "tanacode-ex-test-hook-tool || true",
+        );
+        // ユーザーの設定にある core.hooksPath の影響を受けないようにする。
+        git(
+            dir.path(),
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        )
+        .await
+        .unwrap();
+        create(dir.path(), "without").await.unwrap();
+        assert!(!ran.exists());
+
+        let _path = FixedPath::before_current(tools.path());
+        create(dir.path(), "with").await.unwrap();
+        assert!(ran.exists());
+        std::fs::remove_file(&ran).unwrap();
+        git_env(dir.path(), &["checkout", "-q", "HEAD"], &[])
+            .await
+            .unwrap();
+        assert!(ran.exists());
     }
 
     #[tokio::test]

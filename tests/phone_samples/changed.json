@@ -1,0 +1,527 @@
+{
+  "answers": {
+    "comment": {
+      "state": "done"
+    },
+    "import_list": {
+      "more": 0,
+      "rows": [
+        {
+          "id": "abc",
+          "note": "/work · <clock>",
+          "title": "前の会話の依頼"
+        }
+      ],
+      "state": "ready"
+    },
+    "import_open": {
+      "channels": [
+        {
+          "id": "channel-0",
+          "label": "#general"
+        },
+        {
+          "id": "channel-1",
+          "label": "#別の話題"
+        }
+      ],
+      "connection": "claude",
+      "connections": [
+        {
+          "id": "claude",
+          "label": "Claude"
+        }
+      ],
+      "state": "ready"
+    },
+    "import_take": {
+      "state": "loading"
+    },
+    "import_wait": {
+      "agent": "agent-imported",
+      "state": "done"
+    },
+    "install": {
+      "state": "done"
+    },
+    "plugin_command": {
+      "state": "done"
+    },
+    "translated": {
+      "state": "ready",
+      "text": "訳した文"
+    },
+    "translating": {
+      "state": "loading"
+    },
+    "uncomment": {
+      "state": "done"
+    }
+  },
+  "shown": {
+    "attached_files": null,
+    "browsers": {
+      "agent-0": "[Owner { key: \"agent-0\", label: \"@claude\" }, Owner { key: \"agent-1\", label: \"@a\" }, Owner { key: \"agent-2\", label: \"@b\" }, Owner { key: \"agent-imported\", label: \"@claude-2\" }, Owner { key: \"channel:channel-0\", label: \"@user\" }]",
+      "agent-1": "[Owner { key: \"agent-0\", label: \"@claude\" }, Owner { key: \"agent-1\", label: \"@a\" }, Owner { key: \"agent-2\", label: \"@b\" }, Owner { key: \"agent-imported\", label: \"@claude-2\" }, Owner { key: \"channel:channel-0\", label: \"@user\" }]",
+      "agent-2": "[Owner { key: \"agent-0\", label: \"@claude\" }, Owner { key: \"agent-1\", label: \"@a\" }, Owner { key: \"agent-2\", label: \"@b\" }, Owner { key: \"agent-imported\", label: \"@claude-2\" }, Owner { key: \"channel:channel-0\", label: \"@user\" }]",
+      "agent-3": "[Owner { key: \"agent-3\", label: \"@claude\" }, Owner { key: \"channel:channel-1\", label: \"@user\" }]",
+      "agent-imported": "[Owner { key: \"agent-0\", label: \"@claude\" }, Owner { key: \"agent-1\", label: \"@a\" }, Owner { key: \"agent-2\", label: \"@b\" }, Owner { key: \"agent-imported\", label: \"@claude-2\" }, Owner { key: \"channel:channel-0\", label: \"@user\" }]"
+    },
+    "conversations": {
+      "agent-1": {
+        "asks": [],
+        "busy": true,
+        "context": 0,
+        "items": [
+          {
+            "kind": "user",
+            "row": "<id>",
+            "text": "サンプルを直して"
+          },
+          {
+            "kind": "thinking",
+            "text": "どこを直すか考えます"
+          },
+          {
+            "header": "#general で @hana から",
+            "kind": "mention",
+            "text": "急ぎです"
+          },
+          {
+            "kind": "assistant",
+            "label": "Claude Code · example-model",
+            "row": "<id>",
+            "text": "**直します。**\n\n- `src/sample.rs`"
+          },
+          {
+            "danger": true,
+            "kind": "notice",
+            "text": "接続が切れました"
+          },
+          {
+            "caption": "",
+            "files": [
+              {
+                "name": "1234-表.csv",
+                "note": "見つかりません",
+                "path": "1234-表.csv",
+                "video": false
+              }
+            ],
+            "kind": "files",
+            "title": ""
+          },
+          {
+            "count": 2,
+            "kind": "tools",
+            "rows": [
+              {
+                "detail": false,
+                "file": "README.md",
+                "id": "tool-1",
+                "key": "6/0",
+                "line": null,
+                "name": "read_workspace_file",
+                "state": "done",
+                "summary": "README.md"
+              },
+              {
+                "detail": true,
+                "file": null,
+                "id": "tool-2",
+                "key": "6/1",
+                "line": null,
+                "name": "run_command",
+                "state": "failed",
+                "summary": "make sample"
+              }
+            ]
+          },
+          {
+            "kind": "assistant",
+            "label": "",
+            "row": "<id>",
+            "text": "続けます。"
+          },
+          {
+            "kind": "assistant",
+            "label": "",
+            "row": "<id>",
+            "text": "This sample reply is written in English."
+          },
+          {
+            "danger": true,
+            "kind": "notice",
+            "text": "sample-lsp@example をインストールできませんでした。\n詳しい内容は Mac で確認できます。"
+          }
+        ],
+        "key": "agent-1",
+        "lsp_offer": null,
+        "more": false,
+        "name": "a",
+        "next_waits": false,
+        "offer": false,
+        "omitted": 0,
+        "permission": null,
+        "plugin_commands": [],
+        "question": null,
+        "queue": null,
+        "queue_seq": 0,
+        "reviews": [
+          {
+            "place": "README.md:1",
+            "text": "見出しを短く"
+          }
+        ],
+        "run": "",
+        "scheduled": [
+          {
+            "at": 4000000000,
+            "by": "エージェントの予約",
+            "files": 0,
+            "fixed": false,
+            "id": "<id>",
+            "mine": false,
+            "missed": false,
+            "quote": false,
+            "status": null,
+            "text": "あとで見る"
+          }
+        ],
+        "stopping": false,
+        "tasks": [],
+        "title": "サンプルを直して",
+        "todos": [
+          {
+            "cards": [
+              {
+                "mark": "current",
+                "title": "読む"
+              },
+              {
+                "mark": "pending",
+                "title": "直す"
+              }
+            ],
+            "current": "読む",
+            "done": 0,
+            "id": 1,
+            "name": "やること",
+            "total": 2
+          }
+        ],
+        "translates": true,
+        "walk": {
+          "aside": false,
+          "current": 0,
+          "open": true,
+          "place": "src/sample.rs:1-2",
+          "seq": 1,
+          "title": "サンプルの案内",
+          "total": 1
+        }
+      },
+      "agent-imported": {
+        "asks": [],
+        "busy": false,
+        "context": 0,
+        "items": [
+          {
+            "kind": "user",
+            "row": "<id>",
+            "text": "前の会話の依頼"
+          }
+        ],
+        "key": "agent-imported",
+        "lsp_offer": null,
+        "more": false,
+        "name": "claude-2",
+        "next_waits": false,
+        "offer": false,
+        "omitted": 0,
+        "permission": null,
+        "plugin_commands": [],
+        "question": null,
+        "queue": null,
+        "queue_seq": 0,
+        "reviews": [],
+        "run": null,
+        "scheduled": [],
+        "stopping": false,
+        "tasks": [],
+        "title": "前の会話の依頼",
+        "todos": [],
+        "translates": true,
+        "walk": null
+      },
+      "view:later": {
+        "items": [
+          {
+            "done": false,
+            "from": {
+              "key": "user",
+              "name": "user"
+            },
+            "kind": "news",
+            "open": "thread:channel-0:post-1",
+            "post": "post-1",
+            "remind": 4000000000,
+            "row": "post-1",
+            "text": "2 つ目",
+            "time": 1600000120,
+            "unread": false,
+            "what": "later",
+            "where": "#general"
+          },
+          {
+            "done": false,
+            "from": {
+              "key": "user",
+              "name": "user"
+            },
+            "kind": "news",
+            "open": "thread:channel-0:post-0",
+            "post": "post-0",
+            "remind": null,
+            "row": "post-0",
+            "text": "1 つ目",
+            "time": 1600000060,
+            "unread": false,
+            "what": "later",
+            "where": "#general"
+          }
+        ],
+        "key": "view:later",
+        "kind": "view",
+        "more": false,
+        "omitted": 0
+      },
+      "view:threads": {
+        "items": [
+          {
+            "count": 3,
+            "from": {
+              "key": "agent-1",
+              "name": "a"
+            },
+            "kind": "thread",
+            "mentions": 2,
+            "open": "thread:channel-0:post-0",
+            "row": "post-0",
+            "text": "許可してください",
+            "time": 1600000300,
+            "title": "1 つ目",
+            "unread": true,
+            "where": "#general"
+          }
+        ],
+        "key": "view:threads",
+        "kind": "view",
+        "more": false,
+        "omitted": 0
+      }
+    },
+    "faces": {
+      "members": {
+        "agent-0": "<png 82b67c6b>",
+        "agent-1": "<png 93dc2c72>",
+        "agent-2": "<png 41e8c585>",
+        "agent-3": "<png 90ba07bc>",
+        "agent-imported": "<png c08f1a79>"
+      },
+      "stamps": [
+        {
+          "auto": false,
+          "image": "<png 4b7dbfcf>",
+          "label": "LGTM",
+          "meaning": "承認。この内容で進めてよい",
+          "name": "LGTM"
+        },
+        {
+          "auto": false,
+          "image": "<png df31d2b3>",
+          "label": "No",
+          "meaning": "却下。この案はやめる",
+          "name": "No"
+        },
+        {
+          "auto": false,
+          "image": "<png 723d8e98>",
+          "label": "続けて",
+          "meaning": "この方針のまま先へ進めて",
+          "name": "続けて"
+        },
+        {
+          "auto": false,
+          "image": "<png 1b1210ea>",
+          "label": "待って",
+          "meaning": "いったん手を止めて",
+          "name": "待って"
+        },
+        {
+          "auto": false,
+          "image": "<png 94277dac>",
+          "label": "やり直し",
+          "meaning": "別のやり方でもう一度",
+          "name": "やり直し"
+        },
+        {
+          "auto": false,
+          "image": "<png dd618d79>",
+          "label": "？",
+          "meaning": "よく分からないので説明して",
+          "name": "？"
+        },
+        {
+          "auto": false,
+          "image": "<png 7d28400a>",
+          "label": "短く",
+          "meaning": "もっと短く・要点だけに",
+          "name": "短く"
+        },
+        {
+          "auto": false,
+          "image": "<png 823e2bc9>",
+          "label": "テストして",
+          "meaning": "動作を確認して",
+          "name": "テストして"
+        },
+        {
+          "auto": false,
+          "image": "<png 6f270c69>",
+          "label": "PR にして",
+          "meaning": "ここまでをプルリクエストにまとめて",
+          "name": "PR にして"
+        },
+        {
+          "auto": true,
+          "image": "<png 98fbcdfe>",
+          "label": "見ました",
+          "meaning": "見ました・受け取りました",
+          "name": "見ました"
+        }
+      ]
+    },
+    "list": {
+      "archived": 0,
+      "channels": [
+        {
+          "agents": [
+            {
+              "background": false,
+              "busy": true,
+              "key": "agent-0",
+              "name": "claude",
+              "title": "",
+              "unread": false,
+              "waiting": true
+            },
+            {
+              "background": false,
+              "busy": true,
+              "key": "agent-1",
+              "name": "a",
+              "title": "サンプルを直して",
+              "unread": false,
+              "waiting": false
+            },
+            {
+              "background": false,
+              "busy": true,
+              "key": "agent-2",
+              "name": "b",
+              "title": "",
+              "unread": false,
+              "waiting": true
+            },
+            {
+              "background": false,
+              "busy": false,
+              "key": "agent-imported",
+              "name": "claude-2",
+              "title": "前の会話の依頼",
+              "unread": false,
+              "waiting": false
+            }
+          ],
+          "archived": 1,
+          "hears_all": false,
+          "id": "channel-0",
+          "key": "channel:channel-0",
+          "master": "agent-0",
+          "mentions": 3,
+          "name": "general",
+          "unread": true
+        },
+        {
+          "agents": [
+            {
+              "background": false,
+              "busy": false,
+              "key": "agent-3",
+              "name": "claude",
+              "title": "",
+              "unread": false,
+              "waiting": true
+            }
+          ],
+          "archived": 0,
+          "hears_all": false,
+          "id": "channel-1",
+          "key": "channel:channel-1",
+          "master": "agent-3",
+          "mentions": 1,
+          "name": "別の話題",
+          "unread": true
+        }
+      ],
+      "me": {
+        "name": "user",
+        "status": "active"
+      },
+      "unread": {
+        "awaits": 5,
+        "later": 2,
+        "mentions": 2,
+        "threads": {
+          "mentions": 2,
+          "new": true
+        }
+      }
+    },
+    "list_depths": {
+      "view:later": 18446744073709551615,
+      "view:threads": 18446744073709551615
+    },
+    "pending": {
+      "agent-0": true,
+      "agent-2": true,
+      "agent-3": true
+    },
+    "places": {
+      "view:later": true,
+      "view:threads": true
+    },
+    "resync": 1,
+    "terminals": {
+      "agent-0": "TerminalPlaces { owner: \"channel-0\", places: [Place { tag: None, label: \"#general の作業フォルダで開く\", cwd: \"/work\" }, Place { tag: Some(\"@b\"), label: \"@b の作業フォルダで開く\", cwd: \"/work/own\" }, Place { tag: Some(\"@claude-2\"), label: \"@claude-2 の作業フォルダで開く\", cwd: \"/work\" }] }",
+      "agent-1": "TerminalPlaces { owner: \"channel-0\", places: [Place { tag: None, label: \"#general の作業フォルダで開く\", cwd: \"/work\" }, Place { tag: Some(\"@b\"), label: \"@b の作業フォルダで開く\", cwd: \"/work/own\" }, Place { tag: Some(\"@claude-2\"), label: \"@claude-2 の作業フォルダで開く\", cwd: \"/work\" }] }",
+      "agent-2": "TerminalPlaces { owner: \"channel-0\", places: [Place { tag: None, label: \"#general の作業フォルダで開く\", cwd: \"/work\" }, Place { tag: Some(\"@b\"), label: \"@b の作業フォルダで開く\", cwd: \"/work/own\" }, Place { tag: Some(\"@claude-2\"), label: \"@claude-2 の作業フォルダで開く\", cwd: \"/work\" }] }",
+      "agent-3": "TerminalPlaces { owner: \"channel-1\", places: [Place { tag: None, label: \"#別の話題 の作業フォルダで開く\", cwd: \"/work/other\" }] }",
+      "agent-imported": "TerminalPlaces { owner: \"channel-0\", places: [Place { tag: None, label: \"#general の作業フォルダで開く\", cwd: \"/work\" }, Place { tag: Some(\"@b\"), label: \"@b の作業フォルダで開く\", cwd: \"/work/own\" }, Place { tag: Some(\"@claude-2\"), label: \"@claude-2 の作業フォルダで開く\", cwd: \"/work\" }] }"
+    },
+    "tools": {
+      "agent-1": {
+        "6/1": "ToolShown { name: \"run_command\", arguments: None, output: Some(\"失敗しました\"), failed: true, patch: None }"
+      }
+    },
+    "user_icon": "<png 9edb1be5>",
+    "workspaces": {
+      "agent-0": "Workspace { root: \"/work\", added: [] }",
+      "agent-1": "Workspace { root: \"/work\", added: [] }",
+      "agent-2": "Workspace { root: \"/work/own\", added: [] }",
+      "agent-3": "Workspace { root: \"/work/other\", added: [] }",
+      "agent-imported": "Workspace { root: \"/work\", added: [] }"
+    }
+  }
+}

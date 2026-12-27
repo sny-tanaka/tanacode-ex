@@ -17,6 +17,7 @@
 //!   移動とポップアップを許しません。決まりの中身は `local_page.rs` にあります。
 //!   ビューは右の枠のタブと同時に出せます（[`place`] と [`place_page`]。どちらも [`end_frame`] が置く）。
 
+use crate::browser_automation::{self as automation, FirstLoad, Load};
 use crate::local_page::{self, LocalPage, PageError, PageId, Pages};
 use crate::web_search::{HiddenBrowser, RenderError, RenderFuture, Rendered};
 use cef::{
@@ -24,7 +25,7 @@ use cef::{
     CefString, CefStringVisitor, Client, CommandLine, DevToolsMessageObserver, DictionaryValue,
     DownloadHandler, DownloadItem, DownloadItemCallback, Errorcode, Frame, ImplApp,
     ImplBeforeDownloadCallback, ImplBrowser, ImplBrowserHost, ImplBrowserProcessHandler,
-    ImplCefStringVisitor, ImplClient, ImplCommandLine, ImplCookieManager,
+    ImplCallback, ImplCefStringVisitor, ImplClient, ImplCommandLine, ImplCookieManager,
     ImplDevToolsMessageObserver, ImplDownloadHandler, ImplDownloadItem, ImplDownloadItemCallback,
     ImplFrame, ImplKeyboardHandler, ImplLifeSpanHandler, ImplLoadHandler, ImplPostData,
     ImplPostDataElement, ImplRequest, ImplRequestHandler, ImplResourceHandler,
@@ -48,7 +49,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     os::fd::FromRawFd,
     path::Path,
@@ -169,7 +170,7 @@ struct Host {
     /// ブラウザの番号（CEF の identifier）ごとの targetId。
     targets: HashMap<i32, String>,
     /// targetId を聞くためのつなぎ（落とすと外れる）。
-    observers: HashMap<i32, Registration>,
+    observers: HashMap<i32, Vec<Registration>>,
     /// このフレームで出すもの（右の枠のタブ・アプリの中だけのページと、egui の EmbeddedView の id）。
     wanted: Vec<(Slot, egui::Id)>,
     /// 今出しているもの（どれも、egui が空けた場所に置いている）。
@@ -243,6 +244,7 @@ pub(crate) fn start(parent: *mut std::ffi::c_void, data: Option<&Path>) {
         // クッキーを暗号化する鍵を、Chrome と分けてキーチェーンに置く。
         keychain_service_name: CefString::from("tanacode-ex Browser Safe Storage"),
         keychain_account_name: CefString::from("tanacode-ex Browser"),
+        user_agent_product: CefString::from(user_agent_product().as_str()),
         ..Default::default()
     };
     let args = cef::args::Args::new();
@@ -261,7 +263,7 @@ pub(crate) fn start(parent: *mut std::ffi::c_void, data: Option<&Path>) {
     HOST.with(|host| {
         *host.borrow_mut() = Some(Host {
             parent,
-            client: TanacodeClient::new(None),
+            client: TanacodeClient::new(None, None),
             browsers: HashMap::new(),
             targets: HashMap::new(),
             observers: HashMap::new(),
@@ -274,6 +276,16 @@ pub(crate) fn start(parent: *mut std::ffi::c_void, data: Option<&Path>) {
     crate::web_search::install(Arc::new(HiddenSearch));
     crate::read_media::install(Arc::new(PdfPageImages));
     heartbeat();
+}
+
+/// User-Agent の `Chrome/…` の部分に、このアプリの名前を加えます。User-Agent 全体（`user_agent`）を指定すると、
+/// Client Hints の `fullVersionList` が空になり、User-Agent と食い違います。
+fn user_agent_product() -> String {
+    format!(
+        "Chrome/{}.0.0.0 tanacode-ex/{}",
+        cef::sys::CHROME_VERSION_MAJOR,
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 /// 内蔵ブラウザの [`crate::browser::Launcher`]。CDP のつなぎを返します（このプロセスの中なので、子プロセスは無し）。
@@ -1301,14 +1313,148 @@ impl HiddenBrowser for HiddenSearch {
     }
 }
 
+/// 検索のページを作るときの空のページ。
+const BLANK_PAGE: &str = "about:blank";
+
+/// 検索のページが `url` へ移ってよいか。空のページは、検索の URL を開き始める前（`opened` が false）だけ。
+fn search_may_open(url: &str, opened: bool) -> bool {
+    url.starts_with("https://") || url.starts_with("http://") || (url == BLANK_PAGE && !opened)
+}
+
+/// 検索のページの始め方。検索はエージェントの操作なので、空のページで作って `navigator.webdriver` を true にし、
+/// 済んでから `url` を開きます（`url` で作ると、最初のスクリプトに間に合わない）。
+#[derive(Clone)]
+struct SearchStart {
+    url: String,
+    /// `url` を開き始めたか。
+    opened: Arc<AtomicBool>,
+}
+
+fn send_dev_tools(browser: &Browser, method: &str, params: &Value) -> Option<i32> {
+    let id = NEXT_MESSAGE.fetch_add(1, Ordering::SeqCst);
+    send_dev_tools_as(browser, id, method, params).then_some(id)
+}
+
+fn send_dev_tools_as(browser: &Browser, id: i32, method: &str, params: &Value) -> bool {
+    let text = automation::message(id, method, params);
+    browser
+        .host()
+        .is_some_and(|host| host.send_dev_tools_message(Some(text.as_bytes())) != 0)
+}
+
+/// 検索のページを「自動操作中」にします。返事は [`SearchAutomation`] に届きます。
+fn automate_search(browser: &mut Browser, reply: &SearchReply, start: &SearchStart) {
+    let failed = || {
+        reply_once(
+            reply,
+            Err(RenderError::Failed(SEARCH_NOT_STARTED.to_owned())),
+        );
+    };
+    let Some(browser_host) = browser.host() else {
+        return failed();
+    };
+    let asked = NEXT_MESSAGE.fetch_add(1, Ordering::SeqCst);
+    let mut observer = SearchAutomation::new(asked, reply.clone(), start.clone());
+    let Some(registration) = browser_host.add_dev_tools_message_observer(Some(&mut observer))
+    else {
+        return failed();
+    };
+    let id = browser.identifier();
+    HOST.with(|host| {
+        if let Some(host) = host.borrow_mut().as_mut() {
+            host.observers.entry(id).or_default().push(registration);
+        }
+    });
+    // フレームは止めずに設定する（この接続では、止めたフレームを動かせない）。
+    let frames = automation::auto_attach_params(true, false, false);
+    if send_dev_tools(browser, automation::AUTO_ATTACH, &frames).is_none()
+        || !send_dev_tools_as(
+            browser,
+            asked,
+            automation::OVERRIDE,
+            &automation::override_params(true),
+        )
+    {
+        failed();
+    }
+}
+
+const SEARCH_NOT_STARTED: &str = "検索のページを自動操作中の状態にできませんでした。";
+
+// asked: `navigator.webdriver` を true にするメッセージの番号。
+wrap_dev_tools_message_observer! {
+    struct SearchAutomation {
+        asked: i32,
+        reply: SearchReply,
+        start: SearchStart,
+    }
+
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_method_result(
+            &self,
+            browser: Option<&mut Browser>,
+            message_id: ::std::os::raw::c_int,
+            success: ::std::os::raw::c_int,
+            _result: Option<&[u8]>,
+        ) {
+            if message_id != self.asked {
+                return;
+            }
+            let frame = browser
+                .filter(|_| success != 0)
+                .and_then(|browser| browser.main_frame());
+            let Some(frame) = frame else {
+                reply_once(
+                    &self.reply,
+                    Err(RenderError::Failed(SEARCH_NOT_STARTED.to_owned())),
+                );
+                return;
+            };
+            self.start.opened.store(true, Ordering::SeqCst);
+            frame.load_url(Some(&CefString::from(self.start.url.as_str())));
+        }
+
+        fn on_dev_tools_event(
+            &self,
+            browser: Option<&mut Browser>,
+            method: Option<&CefString>,
+            params: Option<&[u8]>,
+        ) {
+            let (Some(browser), Some(method)) = (browser, method) else {
+                return;
+            };
+            let Ok(params) = serde_json::from_slice::<Value>(params.unwrap_or_default()) else {
+                return;
+            };
+            let Some(path) = automation::attached_frame(&method.to_string(), &params) else {
+                return;
+            };
+            for (method, params) in [
+                (automation::OVERRIDE, automation::override_params(true)),
+                (
+                    automation::AUTO_ATTACH,
+                    automation::auto_attach_params(true, false, false),
+                ),
+            ] {
+                let (method, params) = automation::to_frame(&path, method, &params);
+                let _ = send_dev_tools(browser, &method, &params);
+            }
+        }
+    }
+}
+
 fn create_search_page(page: PageId, url: &str, reply: SearchReply, hold: SearchHold) {
     // 作る前に閉じたページ（時間切れ）は作らない。ブラウザが無いので、枠はここで離す。
     if !lock(&PAGES).is_open(page) {
         release(&hold);
         return;
     }
-    let client = SearchClient::new(page, reply.clone(), hold.clone());
-    let failure = match create_parked_browser(page, url, Profile::Search, client) {
+    let start = SearchStart {
+        url: url.to_owned(),
+        opened: Arc::default(),
+    };
+    let client = SearchClient::new(page, reply.clone(), hold.clone(), start);
+    let failure = match create_parked_browser(page, BLANK_PAGE, Profile::Search, client) {
         Ok(()) => return,
         Err(NotCreated::NoHost) => RenderError::NotReady,
         Err(NotCreated::NoBrowser) => {
@@ -1331,30 +1477,39 @@ fn read_search_source(page: PageId, reply: SearchReply) {
         return;
     };
     let url = CefString::from(&frame.url()).to_string();
+    if url == BLANK_PAGE {
+        return;
+    }
     let mut visitor = SearchSource::new(url, reply);
     frame.source(Some(&mut visitor));
 }
 
 // page: このブラウザが描く、見えない検索のページの番号。reply: 描き終えた中身を返す口。
-// hold: 同時に開くページの数の枠（閉じ終えたときに離す）。
+// hold: 同時に開くページの数の枠（閉じ終えたときに離す）。start: ページの始め方。
 wrap_client! {
     struct SearchClient {
         page: PageId,
         reply: SearchReply,
         hold: SearchHold,
+        start: SearchStart,
     }
 
     impl Client {
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-            Some(SearchLifeSpan::new(self.page, self.reply.clone(), self.hold.clone()))
+            Some(SearchLifeSpan::new(
+                self.page,
+                self.reply.clone(),
+                self.hold.clone(),
+                self.start.clone(),
+            ))
         }
 
         fn load_handler(&self) -> Option<LoadHandler> {
-            Some(SearchLoad::new(self.page, self.reply.clone()))
+            Some(SearchLoad::new(self.page, self.reply.clone(), self.start.clone()))
         }
 
         fn request_handler(&self) -> Option<RequestHandler> {
-            Some(SearchRequests::new())
+            Some(SearchRequests::new(self.start.clone()))
         }
 
         fn download_handler(&self) -> Option<DownloadHandler> {
@@ -1368,6 +1523,7 @@ wrap_life_span_handler! {
         page: PageId,
         reply: SearchReply,
         hold: SearchHold,
+        start: SearchStart,
     }
 
     impl LifeSpanHandler {
@@ -1395,6 +1551,7 @@ wrap_life_span_handler! {
             if let Some(browser) = browser {
                 // targetId を控えて、エージェントのブラウザのツールと人のタブの一覧から外す。
                 ask_target(browser, Some(self.page));
+                automate_search(browser, &self.reply, &self.start);
             }
         }
 
@@ -1420,6 +1577,7 @@ wrap_load_handler! {
     struct SearchLoad {
         page: PageId,
         reply: SearchReply,
+        start: SearchStart,
     }
 
     impl LoadHandler {
@@ -1430,7 +1588,8 @@ wrap_load_handler! {
             _can_go_back: ::std::os::raw::c_int,
             _can_go_forward: ::std::os::raw::c_int,
         ) {
-            if is_loading != 0 {
+            // 検索の URL を開く前の、空のページの読み込みは数えない。
+            if is_loading != 0 || !self.start.opened.load(Ordering::SeqCst) {
                 return;
             }
             let (page, reply) = (self.page, self.reply.clone());
@@ -1458,7 +1617,9 @@ wrap_load_handler! {
 }
 
 wrap_request_handler! {
-    struct SearchRequests;
+    struct SearchRequests {
+        start: SearchStart,
+    }
 
     impl RequestHandler {
         fn on_before_browse(
@@ -1470,10 +1631,10 @@ wrap_request_handler! {
             _is_redirect: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
             let web = request.is_some_and(|request| {
-                let url = request_url(request);
-                url.starts_with("https://") || url.starts_with("http://")
+                let opened = self.start.opened.load(Ordering::SeqCst);
+                search_may_open(&request_url(request), opened)
             });
-            // 1 で移動を取り消す（http・https のほかへは移らない）。
+            // 1 で移動を取り消す（最初の空のページと、http・https のほかへは移らない）。
             i32::from(!web)
         }
 
@@ -1615,6 +1776,12 @@ wrap_app! {
             ] {
                 command_line.append_switch(Some(&CefString::from(switch)));
             }
+            // `remote-debugging-pipe` を付けると、人が操作しているタブの `navigator.webdriver` も true になる。
+            // 全体の設定は切り、エージェントが操作するタブだけを true にする（`browser::Browsers::automate`）。
+            command_line.append_switch_with_value(
+                Some(&CefString::from("disable-blink-features")),
+                Some(&CefString::from("AutomationControlled")),
+            );
         }
 
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
@@ -1634,15 +1801,21 @@ wrap_browser_process_handler! {
 }
 
 // opened: ページが開いたポップアップのブラウザなら、Chromium がどう開くと決めたか（[`opened_as`]。ほかは None）。
+// first_load: エージェントが操作しているページが開いたポップアップなら、最初の読み込みを止める物。
 // （cef の wrap マクロは、欄に注を付けられない）
 wrap_client! {
     struct TanacodeClient {
         opened: Option<crate::browser::OpenedAs>,
+        first_load: Option<PopupLoad>,
     }
 
     impl Client {
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-            Some(TanacodeLifeSpan::new(self.opened))
+            Some(TanacodeLifeSpan::new(self.opened, self.first_load.clone()))
+        }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            self.first_load.clone().map(PopupRequests::new)
         }
 
         fn keyboard_handler(&self) -> Option<KeyboardHandler> {
@@ -1736,16 +1909,140 @@ wrap_keyboard_handler! {
     }
 }
 
-// opened: このブラウザが、ページが開いたポップアップなら、Chromium がどう開くと決めたか（[`TanacodeClient`] から）。
+/// 自動操作中のページが開いたポップアップの、最初の読み込みを止める物。
+type PopupLoad = Arc<FirstLoad<Callback>>;
+
+/// ポップアップの最初の読み込みを止めておく上限。`Browsers` が引き取らなければ、`navigator.webdriver` が正しくない
+/// まま開かないように取り消す。
+const FIRST_LOAD_LIMIT: Duration = Duration::from_secs(10);
+
+/// 「自動操作中」のタブと、最初の読み込みを止めているポップアップ（どちらも targetId）。
+#[derive(Default)]
+struct AutomatedTabs {
+    on: HashSet<String>,
+    holding: HashMap<String, PopupLoad>,
+    /// targetId が CEF に分かる前に、`Browsers` が決め終えたポップアップ（[`MAX_OPENED`] まで）。
+    decided: Vec<String>,
+}
+
+impl AutomatedTabs {
+    /// このタブが開いたポップアップの最初の読み込みを止めるか（人が操作しているタブからなら止めない）。
+    fn holds_popups_of(&self, opener: Option<&str>) -> bool {
+        opener.is_some_and(|opener| self.on.contains(opener))
+    }
+}
+
+static AUTOMATED: LazyLock<Mutex<AutomatedTabs>> = LazyLock::new(Mutex::default);
+
+/// `Browsers` が、タブを「自動操作中」にするかを決めた（設定は済んでいる）。止めている読み込みがあれば続けます。
+pub(crate) fn note_automated(target: &str, on: bool) {
+    let load = {
+        let mut tabs = lock(&AUTOMATED);
+        if on {
+            tabs.on.insert(target.to_owned());
+        } else {
+            tabs.on.remove(target);
+        }
+        let load = tabs.holding.remove(target);
+        if load.is_none() {
+            if tabs.decided.len() >= MAX_OPENED {
+                tabs.decided.remove(0);
+            }
+            tabs.decided.push(target.to_owned());
+        }
+        load
+    };
+    if let Some(callback) = load.and_then(|load| load.release()) {
+        callback.cont();
+    }
+}
+
+/// ポップアップの targetId が分かった。`Browsers` が既に決めていれば読み込みを続け、まだなら決まるのを待ちます。
+fn hold_first_load(target: &str, load: PopupLoad) {
+    let decided = {
+        let mut tabs = lock(&AUTOMATED);
+        let index = tabs.decided.iter().position(|known| known == target);
+        match index {
+            Some(index) => {
+                tabs.decided.remove(index);
+                true
+            }
+            None => {
+                tabs.holding.insert(target.to_owned(), load.clone());
+                false
+            }
+        }
+    };
+    if decided && let Some(callback) = load.release() {
+        callback.cont();
+    }
+}
+
+/// このブラウザのページが開くポップアップの、最初の読み込みを止めるか。
+fn holds_popups(browser: &Browser) -> bool {
+    let id = browser.identifier();
+    let target = HOST.with(|host| host.borrow().as_ref()?.targets.get(&id).cloned());
+    lock(&AUTOMATED).holds_popups_of(target.as_deref())
+}
+
+wrap_request_handler! {
+    struct PopupRequests {
+        load: PopupLoad,
+    }
+
+    impl RequestHandler {
+        fn resource_request_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+            is_navigation: ::std::os::raw::c_int,
+            _is_download: ::std::os::raw::c_int,
+            _request_initiator: Option<&CefString>,
+            _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
+        ) -> Option<ResourceRequestHandler> {
+            let main = is_navigation != 0 && frame.is_none_or(|frame| frame.is_main() != 0);
+            main.then(|| PopupResources::new(self.load.clone()))
+        }
+    }
+}
+
+wrap_resource_request_handler! {
+    struct PopupResources {
+        load: PopupLoad,
+    }
+
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+            callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            let Some(callback) = callback else {
+                return ReturnValue::CONTINUE;
+            };
+            match self.load.arrive(callback.clone()) {
+                Load::Continue => ReturnValue::CONTINUE,
+                Load::Wait => ReturnValue::CONTINUE_ASYNC,
+                Load::Cancel => ReturnValue::CANCEL,
+            }
+        }
+    }
+}
+
+// opened・first_load: このブラウザが、ページが開いたポップアップのときの値（[`TanacodeClient`] から）。
 wrap_life_span_handler! {
     struct TanacodeLifeSpan {
         opened: Option<crate::browser::OpenedAs>,
+        first_load: Option<PopupLoad>,
     }
 
     impl LifeSpanHandler {
         fn on_before_popup(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             _popup_id: ::std::os::raw::c_int,
             _target_url: Option<&CefString>,
@@ -1770,7 +2067,13 @@ wrap_life_span_handler! {
             // Chromium が決めた開き方を、このポップアップのブラウザだけの受け口に持たせる（作り終えて targetId が
             // 分かったら [`remember_target`] が結び付ける。順に組み合わせない）。
             if let Some(client) = client {
-                *client = Some(TanacodeClient::new(Some(opened_as(target_disposition))));
+                let first_load = browser
+                    .is_some_and(|browser| holds_popups(browser))
+                    .then(|| Arc::new(FirstLoad::new()));
+                *client = Some(TanacodeClient::new(
+                    Some(opened_as(target_disposition)),
+                    first_load,
+                ));
             }
             0
         }
@@ -1798,6 +2101,17 @@ wrap_life_span_handler! {
                     }
                     by_id.push((browser.identifier(), opened));
                 }
+                if let Some(load) = &self.first_load {
+                    lock(&FIRST_LOADS).push((browser.identifier(), load.clone()));
+                    let load = load.clone();
+                    if let Ok(when) = DispatchTime::try_from(FIRST_LOAD_LIMIT) {
+                        let _ = DispatchQueue::main().after(when, move || {
+                            if let Some(callback) = load.expire() {
+                                callback.cancel();
+                            }
+                        });
+                    }
+                }
                 ask_target(browser, None);
             }
         }
@@ -1809,11 +2123,16 @@ wrap_life_span_handler! {
             let id = browser.identifier();
             // targetId が分からないまま閉じたポップアップの控えも残さない。
             lock(&OPENED_BY_ID).retain(|(known, _)| *known != id);
+            lock(&FIRST_LOADS).retain(|(known, _)| *known != id);
             HOST.with(|host| {
                 if let Some(host) = host.borrow_mut().as_mut() {
                     host.observers.remove(&id);
                     if let Some(target) = host.targets.remove(&id) {
                         host.browsers.remove(&target);
+                        let mut tabs = lock(&AUTOMATED);
+                        tabs.on.remove(&target);
+                        tabs.holding.remove(&target);
+                        drop(tabs);
                         let slot = Slot::Tab(target);
                         host.shown.retain(|(shown, _)| *shown != slot);
                     }
@@ -1864,7 +2183,7 @@ fn ask_target(browser: &mut Browser, page: Option<PageId>) {
     if let Some(registration) = browser_host.add_dev_tools_message_observer(Some(&mut observer)) {
         HOST.with(|host| {
             if let Some(host) = host.borrow_mut().as_mut() {
-                host.observers.insert(id, registration);
+                host.observers.entry(id).or_default().push(registration);
             }
         });
     }
@@ -1895,6 +2214,8 @@ fn opened_as(disposition: WindowOpenDisposition) -> crate::browser::OpenedAs {
 
 /// ページが開いたポップアップのブラウザの番号 → 開き方（targetId が分かるまでの控え）。
 static OPENED_BY_ID: Mutex<Vec<(i32, crate::browser::OpenedAs)>> = Mutex::new(Vec::new());
+/// 最初の読み込みを止めているポップアップのブラウザの番号（targetId が分かるまで）。
+static FIRST_LOADS: Mutex<Vec<(i32, PopupLoad)>> = Mutex::new(Vec::new());
 /// ページが開いたポップアップの targetId → 開き方（[`take_opened_as`] で受け取る）。
 static OPENED: Mutex<Vec<(String, crate::browser::OpenedAs)>> = Mutex::new(Vec::new());
 /// 受け取られずに残った控えの上限（[`OPENED_BY_ID`]・[`OPENED`] とも。溜まり続けないように、古い物から捨てる）。
@@ -1938,6 +2259,14 @@ fn remember_target(browser: &mut Browser, target: Option<String>, page: Option<P
                 host.browsers.insert(target.clone(), browser.clone());
             }
         });
+        let load = {
+            let mut loads = lock(&FIRST_LOADS);
+            let index = loads.iter().position(|(known, _)| *known == id);
+            index.map(|index| loads.remove(index).1)
+        };
+        if let Some(load) = load {
+            hold_first_load(target, load);
+        }
         // 画面は、タブのビューができたか（`has_view`）を毎フレーム読むので、控えに入れたら起こす。
         crate::wake::wake();
     }
@@ -2075,7 +2404,7 @@ mod tests {
             },
             ..WindowInfo::default()
         };
-        let mut client = Some(TanacodeClient::new(None));
+        let mut client = Some(TanacodeClient::new(None, None));
         assert!(client.as_ref().unwrap().life_span_handler().is_some());
         use_dev_tools_parts(Some(&mut window), Some(&mut client));
         assert!(window.parent_view.is_null());
@@ -2087,6 +2416,55 @@ mod tests {
         assert!(client.keyboard_handler().is_none());
         // 渡されなかった物（None）には触らない
         use_dev_tools_parts(None, None);
+    }
+
+    #[test]
+    fn user_agent_は_chrome_のバージョンを残してアプリの名前を加える() {
+        let product = user_agent_product();
+        let version = env!("CARGO_PKG_VERSION");
+        assert!(product.starts_with("Chrome/"));
+        assert!(product.ends_with(&format!(".0.0.0 tanacode-ex/{version}")));
+    }
+
+    #[test]
+    fn 読み込みを止めるのは自動操作中のタブが開いたポップアップだけ() {
+        let mut tabs = AutomatedTabs::default();
+        tabs.on.insert("agent".to_owned());
+        assert!(tabs.holds_popups_of(Some("agent")));
+        assert!(!tabs.holds_popups_of(Some("human")));
+        assert!(!tabs.holds_popups_of(None));
+    }
+
+    #[test]
+    fn 検索のページは最初の空のページと_http_だけへ移る() {
+        assert!(search_may_open(BLANK_PAGE, false));
+        assert!(!search_may_open(BLANK_PAGE, true));
+        for opened in [false, true] {
+            assert!(search_may_open("https://www.google.com/search?q=a", opened));
+            assert!(!search_may_open("file:///etc/hosts", opened));
+        }
+    }
+
+    #[test]
+    fn ポップアップの読み込みは_browsers_が決めるのと_targetid_が分かるのと_どちらが先でも続く() {
+        for decided_first in [true, false] {
+            let target = format!("automation-test-{decided_first}");
+            let load: PopupLoad = Arc::new(FirstLoad::new());
+            if decided_first {
+                note_automated(&target, true);
+                hold_first_load(&target, load.clone());
+            } else {
+                hold_first_load(&target, load.clone());
+                assert!(lock(&AUTOMATED).holding.contains_key(&target));
+                note_automated(&target, true);
+            }
+            assert!(!lock(&AUTOMATED).holding.contains_key(&target));
+            assert!(lock(&AUTOMATED).on.contains(&target));
+            // 続けた後は、時間切れになっても取り消さない
+            assert!(load.expire().is_none());
+            note_automated(&target, false);
+            assert!(!lock(&AUTOMATED).on.contains(&target));
+        }
     }
 
     #[test]

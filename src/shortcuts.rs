@@ -341,6 +341,8 @@ pub(crate) struct Scene {
     pub modal: bool,
     /// エディタの画像のタブが ⌘+ と ⌘- を画像の拡大・縮小に使うか。
     pub image_zoom: bool,
+    /// ファイルやフォルダを選ぶシートを開いているか。
+    pub picking: bool,
 }
 
 impl Scene {
@@ -353,7 +355,14 @@ impl Scene {
             in_terminal: false,
             modal: false,
             image_zoom: false,
+            picking: false,
         }
+    }
+
+    /// ファイルやフォルダを選んでいるかを足します。
+    pub(crate) fn picking(mut self, open: bool) -> Self {
+        self.picking = open;
+        self
     }
 
     /// ターミナルの画面にキーがあるか（`terminal_view::has_focus`）を足します。
@@ -404,6 +413,10 @@ pub(crate) fn blocked_by_modal(id: Shortcut) -> bool {
 /// この画面で効くショートカットか。案内の画面では、チャンネルを作るのと設定と表示の倍率だけ。
 /// 入力欄で使うもの（⌘⇧V）は、入力欄にキーがあるときだけ。
 pub(crate) fn available(id: Shortcut, scene: Scene) -> bool {
+    // シートの後ろで画面を動かさず、キーもシートに譲る。
+    if scene.picking {
+        return false;
+    }
     if needs_composer(id) && !scene.in_composer {
         return false;
     }
@@ -707,6 +720,7 @@ mod tests {
             in_terminal: false,
             modal: false,
             image_zoom: false,
+            picking: false,
         };
         assert!(available(Shortcut::PastePlain, main(true)));
         // ページがキーを持っていれば、egui の入力欄にフォーカスが残っていても入力欄の外とみなす。
@@ -830,9 +844,12 @@ mod tests {
             in_terminal: false,
             modal: false,
             image_zoom: false,
+            picking: false,
         };
         for def in SHORTCUTS {
             assert!(available(def.id, scene(Screen::Main)));
+            // ファイルやフォルダの選択中は、どれも効かない。
+            assert!(!available(def.id, scene(Screen::Main).picking(true)));
             assert_eq!(
                 available(def.id, scene(Screen::Welcome)),
                 matches!(def.id, Shortcut::NewChannel | Shortcut::OpenSettings)

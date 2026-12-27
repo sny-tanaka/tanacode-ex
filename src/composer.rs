@@ -166,8 +166,8 @@ pub(super) struct ComposerEvents {
     pub stop: Option<StopPress>,
     /// 予約のメニューで選んだ時刻。
     pub schedule_at: Option<u64>,
-    /// クリップのボタンで選んだファイル。
-    pub picked_files: Vec<PathBuf>,
+    /// 添えるファイルを選ぶ（クリップのボタン）。
+    pub pick_files: bool,
     /// 入力欄の列に落としたファイル。
     pub dropped_files: Vec<PathBuf>,
     /// 貼ったファイル（Finder でコピーした物）。
@@ -203,8 +203,6 @@ const PASTE_CHIP_LINES: usize = 4;
 const PASTE_HEAD_CHARS: usize = 60;
 /// チップに乗せたときに出す、中身の頭の行数。
 const PASTE_TIP_LINES: usize = 12;
-/// 送るとき、本文と貼り付けた文の間に挟むもの（空行 1 つ）。
-const PASTE_SEPARATOR: &str = "\n\n";
 /// ⌘⇧V（文字のまま貼る）を押したフレームの番号を置く所。続いて届く貼り付けをチップにしない印。
 fn plain_paste_id() -> egui::Id {
     egui::Id::unique("composer_plain_paste")
@@ -396,18 +394,14 @@ impl Composer<'_> {
         );
         ui.spacing_mut().item_spacing.x = tokens::SP_4;
         // 添付（どこでも）。
-        if icon_button(
+        events.pick_files |= icon_button(
             ui,
             Icon::Paperclip,
             ButtonStyle::Ghost,
             &l.t("attach_button"),
             true,
         )
-        .clicked()
-            && let Some(paths) = rfd::FileDialog::new().pick_files()
-        {
-            events.picked_files.extend(paths);
-        }
+        .clicked();
         if let Some(agent) = &self.agent {
             let tip = if agent.folders.is_empty() {
                 l.t("added_folders_tip")
@@ -629,8 +623,7 @@ fn file_chip(ui: &mut Ui, l: &L10n, file: &Copying) -> bool {
         let percent = (file.share() * 100.0).floor() as u32;
         l.t("attach_copying").replace("{n}", &percent.to_string())
     } else {
-        info.map(|info| attach::info_line(l, &info))
-            .unwrap_or_default()
+        info.map(|info| info_line(l, &info)).unwrap_or_default()
     };
     let icon = info.map_or(Icon::File, |info| info.kind.icon());
     let (rect, response) = text_chip(ui, icon, &caption, |ui, width| {
@@ -820,16 +813,6 @@ fn plain_paste_requested(ctx: &egui::Context) -> bool {
 fn take_plain_paste_request(ctx: &egui::Context) -> bool {
     ctx.data_mut(|data| data.remove_temp::<u64>(plain_paste_id()))
         .is_some_and(|frame| ctx.cumulative_frame_nr().saturating_sub(frame) <= PLAIN_PASTE_FRAMES)
-}
-
-/// 送る文: 本文に、貼り付けた文を貼った順に続けます（間は空行 1 つ。エージェントに届く中身を欠かさない）。
-/// 本文が空なら貼り付けた文だけ。
-pub(super) fn with_pastes(text: &str, pastes: &[String]) -> String {
-    std::iter::once(text)
-        .chain(pastes.iter().map(String::as_str))
-        .filter(|part| !part.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join(PASTE_SEPARATOR)
 }
 
 /// 添付の画像の絵（描く大きさに縮めて切り抜き、中身ごとに覚えておく）。読めなければ `None`。
@@ -1400,6 +1383,7 @@ pub(super) fn schedule_buttons(l: &L10n, movable: bool) -> Vec<TrayButton<Schedu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::with_pastes;
 
     #[test]
     fn 長い貼り付けの境目は_800字より多いか4行以上() {

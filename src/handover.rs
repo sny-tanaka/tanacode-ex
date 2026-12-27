@@ -5,15 +5,22 @@
 //!
 //! - モデルが答え始めたら（[`Handover::answering`]）、依頼と、それまでに会話に入ったツールの結果は渡った。入っていた投稿に
 //!   既読を付け、渡し終えた分を控えから外す（途中で圧縮が入っても、同じ文をもう一度渡さない）。
+//! - 会話を丸ごと送る接続（API）は、応答が始まった後でも、会話が長すぎると断ることがある。そのときは会話を作り直すので、
+//!   消えると取り戻せない物（前の依頼までに渡らなかった文、ツールで読んだ投稿の既読、知らせ）は、応答を最後まで
+//!   読めたら（[`Handover::read_through`]）届いたとする。途中で止めたか失敗しても、作り直さなければ会話に全部残るので、
+//!   作業の終わりに届いたとする。
 //! - 例外は 1 つだけ。CLI が依頼を受け取り、答え始める前に人が止めて、CLI がターンを自分で終えたときも、渡ったとする
 //!   （文が CLI の会話に残り、次の依頼で必ず読まれるため）。
 //! - それより前に終わった依頼は [`Undelivered`] として残し、次の依頼で渡す。Provider 側の会話を続けるときは、抜けた
 //!   分だけを依頼の前に添える（会話の写しから始め直すと、長い会話を毎回送り直すことになるため）。
 //! - いつまでも持ち越すのは、人が止めた・つながらない・未ログイン（401）・混雑と利用枠（429・529）のときだけ。ほかの失敗まで
 //!   持ち越すと、中身のせいで断られた物で次の依頼も断られ続ける。わけはアダプターが型（[`Cause`]）で返し、ここでは誤りの文の字を見ない。
+//! - ツールの結果に添えた、終わったコマンドの知らせも、モデルが次に発言するまでは「渡す途中」として持つ。その前に終わり、
+//!   どちらの会話にも残っていなければ、届いていないことに戻す。残ったか分からないときも戻す（失うより二重に届くほうを選ぶ）。
 //! - 文が会話のどこにあるかは、字ではなく `Message` の位置（[`Undelivered::at`]）で持つ。
 
 use crate::attachment::Image;
+use crate::background::Notice;
 use crate::channel::PART_KEY;
 use crate::part::Part;
 use crate::runtime::{Message, UiEvent, UiSender};
@@ -566,16 +573,51 @@ struct State {
     taken: bool,
     /// モデルに渡った。
     delivered: bool,
+    /// 会話を丸ごと送る接続が答えを始め、まだ最後まで読んでいない。
+    answer_open: bool,
     /// ツールの結果に出したが、まだ結果が会話に入っていない投稿。
     held: Vec<ShownPost>,
     /// 結果が会話に入り、モデルの次の答えを待っている投稿。
     recorded: Vec<ShownPost>,
+    /// ツールの結果に添え、モデルが読んだとまだ分からない知らせ。
+    news: Vec<HeldNews>,
     /// 作業の切れ目で会話に足し、まだモデルに届いていない依頼（会話の中の位置と中身。1 件だけ）。
     steered: Option<(usize, Undelivered)>,
+    /// 作業の途中で会話に入り、モデルがまだ読み終えていない依頼の文（1 件だけ）。会話を作り直すときに、全文を添え直す。
+    unread_steer: Option<String>,
     /// 作業の途中で、会話を自分で持つ接続（CLI）に渡し、届いたとまだ分からない依頼（1 件だけ）。
     passed: Option<Passed>,
     /// 渡した途中の依頼のうち、届いた物に添えてあった画像。
     arrived_images: Vec<Image>,
+}
+
+/// ツールの結果に添えて渡す途中の、終わったコマンドの知らせ。捨てると、届いていないことに戻る（[`Notice`]）。
+struct HeldNews {
+    notice: Notice,
+    text: String,
+    place: Place,
+}
+
+/// 次の依頼で、モデルが読む会話。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NextTalk {
+    /// 続ける CLI の会話。`clean` は、CLI がターンを自分で終えたか。
+    Cli { clean: bool },
+    /// こちらの会話の写し（長い結果は途中で切れる）。
+    Copy,
+    /// こちらの会話の全体（API の接続）。
+    Whole,
+}
+
+/// 渡す途中の知らせが、CLI の会話に入ったか。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// まだ分からない。
+    Unknown,
+    /// 結果が CLI の出力に出た。モデルが次に発言すれば、読んだと分かる。
+    Shown,
+    /// CLI の会話に入った。CLI がターンを自分で終えれば、止めても残る。
+    Kept,
 }
 
 /// CLI に渡した途中の依頼。
@@ -597,12 +639,27 @@ impl State {
 
     /// 依頼と、この依頼で渡す控えが、モデルに渡った。投稿を知らせ、渡し終えた分を外す。
     fn deliver(&mut self) {
+        if !self.delivered {
+            self.deliver_carried();
+        }
+        self.deliver_request();
+    }
+
+    /// この依頼がモデルに渡った。
+    fn deliver_request(&mut self) {
         if std::mem::replace(&mut self.delivered, true) {
             return;
         }
         if self.wrap_up_told {
             self.wrap_up_left = false;
         }
+        let read = self.request.take().and_then(Undelivered::read);
+        self.unsaved = Vec::new();
+        self.tell(read);
+    }
+
+    /// 前の依頼までに渡らなかった分がモデルに渡った。
+    fn deliver_carried(&mut self) {
         let mut read = Vec::new();
         if self.lent {
             let items = std::mem::take(&mut self.carried.items);
@@ -615,9 +672,25 @@ impl State {
                 }
             }
         }
-        read.extend(self.request.take().and_then(Undelivered::read));
-        self.unsaved = Vec::new();
         self.tell(read);
+    }
+
+    /// 作業の切れ目で会話に足した依頼がモデルに渡った。
+    fn deliver_steered(&mut self) {
+        if let Some((_, request)) = self.steered.take() {
+            self.unread_steer = Some(request.prompt.clone());
+            let _ = self.tx.send(UiEvent::Steer(News::Arrived));
+            self.tell(request.read());
+        }
+    }
+
+    /// 会話を丸ごと送る接続の答えが閉じた。送った物は、すべて渡った。
+    fn close_answer(&mut self) {
+        if std::mem::take(&mut self.answer_open) {
+            self.deliver_carried();
+            self.flush_tools();
+            self.unread_steer = None;
+        }
     }
 
     fn flush_tools(&mut self) {
@@ -632,6 +705,12 @@ impl State {
             }
         }
         self.tell(read);
+        for held in self
+            .news
+            .extract_if(.., |held| held.place != Place::Unknown)
+        {
+            held.notice.delivered();
+        }
     }
 }
 
@@ -652,9 +731,12 @@ impl Handover {
             wrap_up_told: false,
             taken: false,
             delivered: false,
+            answer_open: false,
             held: Vec::new(),
             recorded: Vec::new(),
+            news: Vec::new(),
             steered: None,
+            unread_steer: None,
             passed: None,
             arrived_images: Vec::new(),
         }))))
@@ -830,19 +912,80 @@ impl Handover {
         }
     }
 
-    /// 圧縮で会話を置き換えた。前に渡らなかった文も会話から消えたので、次に渡すときは文を添え直す。
+    /// 圧縮で会話を置き換えた（CLI の会話も捨てた）。前に渡らなかった文も会話から消えたので、次に渡すときは文を添え直す。
+    /// モデルが読んだと分からない知らせも消えたので、届いていないことに戻す。
     pub(crate) fn history_replaced(&self) {
-        if let Some(mut state) = self.state() {
+        let lost = self.state().map(|mut state| {
             for item in &mut state.carried.items {
                 item.at = None;
             }
-        }
+            // 読んだ投稿の本文も会話から消えたので、既読を付けない。
+            state.answer_open = false;
+            state.held = Vec::new();
+            state.recorded = Vec::new();
+            state.unread_steer = None;
+            std::mem::take(&mut state.news)
+        });
+        drop(lost);
+    }
+
+    /// モデルが読み終えていない、途中の依頼の文。
+    pub(crate) fn unread_steer(&self) -> Option<String> {
+        self.state()?.unread_steer.clone()
     }
 
     /// ツールの結果に出した投稿を控える（結果を接続に返す前に呼ぶ）。
     pub(crate) fn hold(&self, posts: Option<Box<ShownPosts>>) {
         if let (Some(mut state), Some(posts)) = (self.state(), posts) {
             state.held.extend(posts.0);
+        }
+    }
+
+    /// ツールの結果に添える知らせを、渡す途中の物として控える（結果を接続に返す前に呼ぶ）。何も控えない依頼なら、そのまま返す。
+    pub(crate) fn hold_news(&self, notice: Notice) -> Option<Notice> {
+        let Some(mut state) = self.state() else {
+            return Some(notice);
+        };
+        state.news.push(HeldNews {
+            text: notice.text(),
+            notice,
+            place: Place::Unknown,
+        });
+        None
+    }
+
+    /// 知らせ `text` を添えた結果を、接続に返せなかった。
+    pub(crate) fn news_unsent(&self, text: &str) {
+        let unsent = self.state().and_then(|mut state| {
+            let at = state.news.iter().position(|held| held.text == text)?;
+            Some(state.news.remove(at))
+        });
+        drop(unsent);
+    }
+
+    /// 作業が終わった。モデルが読む前に終わった知らせのうち、次の依頼で読む会話 `next` に残っていない物を、届いていない
+    /// ことに戻す。`history` は、こちらの会話。
+    pub(crate) fn settle_news(&self, next: NextTalk, history: &[Message]) {
+        let held = self
+            .state()
+            .map(|mut state| std::mem::take(&mut state.news))
+            .unwrap_or_default();
+        for item in held {
+            let holds = |whole: bool| {
+                history.iter().any(|message| {
+                    matches!(message, Message::Tool { content, .. }
+                        if content.contains(&item.text)
+                            && (whole || crate::provider::copied_whole(content)))
+                })
+            };
+            let left = match next {
+                NextTalk::Cli { clean } => clean && item.place == Place::Kept,
+                NextTalk::Copy => holds(false),
+                NextTalk::Whole => holds(true),
+            };
+            if left {
+                item.notice.delivered();
+            }
         }
     }
 
@@ -905,6 +1048,7 @@ impl Handover {
         if state.taken && end == End::Settled {
             state.deliver();
         }
+        state.close_answer();
         for (at, whole, short) in std::mem::take(&mut state.shortened) {
             replace_request(history, at, &whole, &short);
         }
@@ -1078,6 +1222,12 @@ impl Handover {
         let Some(mut state) = self.state() else {
             return;
         };
+        for held in &mut state.news {
+            let shown = |message: &Message| matches!(message, Message::Tool { content, .. } if content.contains(&held.text));
+            if held.place == Place::Unknown && added.iter().any(shown) {
+                held.place = Place::Shown;
+            }
+        }
         if state.held.is_empty() {
             return;
         }
@@ -1093,6 +1243,39 @@ impl Handover {
         state.recorded.extend::<Vec<ShownPost>>(recorded);
     }
 
+    /// CLI の会話に `text` が入った。中に知らせがあれば、CLI がターンを自分で終える限り、止めても残る。
+    pub(crate) fn news_entered(&self, text: &str) {
+        if let Some(mut state) = self.state() {
+            for held in &mut state.news {
+                if text.contains(&held.text) {
+                    held.place = Place::Kept;
+                }
+            }
+        }
+    }
+
+    /// 出力に出た結果は CLI の会話に残る（そう確かめた CLI だけが呼ぶ）。
+    pub(crate) fn shown_is_kept(&self) {
+        if let Some(mut state) = self.state() {
+            for held in &mut state.news {
+                if held.place == Place::Shown {
+                    held.place = Place::Kept;
+                }
+            }
+        }
+    }
+
+    /// 添え書きを受け取ったかを出力に出さない CLI で、モデルが次に発言する。渡した知らせは読んだとみなす。
+    pub(crate) fn assume_shown(&self) {
+        if let Some(mut state) = self.state() {
+            for held in &mut state.news {
+                if held.place == Place::Unknown {
+                    held.place = Place::Shown;
+                }
+            }
+        }
+    }
+
     /// モデルが次の答えを出し始めた（ここまでに会話に入ったツールの結果は渡った）。
     pub(crate) fn spoke(&self) {
         if let Some(mut state) = self.state() {
@@ -1105,10 +1288,8 @@ impl Handover {
         if let Some(mut state) = self.state() {
             state.deliver();
             state.flush_tools();
-            if let Some((_, request)) = state.steered.take() {
-                let _ = state.tx.send(UiEvent::Steer(News::Arrived));
-                state.tell(request.read());
-            }
+            state.deliver_steered();
+            state.unread_steer = None;
         }
     }
 
@@ -1142,6 +1323,7 @@ impl Handover {
         {
             state.arrived_images.extend(images);
             history.push(Message::User(request.prompt.clone()));
+            state.unread_steer = Some(request.prompt.clone());
             let _ = state.tx.send(UiEvent::Steer(News::Arrived));
             state.tell(request.read());
         }
@@ -1189,9 +1371,21 @@ impl Handover {
     }
 
     /// 会話を丸ごと送る接続（API）が、`history` を受け付けて答えを始めた。
+    /// 会話を作り直すと取り戻せない物は、答えを最後まで読むまで決めない。
     pub(crate) fn accepted(&self, history: &[Message]) {
         self.recorded(history);
-        self.answering();
+        if let Some(mut state) = self.state() {
+            state.deliver_request();
+            state.deliver_steered();
+            state.answer_open = true;
+        }
+    }
+
+    /// 会話を丸ごと送る接続の答えを、最後まで読んだ。
+    pub(crate) fn read_through(&self) {
+        if let Some(mut state) = self.state() {
+            state.close_answer();
+        }
     }
 }
 
@@ -1718,5 +1912,43 @@ mod tests {
         assert!(told(&rx).is_empty(), "まだモデルに渡っていない");
         handover.answering();
         assert_eq!(told(&rx), [read(&["p-1"])]);
+    }
+
+    /// 会話を丸ごと送る接続（API）は、答えの途中でも会話が長すぎると断る。会話を作り直したら、読んだことにしない。
+    #[test]
+    fn api_の答えは_最後まで読むか作業が終わるまで_ツールで読んだ投稿を知らせない() {
+        let answered = |then: &dyn Fn(&Handover)| {
+            let (tx, rx) = crate::wake::channel();
+            let handover = Handover::new(tx, Carried::default(), Some(request("依頼", "p-0")));
+            handover.hold(Some(Box::new(ShownPosts(vec![ShownPost {
+                channel: "c".to_owned(),
+                id: "p-1".to_owned(),
+                body: quoted("本文"),
+            }]))));
+            handover.accepted(&[Message::Tool {
+                id: "t".to_owned(),
+                name: "read_thread".to_owned(),
+                content: "[p-1] @user\n> 本文".to_owned(),
+                is_error: false,
+                attachments: Vec::new(),
+            }]);
+            // 依頼の文は、会話を作り直しても添え直すので、答え始めたら渡ったとする。
+            assert_eq!(told(&rx), [read(&["p-0"])]);
+            then(&handover);
+            told(&rx)
+        };
+        let finish = |handover: &Handover| {
+            handover.finish(End::Stopped, &mut Vec::new());
+        };
+        assert_eq!(answered(&Handover::read_through), [read(&["p-1"])]);
+        // 途中で止めても、会話は残る。
+        assert_eq!(answered(&finish), [read(&["p-1"])]);
+        let replaced = |handover: &Handover| {
+            handover.history_replaced();
+            handover.accepted(&[]);
+            handover.read_through();
+            finish(handover);
+        };
+        assert_eq!(answered(&replaced), []);
     }
 }

@@ -134,7 +134,7 @@ impl WalkView {
     fn diff_of(&mut self, root: &Path, step: &Step) -> Option<&Patch> {
         let key = (step.path.clone(), step.start, step.end);
         if self.diff.as_ref().is_none_or(|(known, _)| *known != key) {
-            let patch = step_diff(root, step);
+            let patch = crate::walkthrough::step_diff(root, step);
             self.diff = Some((key, patch));
         }
         self.diff.as_ref().and_then(|(_, patch)| patch.as_ref())
@@ -340,67 +340,10 @@ pub(crate) fn band(ui: &mut Ui, text: &str, open: &str) -> bool {
         .is_some()
 }
 
-/// ステップの範囲に重なる、ブランチの差分（基点が無ければ `None`）。Mac の吹き出しと、スマホの画面で使います。
-pub(crate) fn step_diff(root: &Path, step: &Step) -> Option<Patch> {
-    let info = crate::git::repo_info(root);
-    crate::git::branch_base(root, &info).map(|base| {
-        let (before, after) = crate::git::branch_diff_sides(root, &base.merge_base, &step.path);
-        hunks_in(&crate::diff::unified(&before, &after), step.start, step.end)
-    })
-}
-
-/// 差分のうち、作業ツリーの側で `start`〜`end` 行に重なるかたまりだけ。
-fn hunks_in(patch: &Patch, start: usize, end: usize) -> Patch {
-    let mut kept = Patch::default();
-    let mut hunk: Vec<String> = Vec::new();
-    let mut overlaps = false;
-    let mut line = 0;
-    let flush = |hunk: &mut Vec<String>, overlaps: bool, kept: &mut Patch| {
-        if overlaps {
-            for text in hunk.iter() {
-                if text.starts_with('+') {
-                    kept.added += 1;
-                } else if text.starts_with('-') {
-                    kept.removed += 1;
-                }
-            }
-            kept.lines.append(hunk);
-        }
-        hunk.clear();
-    };
-    for text in &patch.lines {
-        if let Some(header) = text.strip_prefix("@@") {
-            flush(&mut hunk, overlaps, &mut kept);
-            overlaps = false;
-            // 「@@ -a,b +c,d @@」の c。
-            line = header
-                .split_whitespace()
-                .find_map(|part| part.strip_prefix('+'))
-                .and_then(|part| part.split(',').next())
-                .and_then(|number| number.parse::<usize>().ok())
-                .unwrap_or(1);
-            hunk.push(text.clone());
-            continue;
-        }
-        if text.starts_with('-') {
-            if (start..=end).contains(&line) {
-                overlaps = true;
-            }
-        } else {
-            if (start..=end).contains(&line) && text.starts_with('+') {
-                overlaps = true;
-            }
-            line += 1;
-        }
-        hunk.push(text.clone());
-    }
-    flush(&mut hunk, overlaps, &mut kept);
-    kept
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::walkthrough::hunks_in;
 
     /// 窓いっぱいの大きさのエディタに吹き出しを出した画面と、押された操作。
     fn callout_harness(

@@ -15,6 +15,8 @@
 
 use crate::channel::Channel;
 use crate::channel_counts::{ChannelCounts, ThreadFold};
+use crate::thread_name::ThreadNames;
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -66,8 +68,11 @@ impl ThreadList {
     }
 
     /// チャンネルの今の形に合わせます。何も変わっていなければ、版を比べるだけです。並びが変わったら真。
-    pub(crate) fn refresh(&mut self, channels: &[Channel]) -> bool {
-        let open = || channels.iter().filter(|channel| !channel.archived);
+    pub(crate) fn refresh<C: Borrow<Channel>>(&mut self, channels: &[C]) -> bool {
+        let open = || {
+            let channels = channels.iter().map(Borrow::borrow);
+            channels.filter(|channel: &&Channel| !channel.archived)
+        };
         let mut changed = false;
         // 無くなった（アーカイブした・消した）チャンネルの行を外す。
         let gone: HashSet<Arc<str>> = self
@@ -81,22 +86,59 @@ impl ThreadList {
             self.rows.retain(|row| !gone.contains(&row.channel));
             changed = true;
         }
+        // 差し替えは並んだ行の中を探すので、初めてのチャンネルの行を足す前に済ませる。
+        let mut new = Vec::new();
         for channel in open() {
-            changed |= match self.channels.get_mut(&channel.id) {
-                Some(held) => held.update(channel, &mut self.rows),
-                None => {
-                    let held = Held::new(channel, &mut self.rows);
-                    self.channels.insert(channel.id.clone(), held);
-                    true
-                }
-            };
+            match self.channels.get_mut(&channel.id) {
+                Some(held) => changed |= held.update(channel, &mut self.rows),
+                None => new.push(channel),
+            }
+        }
+        // 並べ直すのは、全部のチャンネルの行を足したあとの 1 回だけにする。
+        if !new.is_empty() {
+            for channel in new {
+                let held = Held::new(channel, &mut self.rows);
+                self.channels.insert(channel.id.clone(), held);
+            }
+            self.rows.sort_by(newest_first);
+            changed = true;
         }
         changed
     }
 }
 
+/// 一覧の行 `rows` に出す投稿（スレッドの根と、最後の返信）のうち、読み込んだ範囲より前の物を、チャンネルごとにまとめて
+/// 1 度で読んで覚えます（行ごとに 1 件ずつ読まない）。
+pub(crate) fn prefetch_rows<C: Borrow<Channel>>(
+    channels: &[C],
+    names: &ThreadNames,
+    rows: &[ThreadRow],
+) {
+    for channel in channels.iter().map(Borrow::borrow) {
+        if channel.posts.first() == 0 {
+            continue;
+        }
+        let counts = channel.counts();
+        let mut wanted: Vec<&str> = Vec::new();
+        for row in rows.iter().filter(|row| *row.channel == *channel.id) {
+            if names.get(&row.root).is_none() {
+                wanted.push(&row.root);
+            }
+            // 読み込んだ範囲の中の返信は ID を持たない（位置で手元から引ける）。
+            wanted.extend(
+                counts
+                    .thread(&row.root)
+                    .and_then(|fold| fold.last.as_ref()?.id.as_deref()),
+            );
+        }
+        if !wanted.is_empty() {
+            channel.prefetch_far(wanted);
+        }
+    }
+}
+
 impl Held {
-    /// 初めて並びに入れるチャンネル。スレッドの行を全部 `rows` に足して、並べ直します。
+    /// 初めて並びに入れるチャンネル。スレッドの行を全部 `rows` に足します（並べ直すのは呼ぶ側）。
     fn new(channel: &Channel, rows: &mut Vec<ThreadRow>) -> Self {
         let id: Arc<str> = Arc::from(channel.id.as_str());
         let threads: HashMap<Arc<str>, Last> = channel
@@ -109,7 +151,6 @@ impl Held {
             root: root.clone(),
             last: *last,
         }));
-        rows.sort_by(newest_first);
         Self {
             id,
             posts: channel.posts.rev(),
@@ -368,16 +409,19 @@ mod tests {
             check(&mut list, &channels, &format!("{n} 回目"));
         }
         // 覚えておく数より多く直す（全部を見比べる道と、まとめて入れ替える道）
-        channels[0].posts.update_each(|post| {
-            let hit = post.parent.is_some() && post.created_at % 2 == 0 && !post.deleted();
-            if hit {
-                post.deleted_at = Some(9_000);
-            }
-            hit
-        });
+        channels[0].posts.update_each(
+            |_| true,
+            |post| {
+                let hit = post.parent.is_some() && post.created_at % 2 == 0 && !post.deleted();
+                if hit {
+                    post.deleted_at = Some(9_000);
+                }
+                hit
+            },
+        );
         check(&mut list, &channels, "まとめて消す");
         // 窓を縮めても、並びは変わらない
-        let chunks = channels[0].posts[..600]
+        let chunks = channels[0].posts.items()[..600]
             .chunks(crate::channel_summary::SUMMARY_CHUNK)
             .enumerate()
             .map(|(index, posts)| {

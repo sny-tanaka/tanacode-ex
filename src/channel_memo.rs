@@ -252,7 +252,7 @@ pub(crate) struct ChannelEnv {
     pub members: Vec<(String, String)>,
     /// 人の名前。
     pub user_name: String,
-    /// 人が前に使った名前（今その名前のメンバーがいる物は除いてある。`TanacodeApp::free_user_names`）。
+    /// 人が前に使った名前（今その名前のメンバーがいる物は除いてある。`Core::free_user_names`）。
     pub past_user_names: Vec<String>,
     /// この依頼の頭には、メモの知らせを添えない（マスターへの確認の依頼。メモはメンバーが書けるので、信用しない中身の
     /// 印の外に並べない。変わった分は、次のふつうの依頼で渡る）。

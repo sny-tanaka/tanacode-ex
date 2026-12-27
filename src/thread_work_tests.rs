@@ -28,14 +28,14 @@ pub(super) fn app() -> (TanacodeApp, [String; 2], tempfile::TempDir) {
     app.invite_new_agent(0, None, Some("b".to_owned()));
     app.select_channel(0);
     let posts = ["1 つ目", "2 つ目"]
-        .map(|text| app.channels[0].post(Member::User, text.to_owned(), None, vec![]));
+        .map(|text| app.core.channels[0].post(Member::User, text.to_owned(), None, vec![]));
     (app, posts, dir)
 }
 
 /// `agent` が投稿 `post` の依頼で作業している様子にする。
 fn work(app: &mut TanacodeApp, agent: usize, post: &str) {
-    let channel = app.channels[0].id.clone();
-    let agent = &mut app.agents[agent];
+    let channel = app.core.channels[0].id.clone();
+    let agent = &mut app.core.agents[agent];
     agent.busy = true;
     agent.run_id = store::new_id();
     agent.run_started = Some(0.0);
@@ -45,7 +45,7 @@ fn work(app: &mut TanacodeApp, agent: usize, post: &str) {
 
 /// 答えを待つ許可のカードを、`parent` のスレッドに出す。
 fn ask(app: &mut TanacodeApp, agent: usize, parent: Option<String>) -> String {
-    let key = app.agents[agent].key.clone();
+    let key = app.core.agents[agent].key.clone();
     let card = crate::card::Card {
         agent: key.clone(),
         label: "a".to_owned(),
@@ -61,7 +61,7 @@ fn ask(app: &mut TanacodeApp, agent: usize, parent: Option<String>) -> String {
         },
         answered: None,
     };
-    app.channels[0].post_card(
+    app.core.channels[0].post_card(
         Member::Agent(key),
         "許可してください".to_owned(),
         parent,
@@ -79,7 +79,9 @@ pub(super) fn harness(app: TanacodeApp) -> Harness<'static, TanacodeApp> {
         .with_context_setup(theme::apply)
         .build_ui_state(
             |ui, app: &mut TanacodeApp| {
-                app.draw(ui);
+                app.update_public();
+                app.tick(ui.input(|input| input.time));
+                app.draw_published(ui);
                 app.toasts_area(ui.ctx());
             },
             app,
@@ -105,6 +107,7 @@ fn スレッドには_そのスレッドの依頼で作業中のエージェン�
     let (mut app, [first, second], _dir) = app();
     work(&mut app, 1, &first);
     work(&mut app, 2, &second);
+    app.update_public();
     app.open_thread(first.clone());
     assert_eq!(app.thread_work(0, &first).len(), 1);
     let mut harness = harness(app);
@@ -113,12 +116,12 @@ fn スレッドには_そのスレッドの依頼で作業中のエージェン�
     harness.get_by_label("@a を停止").click();
     harness.run_steps(2);
     let app = harness.state();
-    assert!(app.agents[1].stopping() && !app.agents[2].stopping());
+    assert!(app.core.agents[1].stopping() && !app.core.agents[2].stopping());
     // 2 回目の停止が効かない接続（CLI を使わない）では、止まるのを待つ間のボタンを出さない。
     assert!(harness.query_by_label("すぐに停止").is_none());
     // CLI の接続では、すぐに止めるボタンだとわかる文字に替わる。
     let app = harness.state_mut();
-    for profile in &mut app.settings.connections {
+    for profile in &mut app.core.settings.connections {
         profile.kind = ProviderKind::Claude;
     }
     harness.run_steps(2);
@@ -126,43 +129,44 @@ fn スレッドには_そのスレッドの依頼で作業中のエージェン�
 }
 
 #[test]
-fn 開いているスレッドの作業は_チャンネルの末尾に出さず_閉じると出す() {
-    let (mut app, [first, second], _dir) = app();
+fn チャンネルの末尾には_作業中の行を出さず_アーカイブの行は出す() {
+    let (mut app, [first, _], _dir) = app();
     work(&mut app, 1, &first);
-    work(&mut app, 2, &second);
-    app.open_thread(first);
+    app.update_public();
+    let archived = app.core.l.t("event_channel_archived");
     let mut harness = harness(app);
-    let started = |harness: &Harness<'static, TanacodeApp>, name: &str| {
-        harness
-            .query_by_label_contains(&format!("{name} が作業を開始しました"))
-            .is_some()
-    };
-    assert!(!started(&harness, "@a") && started(&harness, "@b"));
-    harness.state_mut().close_thread();
+    assert!(harness.query_by_label_contains("@a が作業").is_none());
+    assert!(harness.query_by_label(&archived).is_none());
+    harness.state_mut().core.channels[0].archived = true;
     harness.run_steps(2);
-    assert!(started(&harness, "@a") && started(&harness, "@b"));
+    harness.get_by_label(&archived);
 }
 
 #[test]
 fn 行が出た直後と_並びが変わった直後のクリックでは停止しない() {
     let (mut app, [first, _], _dir) = app();
     work(&mut app, 1, &first);
+    app.update_public();
     app.open_thread(first.clone());
     let mut harness = harness(app);
     harness.get_by_label("@a を停止").click();
     harness.run_steps(2);
-    assert!(!harness.state().agents[1].stopping());
+    assert!(!harness.state().core.agents[1].stopping());
     settle(&mut harness);
     // 別のエージェントが加わって行が動いた。
     work(harness.state_mut(), 2, &first);
     harness.run_steps(2);
     harness.get_by_label("@b を停止").click();
     harness.run_steps(2);
-    assert!(!harness.state().agents[1].stopping() && !harness.state().agents[2].stopping());
+    assert!(
+        !harness.state().core.agents[1].stopping() && !harness.state().core.agents[2].stopping()
+    );
     settle(&mut harness);
     harness.get_by_label("@b を停止").click();
     harness.run_steps(2);
-    assert!(!harness.state().agents[1].stopping() && harness.state().agents[2].stopping());
+    assert!(
+        !harness.state().core.agents[1].stopping() && harness.state().core.agents[2].stopping()
+    );
 }
 
 #[test]
@@ -176,15 +180,15 @@ fn 別の作業の後ろで待つ依頼は_頼んだスレッドにだけ順番�
         Some(second.clone()),
         1.0,
     );
-    assert_eq!(app.agents[1].inbox.len(), 1);
-    let key = app.agents[1].key.clone();
+    assert_eq!(app.core.agents[1].inbox.len(), 1);
+    let key = app.core.agents[1].key.clone();
     let queued = [ThreadWork {
         agent: key,
         state: ThreadWorkState::Queued,
     }];
     assert_eq!(app.thread_work(0, &second), queued);
     // 質問への回答も、質問したスレッドで順番を待つ。
-    app.agents[1].inbox[0].reason = DeliveryReason::Answered(Vec::new(), String::new());
+    app.core.agents[1].inbox[0].reason = DeliveryReason::Answered(Vec::new(), String::new());
     assert_eq!(app.thread_work(0, &second), queued);
     assert!(matches!(
         app.thread_work(0, &first)[..],
@@ -204,23 +208,24 @@ fn 別の作業の後ろで待つ依頼は_頼んだスレッドにだけ順番�
 fn マスターが確認に答えるターンと_1_対_1_の作業は_スレッドに出さない() {
     let (mut app, [first, _], _dir) = app();
     work(&mut app, 0, &first);
-    app.agents[0].turn = TurnKind::Answering;
+    app.core.agents[0].turn = TurnKind::Answering;
     work(&mut app, 1, &first);
-    app.agents[1].origin_post = None;
+    app.core.agents[1].origin_post = None;
     assert!(app.thread_work(0, &first).is_empty());
 }
 
 #[test]
 fn 左の一覧とショートカットと名前の検索のどれで戻っても_開いていたスレッドを開く() {
     let (mut app, [first, _], _dir) = app();
-    let name = app.channels[0].name.clone();
+    let name = app.core.channels[0].name.clone();
+    app.update_public();
     app.open_thread(first.clone());
     app.select_agent(0);
     let mut harness = harness(app);
     let ctrl = egui::Modifiers::CTRL;
     let back = |harness: &mut Harness<'static, TanacodeApp>, way: &str| {
         harness.run_steps(3);
-        assert_eq!(harness.state().view, View::Channel(0), "{way}");
+        assert_eq!(harness.state().view(), View::Channel(0), "{way}");
         assert_eq!(
             harness.state().open_thread.as_deref(),
             Some(first.as_str()),
@@ -250,7 +255,8 @@ fn 左の一覧とショートカットと名前の検索のどれで戻って�
 #[test]
 fn 見出しの_x_で閉じたスレッドは_チャンネルに戻っても開かない() {
     let (mut app, [first, _], _dir) = app();
-    let name = app.channels[0].name.clone();
+    let name = app.core.channels[0].name.clone();
+    app.update_public();
     app.open_thread(first);
     let mut harness = harness(app);
     harness.get_by_label("スレッドを閉じる").click();
@@ -263,7 +269,7 @@ fn 見出しの_x_で閉じたスレッドは_チャンネルに戻っても開�
         .unwrap()
         .click();
     harness.run_steps(3);
-    assert_eq!(harness.state().view, View::Channel(0));
+    assert_eq!(harness.state().view(), View::Channel(0));
     assert_eq!(harness.state().open_thread, None);
 }
 
@@ -271,10 +277,10 @@ fn 見出しの_x_で閉じたスレッドは_チャンネルに戻っても開�
 fn まとめた依頼の作業は_どのスレッドにも出し_ほかのスレッドも止まることを見せる() {
     let (mut app, [first, second], _dir) = app();
     // メンションの無い返信が 2 つのスレッドから届き、1 つの依頼にまとまって始まる。
-    let channel = app.channels[0].id.clone();
+    let channel = app.core.channels[0].id.clone();
     let posts: Vec<String> = [&first, &second]
         .map(|root| {
-            app.channels[0].post(
+            app.core.channels[0].post(
                 Member::User,
                 "続きもお願いします".to_owned(),
                 Some(root.clone()),
@@ -305,7 +311,7 @@ fn まとめた依頼の作業は_どのスレッドにも出し_ほかのスレ
         },
     };
     app.start_now(1, delivery, 0.0);
-    assert!(app.agents[1].busy);
+    assert!(app.core.agents[1].busy);
     for root in [&first, &second] {
         assert!(
             matches!(
@@ -319,8 +325,8 @@ fn まとめた依頼の作業は_どのスレッドにも出し_ほかのスレ
             app.thread_work(0, root)
         );
         // スマホのスレッドの「作業中」も同じ。
-        let place = crate::remote_app::PhonePlace::of(&app.channels[0].id, Some(root));
-        let shown = app.phone_place(&place).unwrap();
+        let place = crate::remote_app::PhonePlace::of(&app.core.channels[0].id, Some(root));
+        let shown = app.core.phone_place(&place).unwrap();
         let head: serde_json::Value = serde_json::from_str(&shown.head).unwrap();
         assert_eq!(head["working"], serde_json::json!(["a"]));
     }
@@ -354,7 +360,8 @@ fn 次に始まる依頼が無ければ_停止のあとに続けて始めると�
         quotes: Vec::new(),
         reason: DeliveryReason::Typed(typed),
     };
-    app.agents[1].inbox.push_back(held);
+    app.core.agents[1].inbox.push_back(held);
+    app.update_public();
     app.open_thread(first);
     let mut harness = harness(app);
     harness.get_by_label("@a を停止");
@@ -367,7 +374,7 @@ fn 次に始まる依頼が無ければ_停止のあとに続けて始めると�
         Some(second.clone()),
         1.0,
     );
-    assert_eq!(app.queue_note(1, &second), Some("queue_note_busy"));
+    assert_eq!(app.core.queue_note(1, &second), Some("queue_note_busy"));
     harness.run_steps(2);
     harness.get_by_label("@a を停止（続けて、順番待ちの次の依頼を開始します）");
 }
@@ -376,6 +383,7 @@ fn 次に始まる依頼が無ければ_停止のあとに続けて始めると�
 fn 会話を見て同じスレッドに戻った直後のクリックでも停止しない() {
     let (mut app, [first, _], _dir) = app();
     work(&mut app, 1, &first);
+    app.update_public();
     app.open_thread(first);
     let mut harness = harness(app);
     settle(&mut harness);
@@ -385,20 +393,21 @@ fn 会話を見て同じスレッドに戻った直後のクリックでも停�
     harness.run_steps(2);
     harness.get_by_label("@a を停止").click();
     harness.run_steps(2);
-    assert!(!harness.state().agents[1].stopping());
+    assert!(!harness.state().core.agents[1].stopping());
     settle(&mut harness);
     harness.get_by_label("@a を停止").click();
     harness.run_steps(2);
-    assert!(harness.state().agents[1].stopping());
+    assert!(harness.state().core.agents[1].stopping());
 }
 
 #[test]
 fn 離れている間に消えたスレッドは_開き直さない() {
     let (mut app, [first, _], _dir) = app();
+    app.update_public();
     app.open_thread(first);
     app.select_agent(1);
     app.last_threads
-        .insert(app.channels[0].id.clone(), "無い投稿".to_owned());
+        .insert(app.core.channels[0].id.clone(), "無い投稿".to_owned());
     app.return_to_channel(0);
     assert_eq!(app.open_thread, None);
     assert!(app.last_threads.is_empty());
@@ -414,9 +423,9 @@ fn 届いた依頼の見出しを押すと_依頼したスレッドを開く() {
         Some(first.clone()),
         1.0,
     );
-    let channel = app.channels[0].id.clone();
-    let reply = app.channels[0].posts.last().unwrap().id.clone();
-    assert!(app.agents[1].items.iter().any(|item| matches!(
+    let channel = app.core.channels[0].id.clone();
+    let reply = app.core.channels[0].posts.last().unwrap().id.clone();
+    assert!(app.core.agents[1].items.iter().any(|item| matches!(
         item,
         ChatItem::Mention { post: Some(at), .. } if *at == (channel.clone(), reply.clone())
     )));
@@ -425,7 +434,7 @@ fn 届いた依頼の見出しを押すと_依頼したスレッドを開く() {
     harness.get_by_label_contains("元のスレッドを開く").click();
     harness.run_steps(3);
     let app = harness.state();
-    assert_eq!(app.view, View::Channel(0));
+    assert_eq!(app.view(), View::Channel(0));
     assert_eq!(app.open_thread.as_deref(), Some(first.as_str()));
 }
 
@@ -437,10 +446,14 @@ fn awaits(app: &mut TanacodeApp, [first, second]: &[String; 2]) -> [String; 3] {
     let new = ask(app, 2, Some(second.clone()));
     let now = store::now_secs();
     for (id, ago) in [(&old, 30), (&middle, 20), (&new, 10)] {
-        let post = app.channels[0].posts.iter_mut().find(|post| post.id == *id);
+        let post = app.core.channels[0]
+            .posts
+            .iter_mut()
+            .find(|post| post.id == *id);
         post.unwrap().created_at = now - ago;
     }
-    app.agents[0].pending_permission = Some(PendingPermission {
+    app.core.agents[0].pending_permission = Some(Arc::new(crate::core::PendingPermission {
+        number: 1,
         agent: "master".to_owned(),
         description: None,
         detail: PermissionDetail::Command {
@@ -451,7 +464,7 @@ fn awaits(app: &mut TanacodeApp, [first, second]: &[String; 2]) -> [String; 3] {
         origin: None,
         card: None,
         skill_call: None,
-    });
+    }));
     app.select_agent(2);
     [new, middle, old]
 }
@@ -470,7 +483,7 @@ fn opened(app: &TanacodeApp) -> String {
 fn 確認待ちのショートカットは_許可の確認とスレッドのカードを受信箱と同じ順に開いて一巡する() {
     let (mut app, posts, _dir) = app();
     let [new, middle, old] = awaits(&mut app, &posts);
-    let master = app.agents[0].key.clone();
+    let master = app.core.agents[0].key.clone();
     let mut harness = harness(app);
     for want in [&master, &new, &middle, &old, &master] {
         next_await(&mut harness);
@@ -484,7 +497,7 @@ fn 確認待ちに答えたあとも_並びの続きへ進む() {
     let [new, middle, old] = awaits(&mut app, &posts);
     let mut harness = harness(app);
     let answered = |harness: &mut Harness<'static, TanacodeApp>, id: &str| {
-        let posts = &mut harness.state_mut().channels[0].posts;
+        let posts = &mut harness.state_mut().core.channels[0].posts;
         let post = posts.iter_mut().find(|post| post.id == id).unwrap();
         post.card.as_mut().unwrap().answered = Some(crate::card::CardAnswer {
             at: store::now_secs(),
@@ -508,13 +521,14 @@ fn 確認待ちに答えたあとも_並びの続きへ進む() {
     // 最後の物に答えたら、残っている先頭へ。
     answered(&mut harness, &old);
     next_await(&mut harness);
-    let master = harness.state().agents[0].key.clone();
+    let master = harness.state().core.agents[0].key.clone();
     assert_eq!(opened(harness.state()), master);
 }
 
 #[test]
 fn 確認待ちが無ければ_場所を変えずにそう知らせる() {
     let (mut app, [first, _], _dir) = app();
+    app.update_public();
     app.open_thread(first.clone());
     let mut harness = harness(app);
     next_await(&mut harness);

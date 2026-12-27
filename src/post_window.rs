@@ -2,7 +2,7 @@
 //!
 //! - 画面の糸は頼みを送るだけで、DB を読みません。裏の糸は、読むだけの別のつながり（`Db::open_reader`）で読み、
 //!   読み終えたら画面を起こします（`crate::wake`）。定期の見回りはしません。
-//! - 答えは次のフレームで受け取ります（`TanacodeApp::finish_window_jobs`）。窓を広げた答えは、読み始めたときから
+//! - 答えは次のフレームで受け取ります（`Core::sync_ranges`）。範囲を広げた答えは、読み始めたときから
 //!   窓の頭が動いていれば捨て、読んでいる間に直した投稿は差し替えます。区切りの要約は、版が違えば捨てます。
 //! - 同じチャンネルの同じ頼みは、答えを受け取るまで重ねて送りません（`pending`）。
 
@@ -416,7 +416,7 @@ pub(crate) struct Worker {
     done: (Sender<Done>, Receiver<Done>),
     /// 送って、まだ答えを受け取っていない頼み。
     pending: HashSet<Job>,
-    /// テストで、頼んだその場で読む（答えは、ふだんと同じく次の `finish_window_jobs` で受け取る。時間で落ちない
+    /// テストで、頼んだその場で読む（答えは、ふだんと同じく次の `Core::sync_ranges` で受け取る。時間で落ちない
     /// ように、テストでは既定でこの形）。
     #[cfg(test)]
     pub inline: bool,
@@ -580,6 +580,20 @@ impl Worker {
             .recv_timeout(ANSWER_LIMIT)
             .expect("裏の糸の答えが 60 秒のうちに届かない");
         self.done.0.send(done).unwrap();
+    }
+
+    /// 答えを待っている依頼に入っている投稿を、`job` から除きます。覚えを捨てる前の依頼は、答えを使わないので
+    /// 数えません。
+    pub(crate) fn drop_requested(&self, job: &mut PrefetchJob) {
+        for pending in &self.pending {
+            if let Job::Prefetch(sent) = pending
+                && sent.channel == job.channel
+                && sent.forgets == job.forgets
+            {
+                let sent: HashSet<&String> = sent.ids.iter().collect();
+                job.ids.retain(|id| !sent.contains(id));
+            }
+        }
     }
 
     /// 受信箱の行の本文を読んでいるか（テスト用。画面は、行ごとに読み込み中を出す）。

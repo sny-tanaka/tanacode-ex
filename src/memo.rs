@@ -152,7 +152,7 @@ pub(crate) struct Note {
 }
 
 /// カードの履歴を画面に出す文。人の操作の記録は画面の言語に置き換えます。
-pub(crate) fn shown_note(author: &str, text: &str, l: &crate::app::L10n) -> String {
+pub(crate) fn shown_note(author: &str, text: &str, l: &crate::l10n::L10n) -> String {
     UserNote::ALL
         .into_iter()
         .find(|note| {
@@ -331,6 +331,13 @@ pub(crate) struct MemoStore {
     conn: Arc<Mutex<Connection>>,
     /// 書き換えるたびに増やす数。画面は、これが変わったときだけ読み直します。
     revision: Arc<AtomicU64>,
+}
+
+/// 同じ保存先を指すか。
+impl PartialEq for MemoStore {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.conn, &other.conn)
+    }
 }
 
 impl MemoStore {

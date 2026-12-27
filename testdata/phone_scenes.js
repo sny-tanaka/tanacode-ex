@@ -26,9 +26,32 @@ const Scenes = (() => {
   // 続けて押した 2 回目とみなされないよう、場所を変えて押す
   let spot = 0;
   const press = (node) => Page.tap(node, (spot += 100), 100);
+  const titleNow = (first) => {
+    const node = Page.find('#bar-title');
+    const image = node.querySelector('img');
+    return [node.textContent, image && image.alt, image === first];
+  };
   const button = (text) => Page.all('button').find((node) => node.textContent === text);
 
   return {
+    // バックグラウンドのコマンドを待つエージェントの顔とラベル。作業中と返事待ちがあれば、そちらを出す
+    async background_agents() {
+      const agent = (name, more) => ({ key: name, name, title: '', ...more });
+      const listOf = (agents) => ({ ...LIST, channels: [{ ...LIST.channels[0], agents }] });
+      const busy = agent('b', { busy: true, background: true });
+      const waiting = agent('w', { waiting: true, busy: true, background: true });
+      const faces = () => Page.all('.lively').map((node) => `${node.className.replace('lively', '').trim()}:${node.querySelector('.face').dataset.face}`);
+      const text = (selector) => { const node = Page.find(selector); return node ? node.textContent : null; };
+      await start('');
+      await Page.tell({ type: 'list', data: listOf([agent('x', { background: true }), busy, agent('y', { background: true, unread: true }), waiting]) });
+      const seen = { faces: faces(), more: text('.lively-more'), said: Page.find('.channel-faces').querySelector('.sr-only').textContent };
+      await move('#v=agents');
+      seen.badges = Page.all('.badge').map((node) => node.textContent);
+      await move('');
+      await Page.tell({ type: 'list', data: listOf([agent('x'), busy, agent('y'), waiting]) });
+      seen.ended = [faces(), text('.lively-more')];
+      return seen;
+    },
     // 確認のカードが、画面に出直すたびに、出た直後の押しを受けない
     async fresh_cards() {
       const seen = {};
@@ -154,6 +177,103 @@ const Scenes = (() => {
       seen.reconnected = Page.sockets.length > 1 && Page.sockets[0].readyState === 3;
       return seen;
     },
+    // 中身を待っている間の表示。1 秒より短い待ちでは出さず、届くか失敗したら消え、切れている間は出さない
+    async loading() {
+      const seen = {};
+      const text = () => Page.all('.loading').map((node) => node.textContent).join();
+      const count = () => Page.all('.loading').length;
+      const view = (words) => Page.find('#view').textContent.includes(words);
+      await start('#v=agents');
+      await move('#a=view%3Athreads');
+      await Page.advance(900);
+      seen.early = text();
+      await Page.advance(100);
+      seen.shown = [text(), Page.all('.loading-bar').length, Page.find('.loading').getAttribute('role')];
+      // 待つ間に一覧が変わって描き直しても、数え直さない
+      await Page.tell({ type: 'list', data: LIST });
+      seen.redrawn = text();
+      await talk('view:threads', { kind: 'view' });
+      seen.arrived = [count(), view(M.threads_empty)];
+      // すぐ届けば出さない
+      await move('#a=channel%3Ac1');
+      await talk('channel:c1', { kind: 'channel' });
+      await Page.advance(2000);
+      seen.quick = count();
+      // 会話も、届くまでは無い会話とみなさない
+      await move('#a=a1');
+      await Page.advance(1000);
+      seen.agent = [text(), view(M.not_found)];
+      await Page.tell({ type: 'conversation', agent: 'a1', seq: 900, data: null });
+      seen.gone = [count(), view(M.not_found)];
+      // 切れている間は、上の帯が様子を伝える
+      await move('#a=a2');
+      await Page.advance(1000);
+      Page.socket().onclose();
+      await Page.advance(3000);
+      seen.offline = [text(), Boolean(Page.find('#connection').textContent)];
+      await Page.accept();
+      await Page.tell({ type: 'list', data: LIST });
+      seen.rejoined = [text()];
+      await Page.advance(1000);
+      seen.rejoined.push(text());
+      // ファイルの画面。失敗したら理由だけを出す
+      await move('#a=a2&d=');
+      await Page.advance(1000);
+      seen.files = text();
+      const lists = Page.calls('list_dir');
+      await Page.tell({ type: 'reply', id: lists[lists.length - 1].id, ok: false, error: 'failed' });
+      seen.failed = [count(), view(M.error_failed)];
+      // ターミナルは、中身だけが後から届く
+      await move('#a=a2&t=t1');
+      await Page.advance(1000);
+      seen.terminal = [text()];
+      await Page.tell({ type: 'term_screen', terminal: 't1', drop: 0, keep: 0, lines: ['$'], exit_code: null, cols: 80 });
+      seen.terminal.push(count());
+      return seen;
+    },
+    // 開いたままに見えて応答の無い接続は、画面を開いたときと前に出たときに数秒で見つけ、つなぎ直して中身を受け取る
+    async dead_link() {
+      const seen = {};
+      const checks = () => Page.socket().sent.filter((message) => message.type === 'check').length;
+      const show = async (state) => { document.visibilityState = state; document.dispatchEvent(new Event('visibilitychange')); await Page.advance(0); };
+      const alive = () => Page.tell({ type: 'alive' });
+      await start('#v=agents');
+      seen.checks = checks();
+      await alive();
+      // 答える Mac なら切らない
+      await move('#a=a1');
+      await alive();
+      await Page.advance(10000);
+      seen.answered = Page.sockets.length;
+      // 画面を開いたのに、何も届かない
+      await move('#a=view%3Athreads');
+      await Page.advance(3900);
+      seen.before = Page.sockets.length;
+      await Page.accept();
+      seen.after = Page.sockets.length === 2 && Page.sockets[0].readyState === 3;
+      seen.reopened = Page.socket().sent.filter((message) => message.type === 'open').map((message) => message.agent);
+      await alive();
+      await Page.tell({ type: 'list', data: LIST });
+      await talk('view:threads', { kind: 'view' });
+      seen.shown = Page.find('#view').textContent.includes(M.threads_empty);
+      // 裏に回っている間に切れていた
+      await show('hidden');
+      await Page.advance(120000);
+      await show('visible');
+      await Page.advance(3900);
+      seen.resumed = [Page.sockets.length - 1];
+      await Page.advance(3000);
+      seen.resumed.push(Page.sockets.length === 3);
+      // 確認に答えない以前のバージョンの Mac は、画面を開いても切らない
+      await Page.accept();
+      await Page.tell({ type: 'list', data: LIST });
+      const before = Page.sockets.length;
+      seen.old_mac = [checks()];
+      await move('#a=a2');
+      await Page.advance(20000);
+      seen.old_mac.push(Page.sockets.length - before + 1);
+      return seen;
+    },
     // 保存していない編集は、セッションが切れても端末に残り、開き直すと戻る
     async unsaved_edit() {
       const seen = {};
@@ -224,6 +344,119 @@ const Scenes = (() => {
       await Page.advance(11000);
       seen.offline = now();
       seen.offline[1] = Page.asked[0] === M.logout_offline;
+      return seen;
+    },
+    // 上のバーの題: [文字, ロゴの読み上げの名前, ページに最初からある画像か]
+    async title_logo() {
+      const seen = {};
+      Page.open(APP_HTML, '');
+      const first = Page.find('#title-logo');
+      const title = () => titleNow(first);
+      seen.first = title();
+      (0, eval)(APP);
+      await Page.accept();
+      await Page.tell({ type: 'list', data: LIST });
+      seen.home = title();
+      await move('#v=agents');
+      seen.agents = title();
+      await move('');
+      seen.back = title();
+      // ロゴの前と同じ画面へ移っても、ロゴを残さない
+      await move('#v=agents');
+      seen.agents_again = title();
+      await move('');
+      await move('#a=channel%3Ac1');
+      seen.channel = title();
+      await move('');
+      seen.again = title();
+      first.dispatchEvent(new Event('error'));
+      seen.failed = title();
+      await move('#v=agents');
+      seen.away = title();
+      await move('');
+      seen.failed_again = title();
+      return seen;
+    },
+    async title_logo_failed_away() {
+      Page.open(APP_HTML, '#v=agents');
+      const first = Page.find('#title-logo');
+      (0, eval)(APP);
+      await Page.accept();
+      await Page.tell({ type: 'list', data: LIST });
+      first.dispatchEvent(new Event('error'));
+      const away = titleNow(first);
+      await move('');
+      return [away, titleNow(first)];
+    },
+    async title_logo_failed_early() {
+      Page.open(APP_HTML, '');
+      const first = Page.find('#title-logo');
+      Object.assign(first, { complete: true, naturalWidth: 0 });
+      (0, eval)(APP);
+      await Page.advance(10);
+      const early = titleNow(first);
+      // 失敗の知らせは、スクリプトが動いた後に届くことがある
+      first.dispatchEvent(new Event('error'));
+      return [early, titleNow(first)];
+    },
+    // 残高の画面。「…」のメニューから開き、開くたびとつなぎ直したときに読み直す
+    async usage() {
+      const seen = {};
+      const FIVE = { name: '5 時間枠', short: '5h', level: 'normal', reset: 'あと 1 時間 でリセット', time: '13:00' };
+      const account = (percent, ...more) => ({ accounts: [{ name: 'Claude Code', limits: [{ ...FIVE, percent }, ...more], hue: { stops: ['#111111', '#222222', '#333333'], text: '#444444' }, note: '12:00 時点' }] });
+      const texts = (selector) => Page.all(selector).map((node) => node.textContent);
+      const used = () => texts('.usage-percent');
+      const last = () => Page.calls('me_usage').pop();
+      await start('');
+      const menu = () => Page.find('#bar-menu').querySelectorAll('button');
+      seen.menu = menu().map((node) => node.dataset.id);
+      window.innerWidth = 1200;
+      window.dispatchEvent(new Event('resize'));
+      seen.wide = ['me', 'usage', 'logout'].map((id) => Page.find(`#${id}`).classList.contains('over'));
+      window.innerWidth = 393;
+      window.dispatchEvent(new Event('resize'));
+      await press(menu().find((node) => node.dataset.id === 'usage'));
+      await Page.advance(10);
+      seen.opened = [location.hash, Page.find('#bar-title').textContent];
+      await Page.reply(last(), account(
+        62,
+        { name: '週間の枠', short: '週', level: 'near', percent: 80, reset: '12/29 9:00 にリセット', time: '12/29 9:00' },
+        { name: '30 日の枠', short: '30日', level: 'full', percent: 100, reset: '', time: '' },
+      ));
+      seen.lead = texts('.usage-lead');
+      // 余裕があるときはグラデーション、それ以外は単色の弧
+      const shareOf = (node) => {
+        const fill = node.querySelector('.usage-fill');
+        const arc = node.querySelector('.usage-arc');
+        return [fill && fill.style.getPropertyValue('--used'), arc && arc.getAttribute('stroke-dasharray')];
+      };
+      seen.hue = ['from', 'mid', 'to', 'text'].map((key) => Page.find('.usage-rings').style.getPropertyValue(`--ring-${key}`));
+      seen.shown = [...texts('.usage-name'), ...texts('.usage-note')];
+      seen.cells = Page.all('.usage-cell').map((node) => [
+        node.className, node.querySelector('.usage-percent').textContent, shareOf(node),
+        node.querySelector('.usage-short').textContent, node.querySelectorAll('.icon').length, node.querySelector('.usage-time').textContent, node.getAttribute('aria-label'),
+      ]);
+      // 開き直して失敗したら、理由だけを出す
+      await move('');
+      await move('#v=usage');
+      await Page.tell({ type: 'reply', id: last().id, ok: false, error: 'timeout' });
+      seen.failed = [texts('.lead').join(), Page.all('.usage-card').length];
+      await move('');
+      await move('#v=usage');
+      await Page.reply(last(), account(70));
+      seen.refreshed = used();
+      Page.socket().readyState = 3;
+      Page.socket().onclose({});
+      await Page.accept();
+      await Page.reply(last(), account(71));
+      seen.rejoined = used();
+      await move('');
+      await move('#v=usage');
+      await Page.reply(last(), { accounts: [] });
+      seen.empty = [texts('.empty').join(), Page.all('.usage-card').length];
+      await press(Page.find('#back'));
+      await Page.advance(10);
+      seen.back = location.hash;
       return seen;
     },
     // 人が触っていない間に画面がひとりでに送る頼みには、印が付く

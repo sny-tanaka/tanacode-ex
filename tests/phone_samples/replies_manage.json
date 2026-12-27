@@ -1,0 +1,3216 @@
+{
+  "after": {
+    "agents": {
+      "000": {
+        "archived": false,
+        "connection": null,
+        "icon": "Some(Template(0))",
+        "name": "claude",
+        "prompt": ""
+      },
+      "001": {
+        "archived": false,
+        "connection": [
+          "compatible",
+          "example-model"
+        ],
+        "icon": "Some(Template(3))",
+        "name": "a2",
+        "prompt": "確かめる"
+      },
+      "002": {
+        "archived": false,
+        "connection": null,
+        "icon": "Some(Template(2))",
+        "name": "b",
+        "prompt": ""
+      },
+      "003": {
+        "archived": false,
+        "connection": null,
+        "icon": "Some(Template(3))",
+        "name": "claude",
+        "prompt": ""
+      },
+      "004": {
+        "archived": true,
+        "connection": null,
+        "icon": "Some(Template(4))",
+        "name": "old",
+        "prompt": ""
+      },
+      "005": {
+        "archived": false,
+        "connection": [
+          "compatible",
+          "example-model"
+        ],
+        "icon": "Some(Template(5))",
+        "name": "確認係",
+        "prompt": "確かめる"
+      },
+      "006": {
+        "archived": false,
+        "connection": null,
+        "icon": "Some(Template(6))",
+        "name": "tester",
+        "prompt": "テストを書いてください。"
+      }
+    },
+    "channels": {
+      "000": {
+        "archived": false,
+        "master": "agent-1",
+        "members": 5,
+        "name": "general",
+        "workspace": "/work"
+      },
+      "001": {
+        "archived": false,
+        "master": "agent-3",
+        "members": 1,
+        "name": "変えた名前",
+        "workspace": "/work/other"
+      }
+    },
+    "comments": [],
+    "inputs": [
+      "",
+      "None"
+    ],
+    "templates": {
+      "000": [
+        "a2",
+        "確かめる",
+        "template:3",
+        "compatible",
+        "example-model",
+        200000
+      ]
+    },
+    "user": "sora"
+  },
+  "asks": {
+    "000": {
+      "ask": {
+        "kind": "def_list"
+      },
+      "reply": {
+        "definitions": [],
+        "faces": {}
+      }
+    },
+    "001": {
+      "ask": {
+        "kind": "def_personas"
+      },
+      "reply": {
+        "personas": null,
+        "rows": [
+          {
+            "id": "<mark>",
+            "label": "tester (/work/.claude/agents)"
+          }
+        ],
+        "state": "ready"
+      }
+    },
+    "002": {
+      "ask": {
+        "kind": "def_persona",
+        "persona": "none"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "003": {
+      "ask": {
+        "kind": "def_persona",
+        "persona": "<mark>"
+      },
+      "reply": {
+        "connections": [
+          {
+            "efforts": [
+              {
+                "id": null,
+                "label": "設定の既定値を使う（モデルの既定）"
+              },
+              {
+                "id": "none",
+                "label": "none（推論しない）"
+              },
+              {
+                "id": "minimal",
+                "label": "minimal（最小）"
+              },
+              {
+                "id": "low",
+                "label": "low（低）"
+              },
+              {
+                "id": "medium",
+                "label": "medium（中）"
+              },
+              {
+                "id": "high",
+                "label": "high（高）"
+              },
+              {
+                "id": "xhigh",
+                "label": "xhigh（さらに高）"
+              },
+              {
+                "id": "max",
+                "label": "max（最大）"
+              }
+            ],
+            "id": null,
+            "label": "既定の接続 (example)",
+            "model": "設定の既定値（example-model）"
+          },
+          {
+            "efforts": [
+              {
+                "id": null,
+                "label": "設定の既定値を使う（モデルの既定）"
+              },
+              {
+                "id": "none",
+                "label": "none（推論しない）"
+              },
+              {
+                "id": "minimal",
+                "label": "minimal（最小）"
+              },
+              {
+                "id": "low",
+                "label": "low（低）"
+              },
+              {
+                "id": "medium",
+                "label": "medium（中）"
+              },
+              {
+                "id": "high",
+                "label": "high（高）"
+              },
+              {
+                "id": "xhigh",
+                "label": "xhigh（さらに高）"
+              },
+              {
+                "id": "max",
+                "label": "max（最大）"
+              }
+            ],
+            "id": "compatible",
+            "label": "example"
+          }
+        ],
+        "definition": {
+          "connection": null,
+          "context_size": null,
+          "effort": null,
+          "icon": null,
+          "id": "definition-made",
+          "model": null,
+          "name": "tester",
+          "prompt": "テストを書いてください。",
+          "version": null
+        },
+        "faces": {
+          "template:0": "<png 82b67c6b>",
+          "template:1": "<png 93dc2c72>",
+          "template:2": "<png 41e8c585>",
+          "template:3": "<png 90ba07bc>",
+          "template:4": "<png b27e87c8>",
+          "template:5": "<png c08f1a79>",
+          "template:6": "<png 79c332f2>",
+          "template:7": "<png 357ec664>",
+          "template:8": "<png 08d9f669>",
+          "template:9": "<png 9edb1be5>"
+        },
+        "icons": [
+          "template:0",
+          "template:1",
+          "template:2",
+          "template:3",
+          "template:4",
+          "template:5",
+          "template:6",
+          "template:7",
+          "template:8",
+          "template:9"
+        ],
+        "state": "ready"
+      }
+    },
+    "004": {
+      "ask": {
+        "data": "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAoElEQVR4Ae3AA6AkWZbG8f937o3IzKdyS2Oubdu2bdu2bdu2bWmMnpZKr54yMyLu+Xa3anqmhztr1S/4z0Xwn4vgPxfBfy6C/1wE/7kI/nMR/Oci+M9F8J+L4D8XwX8ugv9cBP+5CP5zEfznIvjPRfCfi+A/F8F/LoL/XAT/uQj+cxH85yL4z0Xwn4vgPxfBfy6C/1wE/7kI/nMR/OfiHwGcTwBB1GkxEwAAAABJRU5ErkJggg==",
+        "kind": "def_picture"
+      },
+      "reply": {
+        "face": "<png b7c24844>",
+        "icon": "image:<id>.png",
+        "state": "done"
+      }
+    },
+    "005": {
+      "ask": {
+        "data": "!",
+        "kind": "def_picture"
+      },
+      "reply": {
+        "reason": "画像を読み込めませんでした Invalid symbol 33, offset 0.",
+        "state": "refused"
+      }
+    },
+    "006": {
+      "ask": {
+        "connection": "compatible",
+        "context_size": 200000,
+        "definition": "definition-made",
+        "effort": null,
+        "icon": "image:other.png",
+        "kind": "def_save",
+        "model": "example-model",
+        "name": "tester",
+        "prompt": "確かめる",
+        "version": null
+      },
+      "reply": {
+        "field": "icon",
+        "reason": "このアイコンは使えません。別のアイコンを選んでください。",
+        "state": "refused"
+      }
+    },
+    "007": {
+      "ask": {
+        "connection": "compatible",
+        "context_size": 200000,
+        "definition": "definition-made",
+        "effort": null,
+        "icon": "image:<id>.png",
+        "kind": "def_save",
+        "model": "example-model",
+        "name": "tester",
+        "prompt": "確かめる",
+        "version": null
+      },
+      "reply": {
+        "state": "saved"
+      }
+    },
+    "008": {
+      "ask": {
+        "connection": "compatible",
+        "context_size": 200000,
+        "definition": "definition-made",
+        "effort": null,
+        "icon": "template:3",
+        "kind": "def_save",
+        "model": "example-model",
+        "name": "",
+        "prompt": "確かめる",
+        "version": null
+      },
+      "reply": {
+        "field": "name",
+        "reason": "名前は文字・数字・ハイフン・アンダースコアを使って 1〜32 文字で入力してください",
+        "state": "refused"
+      }
+    },
+    "009": {
+      "ask": {
+        "connection": "compatible",
+        "context_size": 200000,
+        "definition": "definition-made",
+        "effort": null,
+        "icon": "template:3",
+        "kind": "def_save",
+        "model": "none",
+        "name": "tester",
+        "prompt": "確かめる",
+        "version": null
+      },
+      "reply": {
+        "field": "model",
+        "reason": "モデルを選んでください。",
+        "state": "refused"
+      }
+    },
+    "010": {
+      "ask": {
+        "connection": "compatible",
+        "context_size": 1,
+        "definition": "definition-made",
+        "effort": null,
+        "icon": "template:3",
+        "kind": "def_save",
+        "model": "example-model",
+        "name": "tester",
+        "prompt": "確かめる",
+        "version": null
+      },
+      "reply": {
+        "field": "context_size",
+        "reason": "1000 以上の数値を入力するか空欄にしてください。",
+        "state": "refused"
+      }
+    },
+    "011": {
+      "ask": {
+        "connection": "compatible",
+        "context_size": 200000,
+        "definition": "definition-made",
+        "effort": null,
+        "icon": "template:3",
+        "kind": "def_save",
+        "model": "example-model",
+        "name": "別の名前",
+        "prompt": "確かめる",
+        "version": "old"
+      },
+      "reply": {
+        "state": "conflict",
+        "version": "<version>"
+      }
+    },
+    "012": {
+      "ask": {
+        "definition": "definition-made",
+        "kind": "def_open"
+      },
+      "reply": {
+        "connections": [
+          {
+            "efforts": [
+              {
+                "id": null,
+                "label": "設定の既定値を使う（モデルの既定）"
+              },
+              {
+                "id": "none",
+                "label": "none（推論しない）"
+              },
+              {
+                "id": "minimal",
+                "label": "minimal（最小）"
+              },
+              {
+                "id": "low",
+                "label": "low（低）"
+              },
+              {
+                "id": "medium",
+                "label": "medium（中）"
+              },
+              {
+                "id": "high",
+                "label": "high（高）"
+              },
+              {
+                "id": "xhigh",
+                "label": "xhigh（さらに高）"
+              },
+              {
+                "id": "max",
+                "label": "max（最大）"
+              }
+            ],
+            "id": null,
+            "label": "既定の接続 (example)",
+            "model": "設定の既定値（example-model）"
+          },
+          {
+            "efforts": [
+              {
+                "id": null,
+                "label": "設定の既定値を使う（モデルの既定）"
+              },
+              {
+                "id": "none",
+                "label": "none（推論しない）"
+              },
+              {
+                "id": "minimal",
+                "label": "minimal（最小）"
+              },
+              {
+                "id": "low",
+                "label": "low（低）"
+              },
+              {
+                "id": "medium",
+                "label": "medium（中）"
+              },
+              {
+                "id": "high",
+                "label": "high（高）"
+              },
+              {
+                "id": "xhigh",
+                "label": "xhigh（さらに高）"
+              },
+              {
+                "id": "max",
+                "label": "max（最大）"
+              }
+            ],
+            "id": "compatible",
+            "label": "example"
+          }
+        ],
+        "definition": {
+          "connection": "compatible",
+          "context_size": 200000,
+          "effort": null,
+          "icon": "image:<id>.png",
+          "id": "definition-made",
+          "model": "example-model",
+          "name": "tester",
+          "prompt": "確かめる",
+          "version": "<version>"
+        },
+        "faces": {
+          "image:<id>.png": "<png b7c24844>",
+          "template:0": "<png 82b67c6b>",
+          "template:1": "<png 93dc2c72>",
+          "template:2": "<png 41e8c585>",
+          "template:3": "<png 90ba07bc>",
+          "template:4": "<png b27e87c8>",
+          "template:5": "<png c08f1a79>",
+          "template:6": "<png 79c332f2>",
+          "template:7": "<png 357ec664>",
+          "template:8": "<png 08d9f669>",
+          "template:9": "<png 9edb1be5>"
+        },
+        "icons": [
+          "template:0",
+          "template:1",
+          "template:2",
+          "template:3",
+          "template:4",
+          "template:5",
+          "template:6",
+          "template:7",
+          "template:8",
+          "template:9",
+          "image:<id>.png"
+        ],
+        "state": "ready"
+      }
+    },
+    "013": {
+      "ask": {
+        "connection": "compatible",
+        "context_size": 200000,
+        "definition": "definition-made",
+        "effort": null,
+        "icon": "template:3",
+        "kind": "def_save",
+        "model": "example-model",
+        "name": "確認係",
+        "prompt": "確かめる",
+        "version": "<version>"
+      },
+      "reply": {
+        "state": "saved"
+      }
+    },
+    "014": {
+      "ask": {
+        "definition": "none",
+        "kind": "def_open"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "015": {
+      "ask": {
+        "connection": "compatible",
+        "kind": "def_models",
+        "reload": false
+      },
+      "reply": {
+        "models": [
+          "example-model"
+        ],
+        "state": "ready"
+      }
+    },
+    "016": {
+      "ask": {
+        "connection": "none",
+        "kind": "def_models",
+        "reload": false
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "017": {
+      "ask": {
+        "definition": "agent-1",
+        "kind": "def_open",
+        "of": "agent"
+      },
+      "reply": {
+        "connections": [
+          {
+            "efforts": [
+              {
+                "id": null,
+                "label": "設定の既定値を使う（モデルの既定）"
+              },
+              {
+                "id": "none",
+                "label": "none（推論しない）"
+              },
+              {
+                "id": "minimal",
+                "label": "minimal（最小）"
+              },
+              {
+                "id": "low",
+                "label": "low（低）"
+              },
+              {
+                "id": "medium",
+                "label": "medium（中）"
+              },
+              {
+                "id": "high",
+                "label": "high（高）"
+              },
+              {
+                "id": "xhigh",
+                "label": "xhigh（さらに高）"
+              },
+              {
+                "id": "max",
+                "label": "max（最大）"
+              }
+            ],
+            "id": null,
+            "label": "既定の接続 (example)",
+            "model": "設定の既定値（example-model）"
+          },
+          {
+            "efforts": [
+              {
+                "id": null,
+                "label": "設定の既定値を使う（モデルの既定）"
+              },
+              {
+                "id": "none",
+                "label": "none（推論しない）"
+              },
+              {
+                "id": "minimal",
+                "label": "minimal（最小）"
+              },
+              {
+                "id": "low",
+                "label": "low（低）"
+              },
+              {
+                "id": "medium",
+                "label": "medium（中）"
+              },
+              {
+                "id": "high",
+                "label": "high（高）"
+              },
+              {
+                "id": "xhigh",
+                "label": "xhigh（さらに高）"
+              },
+              {
+                "id": "max",
+                "label": "max（最大）"
+              }
+            ],
+            "id": "compatible",
+            "label": "example"
+          }
+        ],
+        "definition": {
+          "connection": null,
+          "context_size": null,
+          "effort": null,
+          "icon": "template:1",
+          "id": "agent-1",
+          "model": null,
+          "name": "a",
+          "prompt": "",
+          "version": "<version>"
+        },
+        "faces": {
+          "template:0": "<png 82b67c6b>",
+          "template:1": "<png 93dc2c72>",
+          "template:2": "<png 41e8c585>",
+          "template:3": "<png 90ba07bc>",
+          "template:4": "<png b27e87c8>",
+          "template:5": "<png c08f1a79>",
+          "template:6": "<png 79c332f2>",
+          "template:7": "<png 357ec664>",
+          "template:8": "<png 08d9f669>",
+          "template:9": "<png 9edb1be5>"
+        },
+        "icons": [
+          "template:0",
+          "template:1",
+          "template:2",
+          "template:3",
+          "template:4",
+          "template:5",
+          "template:6",
+          "template:7",
+          "template:8",
+          "template:9"
+        ],
+        "state": "ready"
+      }
+    },
+    "018": {
+      "ask": {
+        "connection": "compatible",
+        "context_size": 200000,
+        "definition": "agent-1",
+        "effort": null,
+        "icon": "template:3",
+        "kind": "def_save",
+        "model": "example-model",
+        "name": "a2",
+        "of": "agent",
+        "prompt": "確かめる",
+        "version": "<version>"
+      },
+      "reply": {
+        "state": "saved"
+      }
+    },
+    "019": {
+      "ask": {
+        "connection": "compatible",
+        "context_size": 200000,
+        "definition": "agent-1",
+        "effort": null,
+        "icon": "template:3",
+        "kind": "def_save",
+        "model": "example-model",
+        "name": "a2",
+        "of": "agent",
+        "prompt": "確かめる",
+        "version": "<version>"
+      },
+      "reply": {
+        "state": "saved"
+      }
+    },
+    "020": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "member_choices"
+      },
+      "reply": {
+        "definitions": [
+          {
+            "face": "template:3",
+            "id": "definition-made",
+            "name": "確認係",
+            "uses": "example · example-model"
+          }
+        ],
+        "faces": {
+          "template:3": "<png 90ba07bc>"
+        },
+        "folder": true,
+        "personas": [
+          {
+            "name": "tester",
+            "note": "テストを書く"
+          }
+        ],
+        "rows": null,
+        "state": "ready"
+      }
+    },
+    "021": {
+      "ask": {
+        "agent": "channel:none",
+        "kind": "member_choices"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "022": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "definition": "definition-made",
+        "kind": "member_add"
+      },
+      "reply": {
+        "name": "確認係",
+        "note": "作業フォルダが git リポジトリではないため、worktree を使わずチャンネルマスターと同じフォルダに作成しました",
+        "state": "added"
+      }
+    },
+    "023": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "definition": "none",
+        "kind": "member_add"
+      },
+      "reply": {
+        "reason": "選んだ定義が見つかりません。画面を開き直してください。",
+        "state": "refused"
+      }
+    },
+    "024": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "member_add",
+        "persona": "tester"
+      },
+      "reply": {
+        "name": "tester",
+        "note": "作業フォルダが git リポジトリではないため、worktree を使わずチャンネルマスターと同じフォルダに作成しました",
+        "state": "added"
+      }
+    },
+    "025": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "member_add",
+        "persona": "none"
+      },
+      "reply": {
+        "reason": "選んだ定義が見つかりません。画面を開き直してください。",
+        "state": "refused"
+      }
+    },
+    "026": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "agent_info"
+      },
+      "reply": {
+        "archive": "作業中の会話はアーカイブできません。停止するか、終わるまでお待ちください。",
+        "definition": "a2",
+        "master": false,
+        "overwrites": false,
+        "state": "ready",
+        "swap": "作業中のエージェントがいるためチャンネルマスターを交代できません。作業が終わるまでお待ちください。",
+        "talk": {
+          "compact": null,
+          "context": "コンテキスト（見積もり）: 0 / 200k トークン",
+          "exports": true,
+          "folders": [],
+          "online": null,
+          "tasks": [],
+          "walk": {
+            "aside": false,
+            "current": 0,
+            "open": true,
+            "place": "src/sample.rs:1-2",
+            "seq": 1,
+            "title": "サンプルの案内",
+            "total": 1
+          }
+        },
+        "uses": "example · example-model"
+      }
+    },
+    "027": {
+      "ask": {
+        "agent": "agent-4",
+        "kind": "agent_info"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "028": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "agent_definition"
+      },
+      "mac": [
+        "エージェント定義 @a2 を保存しました。"
+      ],
+      "reply": {
+        "state": "done"
+      }
+    },
+    "029": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "agent_master"
+      },
+      "reply": {
+        "reason": "作業中のエージェントがいるためチャンネルマスターを交代できません。作業が終わるまでお待ちください。",
+        "state": "refused"
+      }
+    },
+    "030": {
+      "ask": {
+        "agent": "agent-0",
+        "kind": "agent_master"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "031": {
+      "ask": {
+        "agent": "agent-2",
+        "kind": "agent_archive"
+      },
+      "reply": {
+        "reason": "作業中の会話はアーカイブできません。停止するか、終わるまでお待ちください。",
+        "state": "refused"
+      }
+    },
+    "032": {
+      "ask": {
+        "agent": "agent-2",
+        "kind": "agent_archive"
+      },
+      "reply": {
+        "reason": "作業中の会話はアーカイブできません。停止するか、終わるまでお待ちください。",
+        "state": "refused"
+      }
+    },
+    "033": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "agent_master"
+      },
+      "mac": [
+        "@a2 を #general のチャンネルマスターにしました\n元に戻すと、以前のマスターに戻ります。あなたに回された確認には引き続きあなたが回答します。"
+      ],
+      "reply": {
+        "state": "done"
+      }
+    },
+    "034": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "agent_archive"
+      },
+      "reply": {
+        "reason": "チャンネルマスターはアーカイブできません",
+        "state": "refused"
+      }
+    },
+    "035": {
+      "ask": {
+        "agent": "agent-2",
+        "kind": "agent_archive"
+      },
+      "mac": [
+        "@b をアーカイブしました"
+      ],
+      "reply": {
+        "state": "done"
+      }
+    },
+    "036": {
+      "ask": {
+        "agent": "agent-2",
+        "kind": "agent_archive"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "037": {
+      "ask": {
+        "agent": "agent-0",
+        "kind": "agent_info"
+      },
+      "reply": {
+        "archive": "",
+        "definition": "claude",
+        "master": false,
+        "overwrites": false,
+        "state": "ready",
+        "swap": "",
+        "talk": {
+          "compact": null,
+          "context": "コンテキスト（見積もり）: 0 / 200k トークン",
+          "exports": false,
+          "folders": [],
+          "online": null,
+          "tasks": [],
+          "walk": null
+        },
+        "uses": "既定の接続"
+      }
+    },
+    "038": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "member_archived"
+      },
+      "reply": {
+        "agents": [
+          {
+            "cleaning": false,
+            "face": "template:2",
+            "failed": null,
+            "key": "agent-2",
+            "name": "b",
+            "worktree": false
+          }
+        ],
+        "faces": {
+          "template:2": "<png 41e8c585>"
+        },
+        "state": "ready"
+      }
+    },
+    "039": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "member_restore",
+        "member": "agent-2"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "040": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "member_restore",
+        "member": "agent-2"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "041": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "member_restore",
+        "member": "agent-3"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "042": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "member_worktree",
+        "member": "agent-4"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "043": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "member_worktree",
+        "member": "agent-1"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "044": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "member_archived"
+      },
+      "reply": {
+        "agents": [],
+        "faces": {},
+        "state": "ready"
+      }
+    },
+    "045": {
+      "ask": {
+        "definition": "definition-made",
+        "kind": "def_delete"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "046": {
+      "ask": {
+        "definition": "definition-made",
+        "kind": "def_delete"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "047": {
+      "ask": {
+        "channel": null,
+        "kind": "channel_open"
+      },
+      "reply": {
+        "definitions": [
+          {
+            "face": "template:3",
+            "id": "<id>",
+            "name": "a2",
+            "uses": "example · example-model"
+          }
+        ],
+        "faces": {
+          "template:3": "<png 90ba07bc>"
+        },
+        "folder": "/work/other",
+        "master": "<id>",
+        "name": "channel-2",
+        "state": "ready"
+      }
+    },
+    "048": {
+      "ask": {
+        "channel": "channel-0",
+        "kind": "channel_open"
+      },
+      "reply": {
+        "folder": "/work",
+        "name": "general",
+        "state": "ready"
+      }
+    },
+    "049": {
+      "ask": {
+        "channel": "none",
+        "kind": "channel_open"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "050": {
+      "ask": {
+        "folder": "/work",
+        "kind": "channel_create",
+        "master": "<id>",
+        "members": [],
+        "name": ""
+      },
+      "reply": {
+        "field": "folder",
+        "reason": "チャンネルの作業フォルダを選択してください。",
+        "state": "refused"
+      }
+    },
+    "051": {
+      "ask": {
+        "folder": "/etc",
+        "kind": "channel_create",
+        "master": "<id>",
+        "members": [],
+        "name": "新しい話題"
+      },
+      "reply": {
+        "field": "folder",
+        "reason": "チャンネルの作業フォルダを選択してください。",
+        "state": "refused"
+      }
+    },
+    "052": {
+      "ask": {
+        "folder": "/work",
+        "kind": "channel_create",
+        "master": "none",
+        "members": [],
+        "name": "新しい話題"
+      },
+      "reply": {
+        "field": "folder",
+        "reason": "チャンネルの作業フォルダを選択してください。",
+        "state": "refused"
+      }
+    },
+    "053": {
+      "ask": {
+        "folder": "/work",
+        "kind": "channel_create",
+        "master": "<id>",
+        "members": [],
+        "name": "新しい話題"
+      },
+      "reply": {
+        "field": "folder",
+        "reason": "チャンネルの作業フォルダを選択してください。",
+        "state": "refused"
+      }
+    },
+    "054": {
+      "ask": {
+        "channel": "channel-1",
+        "folder": null,
+        "kind": "channel_save",
+        "name": ""
+      },
+      "reply": {
+        "field": "name",
+        "reason": "チャンネル名は文字・数字・ハイフン・アンダースコアを使って 1〜32 文字で入力してください。",
+        "state": "refused"
+      }
+    },
+    "055": {
+      "ask": {
+        "channel": "channel-1",
+        "folder": null,
+        "kind": "channel_save",
+        "name": "変えた名前"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "056": {
+      "ask": {
+        "channel": "none",
+        "folder": null,
+        "kind": "channel_save",
+        "name": "x"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "057": {
+      "ask": {
+        "channel": "channel-1",
+        "kind": "channel_hears_all",
+        "on": true
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "058": {
+      "ask": {
+        "channel": "channel-1",
+        "kind": "channel_archive"
+      },
+      "mac": [
+        "#変えた名前 をアーカイブしました"
+      ],
+      "reply": {
+        "state": "done"
+      }
+    },
+    "059": {
+      "ask": {
+        "channel": "channel-1",
+        "kind": "channel_archive"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "060": {
+      "ask": {
+        "kind": "channel_archived"
+      },
+      "reply": {
+        "channels": [
+          {
+            "id": "channel-1",
+            "name": "変えた名前"
+          }
+        ],
+        "state": "ready"
+      }
+    },
+    "061": {
+      "ask": {
+        "channel": "channel-1",
+        "kind": "channel_restore"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "062": {
+      "ask": {
+        "channel": "channel-1",
+        "kind": "channel_restore"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "063": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "memo_add",
+        "section": "remaining",
+        "title": "請求書の確認"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "064": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "memo_add",
+        "section": "progress",
+        "title": "請求書の確認"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "065": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "memo_add",
+        "section": "none",
+        "title": "請求書の確認"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "066": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "body": "**税率**",
+        "card": 1,
+        "kind": "memo_edit",
+        "title": "請求書を確認する"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "067": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "body": "",
+        "card": 1,
+        "kind": "memo_edit",
+        "title": ""
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "068": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "card": 1,
+        "kind": "memo_check",
+        "on": true
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "069": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "card": 1,
+        "kind": "memo_card"
+      },
+      "reply": {
+        "body": "**税率**",
+        "notes": [
+          {
+            "text": "ユーザーが更新しました。",
+            "who": "user"
+          },
+          {
+            "text": "ユーザーがチェックしました。",
+            "who": "user"
+          }
+        ],
+        "state": "ready",
+        "title": "請求書を確認する"
+      }
+    },
+    "070": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "card": 999,
+        "kind": "memo_card"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "071": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "card": 1,
+        "kind": "memo_remove",
+        "on": true
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "072": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "closed": false,
+        "kind": "memo_open"
+      },
+      "reply": {
+        "sections": [
+          {
+            "cards": [],
+            "checkable": false,
+            "id": "purpose",
+            "writable": true
+          },
+          {
+            "cards": [],
+            "checkable": false,
+            "id": "remember",
+            "writable": true
+          },
+          {
+            "cards": [],
+            "checkable": false,
+            "id": "progress",
+            "writable": false
+          },
+          {
+            "cards": [],
+            "checkable": true,
+            "id": "remaining",
+            "writable": true
+          },
+          {
+            "cards": [],
+            "checkable": true,
+            "id": "for_user",
+            "writable": true
+          }
+        ],
+        "state": "ready"
+      }
+    },
+    "073": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "card": 1,
+        "kind": "memo_remove",
+        "on": false
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "074": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "by_size": true,
+        "kind": "memo_context"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "075": {
+      "ask": {
+        "agent": "channel:channel-1",
+        "card": 1,
+        "kind": "memo_card"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "076": {
+      "ask": {
+        "agent": "agent-1",
+        "closed": true,
+        "kind": "memo_open"
+      },
+      "reply": {
+        "lists": [
+          {
+            "cards": [
+              {
+                "checked": false,
+                "closed": false,
+                "id": 1,
+                "number": 1,
+                "title": "読む"
+              },
+              {
+                "checked": false,
+                "closed": false,
+                "id": 2,
+                "number": 2,
+                "title": "直す"
+              }
+            ],
+            "closed": false,
+            "id": 1,
+            "kind": "0/2",
+            "name": "やること",
+            "note": "",
+            "removable": true,
+            "todo": true
+          }
+        ],
+        "state": "ready"
+      }
+    },
+    "077": {
+      "ask": {
+        "agent": "agent-1",
+        "card": 1,
+        "kind": "memo_check",
+        "on": true
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "078": {
+      "ask": {
+        "agent": "agent-1",
+        "card": 1,
+        "kind": "memo_remove",
+        "on": true
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "079": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "memo_remove_list",
+        "list": 1,
+        "on": true
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "080": {
+      "ask": {
+        "agent": "agent-1",
+        "closed": false,
+        "kind": "memo_open"
+      },
+      "reply": {
+        "lists": [],
+        "state": "ready"
+      }
+    },
+    "081": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "memo_remove_list",
+        "list": 1,
+        "on": false
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "082": {
+      "ask": {
+        "agent": "agent-1",
+        "by_size": true,
+        "kind": "memo_context"
+      },
+      "reply": {
+        "items": [
+          {
+            "kind": "request",
+            "label": "長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼…",
+            "share": 100,
+            "size": "804"
+          },
+          {
+            "kind": "request",
+            "label": "短い依頼",
+            "share": 0,
+            "size": "8"
+          }
+        ],
+        "more": 0,
+        "percent": 0,
+        "state": "ready",
+        "total": "812 / 200k トークン（見積もり）・2 件"
+      }
+    },
+    "083": {
+      "ask": {
+        "agent": "agent-1",
+        "by_size": false,
+        "kind": "memo_context"
+      },
+      "reply": {
+        "items": [
+          {
+            "kind": "request",
+            "label": "短い依頼",
+            "share": 0,
+            "size": "8"
+          },
+          {
+            "kind": "request",
+            "label": "長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼長い依頼…",
+            "share": 100,
+            "size": "804"
+          }
+        ],
+        "more": 0,
+        "percent": 0,
+        "state": "ready",
+        "total": "812 / 200k トークン（見積もり）・2 件"
+      }
+    },
+    "084": {
+      "ask": {
+        "agent": "none",
+        "closed": true,
+        "kind": "memo_open"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "085": {
+      "ask": {
+        "kind": "me_rename",
+        "name": ""
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "086": {
+      "ask": {
+        "kind": "me_rename",
+        "name": "a2"
+      },
+      "reply": {
+        "field": "name",
+        "reason": "@a2 は、エージェントが使用しています（アーカイブしたエージェントを含みます）。別の名前を入力してください。",
+        "state": "refused"
+      }
+    },
+    "087": {
+      "ask": {
+        "kind": "me_rename",
+        "name": "sora"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "088": {
+      "ask": {
+        "icon": "template:4",
+        "kind": "me_icon"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "089": {
+      "ask": {
+        "icon": "image:other.png",
+        "kind": "me_icon"
+      },
+      "reply": {
+        "field": "icon",
+        "reason": "画像を読み込めませんでした",
+        "state": "refused"
+      }
+    },
+    "090": {
+      "ask": {
+        "data": "!",
+        "kind": "me_picture"
+      },
+      "reply": {
+        "field": "icon",
+        "reason": "画像を読み込めませんでした Invalid symbol 33, offset 0.",
+        "state": "refused"
+      }
+    },
+    "091": {
+      "ask": {
+        "data": "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAoElEQVR4Ae3AA6AkWZbG8f937o3IzKdyS2Oubdu2bdu2bdu2bWmMnpZKr54yMyLu+Xa3anqmhztr1S/4z0Xwn4vgPxfBfy6C/1wE/7kI/nMR/Oci+M9F8J+L4D8XwX8ugv9cBP+5CP5zEfznIvjPRfCfi+A/F8F/LoL/XAT/uQj+cxH85yL4z0Xwn4vgPxfBfy6C/1wE/7kI/nMR/OfiHwGcTwBB1GkxEwAAAABJRU5ErkJggg==",
+        "kind": "me_picture"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "092": {
+      "ask": {
+        "kind": "me_status",
+        "status": "busy",
+        "until": 4000000000
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "093": {
+      "ask": {
+        "kind": "me_status",
+        "status": "none",
+        "until": null
+      },
+      "reply": {
+        "field": "status",
+        "reason": "過去の時刻は予約できません",
+        "state": "refused"
+      }
+    },
+    "094": {
+      "ask": {
+        "kind": "me_status",
+        "status": "active",
+        "until": null
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "095": {
+      "ask": {
+        "data": "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAoElEQVR4Ae3AA6AkWZbG8f937o3IzKdyS2Oubdu2bdu2bdu2bWmMnpZKr54yMyLu+Xa3anqmhztr1S/4z0Xwn4vgPxfBfy6C/1wE/7kI/nMR/Oci+M9F8J+L4D8XwX8ugv9cBP+5CP5zEfznIvjPRfCfi+A/F8F/LoL/XAT/uQj+cxH85yL4z0Xwn4vgPxfBfy6C/1wE/7kI/nMR/OfiHwGcTwBB1GkxEwAAAABJRU5ErkJggg==",
+        "kind": "me_add_stamp",
+        "meaning": "よい",
+        "name": ""
+      },
+      "reply": {
+        "field": "name",
+        "reason": "名前を入力してください",
+        "state": "refused"
+      }
+    },
+    "096": {
+      "ask": {
+        "data": "!",
+        "kind": "me_add_stamp",
+        "meaning": "よい",
+        "name": "いいね"
+      },
+      "reply": {
+        "field": "image",
+        "reason": "画像を読み込めませんでした Invalid symbol 33, offset 0.",
+        "state": "refused"
+      }
+    },
+    "097": {
+      "ask": {
+        "data": "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAoElEQVR4Ae3AA6AkWZbG8f937o3IzKdyS2Oubdu2bdu2bdu2bWmMnpZKr54yMyLu+Xa3anqmhztr1S/4z0Xwn4vgPxfBfy6C/1wE/7kI/nMR/Oci+M9F8J+L4D8XwX8ugv9cBP+5CP5zEfznIvjPRfCfi+A/F8F/LoL/XAT/uQj+cxH85yL4z0Xwn4vgPxfBfy6C/1wE/7kI/nMR/OfiHwGcTwBB1GkxEwAAAABJRU5ErkJggg==",
+        "kind": "me_add_stamp",
+        "meaning": "よい",
+        "name": "いいね"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "098": {
+      "ask": {
+        "data": "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAoElEQVR4Ae3AA6AkWZbG8f937o3IzKdyS2Oubdu2bdu2bdu2bWmMnpZKr54yMyLu+Xa3anqmhztr1S/4z0Xwn4vgPxfBfy6C/1wE/7kI/nMR/Oci+M9F8J+L4D8XwX8ugv9cBP+5CP5zEfznIvjPRfCfi+A/F8F/LoL/XAT/uQj+cxH85yL4z0Xwn4vgPxfBfy6C/1wE/7kI/nMR/OfiHwGcTwBB1GkxEwAAAABJRU5ErkJggg==",
+        "kind": "me_add_stamp",
+        "meaning": "よい",
+        "name": "いいね"
+      },
+      "reply": {
+        "field": "name",
+        "reason": "「いいね」は既に存在します",
+        "state": "refused"
+      }
+    },
+    "099": {
+      "ask": {
+        "kind": "me_open"
+      },
+      "reply": {
+        "default": "user",
+        "icon": "image:<id>.png",
+        "icons": [
+          {
+            "face": "<png 82b67c6b>",
+            "id": "template:0"
+          },
+          {
+            "face": "<png 93dc2c72>",
+            "id": "template:1"
+          },
+          {
+            "face": "<png 41e8c585>",
+            "id": "template:2"
+          },
+          {
+            "face": "<png 90ba07bc>",
+            "id": "template:3"
+          },
+          {
+            "face": "<png b27e87c8>",
+            "id": "template:4"
+          },
+          {
+            "face": "<png c08f1a79>",
+            "id": "template:5"
+          },
+          {
+            "face": "<png 79c332f2>",
+            "id": "template:6"
+          },
+          {
+            "face": "<png 357ec664>",
+            "id": "template:7"
+          },
+          {
+            "face": "<png 08d9f669>",
+            "id": "template:8"
+          },
+          {
+            "face": "<png 9edb1be5>",
+            "id": "template:9"
+          }
+        ],
+        "name": "sora",
+        "stamps": [
+          {
+            "meaning": "よい",
+            "name": "いいね"
+          }
+        ],
+        "state": "ready",
+        "status": "active",
+        "statuses": [
+          {
+            "hint": "通常の状態です。エージェントは判断に迷うと質問し、通知も表示します",
+            "id": "active",
+            "name": "アクティブ"
+          },
+          {
+            "hint": "エージェントは小さなことは確認せずに決めてメモに記録し、必要なときだけ質問します。通知は表示せず、一覧に印だけを付けます",
+            "id": "busy",
+            "name": "取り込み中"
+          },
+          {
+            "hint": "確認せずに判断して記録し、取り消せない操作や外部に影響する操作は「あなたへの依頼」に残すようエージェントに指示します。必ず停止するとは限りません。Mac の通知は表示しません",
+            "id": "away",
+            "name": "離席"
+          }
+        ],
+        "until": null
+      }
+    },
+    "100": {
+      "ask": {
+        "kind": "me_remove_stamp",
+        "name": "いいね"
+      },
+      "mac": [
+        "スタンプ「いいね」を削除しました"
+      ],
+      "reply": {
+        "state": "done"
+      }
+    },
+    "101": {
+      "ask": {
+        "kind": "me_remove_stamp",
+        "name": "いいね"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "102": {
+      "ask": {
+        "kind": "me_remove_stamp",
+        "name": "LGTM"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "103": {
+      "ask": {
+        "kind": "me_usage"
+      },
+      "reply": {
+        "accounts": [],
+        "state": "ready"
+      }
+    },
+    "104": {
+      "ask": {
+        "kind": "settings_open"
+      },
+      "reply": {
+        "sections": [
+          {
+            "id": "model",
+            "rows": [
+              {
+                "connection": "compatible",
+                "connections": [
+                  {
+                    "efforts": [
+                      {
+                        "id": null,
+                        "label": "モデルの既定"
+                      },
+                      {
+                        "id": "none",
+                        "label": "none（推論しない）"
+                      },
+                      {
+                        "id": "minimal",
+                        "label": "minimal（最小）"
+                      },
+                      {
+                        "id": "low",
+                        "label": "low（低）"
+                      },
+                      {
+                        "id": "medium",
+                        "label": "medium（中）"
+                      },
+                      {
+                        "id": "high",
+                        "label": "high（高）"
+                      },
+                      {
+                        "id": "xhigh",
+                        "label": "xhigh（さらに高）"
+                      },
+                      {
+                        "id": "max",
+                        "label": "max（最大）"
+                      }
+                    ],
+                    "id": "compatible",
+                    "label": "example"
+                  }
+                ],
+                "effort": null,
+                "judge": false,
+                "model": "example-model",
+                "type": "model"
+              },
+              {
+                "text": "新しいエージェントと、接続を選択していないエージェントで使います。エージェントごとの接続・モデル・エフォートは「エージェントを編集」で選択できます。",
+                "type": "note"
+              }
+            ],
+            "title": "既定の接続・モデル・エフォート"
+          },
+          {
+            "id": "language",
+            "rows": [
+              {
+                "id": "language",
+                "label": "言語",
+                "options": [
+                  {
+                    "id": "system",
+                    "label": "システム設定に合わせる"
+                  },
+                  {
+                    "id": "ja",
+                    "label": "日本語"
+                  },
+                  {
+                    "id": "en",
+                    "label": "English"
+                  }
+                ],
+                "type": "choice",
+                "value": "system"
+              }
+            ],
+            "title": "言語"
+          },
+          {
+            "id": "notifications",
+            "rows": [
+              {
+                "disabled": false,
+                "id": "notifications",
+                "label": "Mac とスマホに通知（チャンネルでのあなたへのメンション・リマインダー）",
+                "note": "",
+                "on": true,
+                "type": "switch"
+              }
+            ],
+            "title": "通知"
+          },
+          {
+            "id": "usage",
+            "rows": [
+              {
+                "disabled": false,
+                "id": "usage_resume",
+                "label": "上限に達して停止した場合、利用枠の回復後に自動で再開する",
+                "note": "利用枠が回復する時刻の少し後に作業の続きを依頼する予約を入れます。時刻が分からない場合は 30 分後に再開を試みます。",
+                "on": true,
+                "type": "switch"
+              }
+            ],
+            "title": "利用枠"
+          },
+          {
+            "id": "translate",
+            "rows": [
+              {
+                "disabled": true,
+                "id": "auto_translate",
+                "label": "画面の言語と異なる返信と投稿を自動で翻訳",
+                "note": "画面の言語が日本語で、macOS 15 以降の翻訳機能が使える場合に選択できます。",
+                "on": false,
+                "type": "switch"
+              }
+            ],
+            "title": "翻訳"
+          },
+          {
+            "id": "compact",
+            "rows": [
+              {
+                "id": "auto_compact",
+                "label": "自動の最適化圧縮",
+                "options": [
+                  {
+                    "id": "0",
+                    "label": "オフ"
+                  },
+                  {
+                    "id": "40",
+                    "label": "40%"
+                  },
+                  {
+                    "id": "60",
+                    "label": "60%"
+                  },
+                  {
+                    "id": "80",
+                    "label": "80%"
+                  }
+                ],
+                "type": "choice",
+                "value": "80"
+              },
+              {
+                "hint": "200000",
+                "id": "context_window",
+                "label": "コンテキストサイズの上限（トークン）",
+                "type": "number",
+                "value": null
+              },
+              {
+                "text": "コンテキストがこの割合を超えると、ターンの終わりにエージェントが作業の続きをメモに書き出し、会話を消去してメモから再開します（要約は作成しません）。1 つのターンが長い場合はさらに 10 ポイント上（最大 90%）に達した時点で、実行中のツールが終わったところで停止します。使用量は Claude Code と Codex では CLI の計測値、それ以外では文字数からの見積もりです。コンテキストサイズは、モデルごとに接続先から取得します（Claude Code と Codex は CLI が使用しているサイズ、OpenAI は公式の値）。ここに値を入力するとそれを上限とします。サイズを取得できない接続先では、ここの値か接続先ごとの既定値を使います。エージェントの設定でサイズを指定している場合はその値を優先します。",
+                "type": "note"
+              },
+              {
+                "id": "live_idle",
+                "label": "自動でオフラインにするまでの時間",
+                "options": [
+                  {
+                    "id": "5",
+                    "label": "5 分"
+                  },
+                  {
+                    "id": "15",
+                    "label": "15 分"
+                  },
+                  {
+                    "id": "30",
+                    "label": "30 分"
+                  },
+                  {
+                    "id": "60",
+                    "label": "60 分"
+                  },
+                  {
+                    "id": "120",
+                    "label": "120 分"
+                  },
+                  {
+                    "id": "0",
+                    "label": "自動でオフラインにしない"
+                  }
+                ],
+                "type": "choice",
+                "value": "30"
+              },
+              {
+                "text": "Claude Code と Codex のエージェントは、この時間使われないと CLI を終了します。",
+                "type": "note"
+              }
+            ],
+            "title": "自動の最適化圧縮"
+          },
+          {
+            "id": "archive",
+            "rows": [
+              {
+                "id": "archive_retention",
+                "label": "古いアーカイブの自動削除",
+                "options": [
+                  {
+                    "id": "7",
+                    "label": "7 日間動きがない場合"
+                  },
+                  {
+                    "id": "30",
+                    "label": "30 日間動きがない場合"
+                  },
+                  {
+                    "id": "90",
+                    "label": "90 日間動きがない場合"
+                  },
+                  {
+                    "id": "never",
+                    "label": "自動削除しない"
+                  }
+                ],
+                "type": "choice",
+                "value": "never"
+              },
+              {
+                "text": "最後の動きから選択した日数が過ぎると、会話とメモを含めて削除します。チャンネルマスターと、作業中・確認待ち・予約のあるものは削除しません。",
+                "type": "note"
+              }
+            ],
+            "title": "古いアーカイブの自動削除"
+          },
+          {
+            "id": "judge",
+            "rows": [
+              {
+                "connection": null,
+                "connections": [
+                  {
+                    "id": null,
+                    "label": "エージェントと同じ"
+                  },
+                  {
+                    "id": "compatible",
+                    "label": "example"
+                  }
+                ],
+                "effort": null,
+                "judge": true,
+                "model": null,
+                "type": "model"
+              },
+              {
+                "text": "チャンネルに属さないエージェント（1 対 1・チャンネルマスター自身と、その子エージェント）の操作のうち、ルールで許可されなかったものを判定するモデルです。許可するか拒否するかだけを決め、会話やツールは渡しません。取り消せない操作は、あなたが依頼の文で指示したかどうかをこのモデルが確かめ、指示がなければあなたに確認します。チャンネルのメンバーの操作はチャンネルマスターが判定します。",
+                "type": "note"
+              }
+            ],
+            "title": "判定に使うモデル"
+          },
+          {
+            "id": "tool_groups",
+            "rows": [
+              {
+                "disabled": false,
+                "id": "tool_group:browser",
+                "label": "内蔵ブラウザ",
+                "note": "ページの表示・読み取り・クリック・入力・スクリーンショットの撮影",
+                "on": true,
+                "type": "switch"
+              },
+              {
+                "disabled": false,
+                "id": "tool_group:terminal",
+                "label": "ターミナル",
+                "note": "ユーザーのターミナルの読み取りと入力",
+                "on": true,
+                "type": "switch"
+              },
+              {
+                "disabled": false,
+                "id": "tool_group:walkthrough",
+                "label": "ウォークスルー",
+                "note": "エディタでコードを示しながらの説明・PR へのコメント",
+                "on": true,
+                "type": "switch"
+              },
+              {
+                "text": "オフにしたツールはエージェントに提供せず、使い方の説明も送信しません。次の依頼から適用されます。チャンネル・ほかのエージェント・メモのツールは常に提供します。この設定はアプリ全体に適用されます。",
+                "type": "note"
+              }
+            ],
+            "title": "エージェントが使えるツール"
+          },
+          {
+            "id": "always_allow",
+            "rows": [
+              {
+                "disabled": false,
+                "id": "always_allow:terminal",
+                "label": "ターミナルに入力（type_in_terminal）",
+                "note": "",
+                "on": false,
+                "type": "switch"
+              },
+              {
+                "disabled": false,
+                "id": "always_allow:browser",
+                "label": "内蔵ブラウザの確認（外部のサイトを開く・ページで JavaScript を実行する・ファイルを送信する・ページから移動する）",
+                "note": "",
+                "on": false,
+                "type": "switch"
+              },
+              {
+                "disabled": false,
+                "id": "always_allow:post_comment",
+                "label": "GitHub の PR にコメント（post_walkthrough）",
+                "note": "",
+                "on": false,
+                "type": "switch"
+              },
+              {
+                "text": "既定では、取り消せない操作はあなたに確認し、ほかは AI が許可するか拒否するかを決めます。選択したツールは確認も判定も行わずに実行します。外部の MCP サーバーのツールは、エージェントごとの「MCP サーバー」でツールごとに設定できます。この設定はアプリ全体に適用されます。",
+                "type": "note"
+              }
+            ],
+            "title": "確認せずに許可するツール"
+          },
+          {
+            "id": "browser_hosts",
+            "rows": [
+              {
+                "text": "ここに登録したサイトのページは、エージェントが内蔵ブラウザで確認なしに開いて読み取り・操作できます。それ以外のサイトを開くときは AI が判定し、許可された場合はあなたに確認せずに開きます。1Password のアイテムを登録したサイト、同じタブであなたが開いたサイト、一度許可されたサイトは判定も行いません。内蔵ブラウザはログイン状態を共有するため、信頼できる開発用のサイトだけを追加してください。",
+                "type": "note"
+              },
+              {
+                "fixed": [
+                  "localhost",
+                  "*.localhost",
+                  "127.0.0.1",
+                  "[::1]",
+                  "*.local"
+                ],
+                "hosts": [],
+                "type": "hosts"
+              }
+            ],
+            "title": "エージェントが内蔵ブラウザで確認なしに使えるサイト"
+          },
+          {
+            "id": "plugins",
+            "rows": [
+              {
+                "text": "プラグインのインストール・削除・切り替えは、ターミナルの Claude Code（/plugin）で行います。ここには読み込めなかったものだけを表示します。",
+                "type": "note"
+              },
+              {
+                "busy": false,
+                "type": "check_plugins"
+              },
+              {
+                "text": "すべての作業フォルダに共通（ユーザー・管理者・組み込み）",
+                "type": "place"
+              },
+              {
+                "text": "プラグインの状態を取得するには Claude Code CLI（claude）が必要です。インストールしてから再読み込みしてください。",
+                "type": "note"
+              }
+            ],
+            "title": "プラグイン"
+          }
+        ],
+        "state": "ready"
+      }
+    },
+    "105": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "language",
+        "value": "en"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "106": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "language",
+        "value": "ja"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "107": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "notifications",
+        "value": false
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "108": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "usage_resume",
+        "value": false
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "109": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "auto_translate",
+        "value": true
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "110": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "auto_compact",
+        "value": "80"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "111": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "live_idle",
+        "value": "0"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "112": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "archive_retention",
+        "value": "never"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "113": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "tool_group:browser",
+        "value": false
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "114": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "tool_group:terminal",
+        "value": false
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "115": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "tool_group:walkthrough",
+        "value": false
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "116": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "always_allow:terminal",
+        "value": true
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "117": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "always_allow:browser",
+        "value": true
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "118": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "always_allow:post_comment",
+        "value": true
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "119": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "context_window",
+        "value": 10
+      },
+      "reply": {
+        "reason": "コンテキストサイズは 1,000 以上の数で入力してください。",
+        "state": "refused"
+      }
+    },
+    "120": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "context_window",
+        "value": 200000
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "121": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "context_window",
+        "value": null
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "122": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "always_allow:terminal",
+        "value": true
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "123": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "always_allow:rm",
+        "value": true
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "124": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "api_key",
+        "value": "x"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "125": {
+      "ask": {
+        "kind": "settings_set",
+        "row": "notifications",
+        "value": "x"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "126": {
+      "ask": {
+        "host": "myapp.test",
+        "kind": "settings_host",
+        "on": true
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "127": {
+      "ask": {
+        "host": "だめ な字",
+        "kind": "settings_host",
+        "on": true
+      },
+      "reply": {
+        "reason": "形式が正しくありません: だめ な字（例: example.test・*.example.test・192.168.0.10）",
+        "state": "refused"
+      }
+    },
+    "128": {
+      "ask": {
+        "host": "localhost",
+        "kind": "settings_host",
+        "on": true
+      },
+      "reply": {
+        "reason": "localhost は既定に含まれています",
+        "state": "refused"
+      }
+    },
+    "129": {
+      "ask": {
+        "host": "myapp.test",
+        "kind": "settings_host",
+        "on": false
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "130": {
+      "ask": {
+        "connection": "compatible",
+        "effort": null,
+        "judge": false,
+        "kind": "settings_model",
+        "model": "none"
+      },
+      "reply": {
+        "reason": "モデルを選択",
+        "state": "refused"
+      }
+    },
+    "131": {
+      "ask": {
+        "connection": "none",
+        "effort": null,
+        "judge": false,
+        "kind": "settings_model",
+        "model": "example-model"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "132": {
+      "ask": {
+        "connection": null,
+        "effort": null,
+        "judge": false,
+        "kind": "settings_model",
+        "model": "example-model"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "133": {
+      "ask": {
+        "connection": "compatible",
+        "effort": null,
+        "judge": false,
+        "kind": "settings_model",
+        "model": "example-model"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "134": {
+      "ask": {
+        "connection": "compatible",
+        "effort": null,
+        "judge": true,
+        "kind": "settings_model",
+        "model": "example-model"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "135": {
+      "ask": {
+        "connection": null,
+        "effort": null,
+        "judge": true,
+        "kind": "settings_model",
+        "model": ""
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "136": {
+      "ask": {
+        "kind": "settings_open"
+      },
+      "reply": {
+        "sections": [
+          {
+            "id": "model",
+            "rows": [
+              {
+                "connection": "compatible",
+                "connections": [
+                  {
+                    "efforts": [
+                      {
+                        "id": null,
+                        "label": "モデルの既定"
+                      },
+                      {
+                        "id": "none",
+                        "label": "none（推論しない）"
+                      },
+                      {
+                        "id": "minimal",
+                        "label": "minimal（最小）"
+                      },
+                      {
+                        "id": "low",
+                        "label": "low（低）"
+                      },
+                      {
+                        "id": "medium",
+                        "label": "medium（中）"
+                      },
+                      {
+                        "id": "high",
+                        "label": "high（高）"
+                      },
+                      {
+                        "id": "xhigh",
+                        "label": "xhigh（さらに高）"
+                      },
+                      {
+                        "id": "max",
+                        "label": "max（最大）"
+                      }
+                    ],
+                    "id": "compatible",
+                    "label": "example"
+                  }
+                ],
+                "effort": null,
+                "judge": false,
+                "model": "example-model",
+                "type": "model"
+              },
+              {
+                "text": "新しいエージェントと、接続を選択していないエージェントで使います。エージェントごとの接続・モデル・エフォートは「エージェントを編集」で選択できます。",
+                "type": "note"
+              }
+            ],
+            "title": "既定の接続・モデル・エフォート"
+          },
+          {
+            "id": "language",
+            "rows": [
+              {
+                "id": "language",
+                "label": "言語",
+                "options": [
+                  {
+                    "id": "system",
+                    "label": "システム設定に合わせる"
+                  },
+                  {
+                    "id": "ja",
+                    "label": "日本語"
+                  },
+                  {
+                    "id": "en",
+                    "label": "English"
+                  }
+                ],
+                "type": "choice",
+                "value": "ja"
+              }
+            ],
+            "title": "言語"
+          },
+          {
+            "id": "notifications",
+            "rows": [
+              {
+                "disabled": false,
+                "id": "notifications",
+                "label": "Mac とスマホに通知（チャンネルでのあなたへのメンション・リマインダー）",
+                "note": "",
+                "on": false,
+                "type": "switch"
+              }
+            ],
+            "title": "通知"
+          },
+          {
+            "id": "usage",
+            "rows": [
+              {
+                "disabled": false,
+                "id": "usage_resume",
+                "label": "上限に達して停止した場合、利用枠の回復後に自動で再開する",
+                "note": "利用枠が回復する時刻の少し後に作業の続きを依頼する予約を入れます。時刻が分からない場合は 30 分後に再開を試みます。",
+                "on": false,
+                "type": "switch"
+              }
+            ],
+            "title": "利用枠"
+          },
+          {
+            "id": "translate",
+            "rows": [
+              {
+                "disabled": true,
+                "id": "auto_translate",
+                "label": "画面の言語と異なる返信と投稿を自動で翻訳",
+                "note": "画面の言語が日本語で、macOS 15 以降の翻訳機能が使える場合に選択できます。",
+                "on": false,
+                "type": "switch"
+              }
+            ],
+            "title": "翻訳"
+          },
+          {
+            "id": "compact",
+            "rows": [
+              {
+                "id": "auto_compact",
+                "label": "自動の最適化圧縮",
+                "options": [
+                  {
+                    "id": "0",
+                    "label": "オフ"
+                  },
+                  {
+                    "id": "40",
+                    "label": "40%"
+                  },
+                  {
+                    "id": "60",
+                    "label": "60%"
+                  },
+                  {
+                    "id": "80",
+                    "label": "80%"
+                  }
+                ],
+                "type": "choice",
+                "value": "80"
+              },
+              {
+                "hint": "200000",
+                "id": "context_window",
+                "label": "コンテキストサイズの上限（トークン）",
+                "type": "number",
+                "value": null
+              },
+              {
+                "text": "コンテキストがこの割合を超えると、ターンの終わりにエージェントが作業の続きをメモに書き出し、会話を消去してメモから再開します（要約は作成しません）。1 つのターンが長い場合はさらに 10 ポイント上（最大 90%）に達した時点で、実行中のツールが終わったところで停止します。使用量は Claude Code と Codex では CLI の計測値、それ以外では文字数からの見積もりです。コンテキストサイズは、モデルごとに接続先から取得します（Claude Code と Codex は CLI が使用しているサイズ、OpenAI は公式の値）。ここに値を入力するとそれを上限とします。サイズを取得できない接続先では、ここの値か接続先ごとの既定値を使います。エージェントの設定でサイズを指定している場合はその値を優先します。",
+                "type": "note"
+              },
+              {
+                "id": "live_idle",
+                "label": "自動でオフラインにするまでの時間",
+                "options": [
+                  {
+                    "id": "5",
+                    "label": "5 分"
+                  },
+                  {
+                    "id": "15",
+                    "label": "15 分"
+                  },
+                  {
+                    "id": "30",
+                    "label": "30 分"
+                  },
+                  {
+                    "id": "60",
+                    "label": "60 分"
+                  },
+                  {
+                    "id": "120",
+                    "label": "120 分"
+                  },
+                  {
+                    "id": "0",
+                    "label": "自動でオフラインにしない"
+                  }
+                ],
+                "type": "choice",
+                "value": "0"
+              },
+              {
+                "text": "Claude Code と Codex のエージェントは、この時間使われないと CLI を終了します。",
+                "type": "note"
+              }
+            ],
+            "title": "自動の最適化圧縮"
+          },
+          {
+            "id": "archive",
+            "rows": [
+              {
+                "id": "archive_retention",
+                "label": "古いアーカイブの自動削除",
+                "options": [
+                  {
+                    "id": "7",
+                    "label": "7 日間動きがない場合"
+                  },
+                  {
+                    "id": "30",
+                    "label": "30 日間動きがない場合"
+                  },
+                  {
+                    "id": "90",
+                    "label": "90 日間動きがない場合"
+                  },
+                  {
+                    "id": "never",
+                    "label": "自動削除しない"
+                  }
+                ],
+                "type": "choice",
+                "value": "never"
+              },
+              {
+                "text": "最後の動きから選択した日数が過ぎると、会話とメモを含めて削除します。チャンネルマスターと、作業中・確認待ち・予約のあるものは削除しません。",
+                "type": "note"
+              }
+            ],
+            "title": "古いアーカイブの自動削除"
+          },
+          {
+            "id": "judge",
+            "rows": [
+              {
+                "connection": null,
+                "connections": [
+                  {
+                    "id": null,
+                    "label": "エージェントと同じ"
+                  },
+                  {
+                    "id": "compatible",
+                    "label": "example"
+                  }
+                ],
+                "effort": null,
+                "judge": true,
+                "model": null,
+                "type": "model"
+              },
+              {
+                "text": "チャンネルに属さないエージェント（1 対 1・チャンネルマスター自身と、その子エージェント）の操作のうち、ルールで許可されなかったものを判定するモデルです。許可するか拒否するかだけを決め、会話やツールは渡しません。取り消せない操作は、あなたが依頼の文で指示したかどうかをこのモデルが確かめ、指示がなければあなたに確認します。チャンネルのメンバーの操作はチャンネルマスターが判定します。",
+                "type": "note"
+              }
+            ],
+            "title": "判定に使うモデル"
+          },
+          {
+            "id": "tool_groups",
+            "rows": [
+              {
+                "disabled": false,
+                "id": "tool_group:browser",
+                "label": "内蔵ブラウザ",
+                "note": "ページの表示・読み取り・クリック・入力・スクリーンショットの撮影",
+                "on": false,
+                "type": "switch"
+              },
+              {
+                "disabled": false,
+                "id": "tool_group:terminal",
+                "label": "ターミナル",
+                "note": "ユーザーのターミナルの読み取りと入力",
+                "on": false,
+                "type": "switch"
+              },
+              {
+                "disabled": false,
+                "id": "tool_group:walkthrough",
+                "label": "ウォークスルー",
+                "note": "エディタでコードを示しながらの説明・PR へのコメント",
+                "on": false,
+                "type": "switch"
+              },
+              {
+                "text": "オフにしたツールはエージェントに提供せず、使い方の説明も送信しません。次の依頼から適用されます。チャンネル・ほかのエージェント・メモのツールは常に提供します。この設定はアプリ全体に適用されます。",
+                "type": "note"
+              }
+            ],
+            "title": "エージェントが使えるツール"
+          },
+          {
+            "id": "always_allow",
+            "rows": [
+              {
+                "disabled": true,
+                "id": "always_allow:terminal",
+                "label": "ターミナルに入力（type_in_terminal）",
+                "note": "",
+                "on": true,
+                "type": "switch"
+              },
+              {
+                "disabled": true,
+                "id": "always_allow:browser",
+                "label": "内蔵ブラウザの確認（外部のサイトを開く・ページで JavaScript を実行する・ファイルを送信する・ページから移動する）",
+                "note": "",
+                "on": true,
+                "type": "switch"
+              },
+              {
+                "disabled": true,
+                "id": "always_allow:post_comment",
+                "label": "GitHub の PR にコメント（post_walkthrough）",
+                "note": "",
+                "on": true,
+                "type": "switch"
+              },
+              {
+                "text": "既定では、取り消せない操作はあなたに確認し、ほかは AI が許可するか拒否するかを決めます。選択したツールは確認も判定も行わずに実行します。外部の MCP サーバーのツールは、エージェントごとの「MCP サーバー」でツールごとに設定できます。この設定はアプリ全体に適用されます。",
+                "type": "note"
+              }
+            ],
+            "title": "確認せずに許可するツール"
+          },
+          {
+            "id": "browser_hosts",
+            "rows": [
+              {
+                "text": "ここに登録したサイトのページは、エージェントが内蔵ブラウザで確認なしに開いて読み取り・操作できます。それ以外のサイトを開くときは AI が判定し、許可された場合はあなたに確認せずに開きます。1Password のアイテムを登録したサイト、同じタブであなたが開いたサイト、一度許可されたサイトは判定も行いません。内蔵ブラウザはログイン状態を共有するため、信頼できる開発用のサイトだけを追加してください。",
+                "type": "note"
+              },
+              {
+                "fixed": [
+                  "localhost",
+                  "*.localhost",
+                  "127.0.0.1",
+                  "[::1]",
+                  "*.local"
+                ],
+                "hosts": [],
+                "type": "hosts"
+              }
+            ],
+            "title": "エージェントが内蔵ブラウザで確認なしに使えるサイト"
+          },
+          {
+            "id": "plugins",
+            "rows": [
+              {
+                "text": "プラグインのインストール・削除・切り替えは、ターミナルの Claude Code（/plugin）で行います。ここには読み込めなかったものだけを表示します。",
+                "type": "note"
+              },
+              {
+                "busy": false,
+                "type": "check_plugins"
+              },
+              {
+                "text": "すべての作業フォルダに共通（ユーザー・管理者・組み込み）",
+                "type": "place"
+              },
+              {
+                "text": "プラグインの状態を取得するには Claude Code CLI（claude）が必要です。インストールしてから再読み込みしてください。",
+                "type": "note"
+              }
+            ],
+            "title": "プラグイン"
+          }
+        ],
+        "state": "ready"
+      }
+    },
+    "137": {
+      "ask": {
+        "kind": "settings_plugins"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "138": {
+      "ask": {
+        "agent": "agent-1",
+        "end": 2,
+        "kind": "code_comment",
+        "path": "README.md",
+        "start": 1,
+        "text": "短く"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "139": {
+      "ask": {
+        "agent": "agent-1",
+        "end": 99,
+        "kind": "code_comment",
+        "path": "README.md",
+        "start": 1,
+        "text": "短く"
+      },
+      "reply": {
+        "reason": "ファイルの内容が変わったため、コメントを追加できませんでした。ファイルを開き直してください。",
+        "state": "refused"
+      }
+    },
+    "140": {
+      "ask": {
+        "agent": "agent-1",
+        "end": 1,
+        "kind": "code_comment",
+        "path": "../other",
+        "start": 1,
+        "text": "短く"
+      },
+      "reply": {
+        "reason": "ファイルの内容が変わったため、コメントを追加できませんでした。ファイルを開き直してください。",
+        "state": "refused"
+      }
+    },
+    "141": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "code_uncomment",
+        "place": "src/sample.rs:9",
+        "row": 0,
+        "text": "名前を変えて"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "142": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "code_uncomment",
+        "place": "src/sample.rs:2-3",
+        "row": 0,
+        "text": "名前を変えて"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "143": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "code_walk"
+      },
+      "reply": {
+        "aside": false,
+        "current": 0,
+        "seq": 1,
+        "state": "ready",
+        "step": {
+          "body": "ここから読みます",
+          "diff": null,
+          "end": 2,
+          "from": 1,
+          "lines": [
+            "let a = 1;",
+            "let b = 2;"
+          ],
+          "path": "src/sample.rs",
+          "place": "src/sample.rs:1-2",
+          "start": 1,
+          "title": "入口",
+          "view": "file"
+        },
+        "steps": [
+          {
+            "place": "src/sample.rs:1-2",
+            "seen": true,
+            "title": "入口"
+          }
+        ],
+        "title": "サンプルの案内"
+      }
+    },
+    "144": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "code_walk_go",
+        "step": 0
+      },
+      "reply": {
+        "aside": false,
+        "current": 0,
+        "seq": 2,
+        "state": "ready",
+        "step": {
+          "body": "ここから読みます",
+          "diff": null,
+          "end": 2,
+          "from": 1,
+          "lines": [
+            "let a = 1;",
+            "let b = 2;"
+          ],
+          "path": "src/sample.rs",
+          "place": "src/sample.rs:1-2",
+          "start": 1,
+          "title": "入口",
+          "view": "file"
+        },
+        "steps": [
+          {
+            "place": "src/sample.rs:1-2",
+            "seen": true,
+            "title": "入口"
+          }
+        ],
+        "title": "サンプルの案内"
+      }
+    },
+    "145": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "code_walk_go",
+        "step": 9
+      },
+      "reply": {
+        "aside": false,
+        "current": 0,
+        "seq": 3,
+        "state": "ready",
+        "step": {
+          "body": "ここから読みます",
+          "diff": null,
+          "end": 2,
+          "from": 1,
+          "lines": [
+            "let a = 1;",
+            "let b = 2;"
+          ],
+          "path": "src/sample.rs",
+          "place": "src/sample.rs:1-2",
+          "start": 1,
+          "title": "入口",
+          "view": "file"
+        },
+        "steps": [
+          {
+            "place": "src/sample.rs:1-2",
+            "seen": true,
+            "title": "入口"
+          }
+        ],
+        "title": "サンプルの案内"
+      }
+    },
+    "146": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "code_walk_ask",
+        "text": "ここは何ですか"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "147": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "code_walk_close"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "148": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "code_diagram",
+        "source": "graph TD; a-->b"
+      },
+      "reply": {
+        "state": "loading"
+      }
+    },
+    "149": {
+      "ask": {
+        "kind": "import_list",
+        "query": ""
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "150": {
+      "ask": {
+        "channel": "channel-0",
+        "conversation": "none",
+        "kind": "import_take"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "151": {
+      "ask": {
+        "kind": "import_wait"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "152": {
+      "ask": {
+        "connection": "none",
+        "kind": "import_open"
+      },
+      "reply": {
+        "channels": [
+          {
+            "id": "channel-0",
+            "label": "#general"
+          },
+          {
+            "id": "channel-1",
+            "label": "#変えた名前"
+          }
+        ],
+        "connection": null,
+        "connections": [],
+        "state": "ready"
+      }
+    }
+  }
+}

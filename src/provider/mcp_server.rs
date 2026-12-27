@@ -433,6 +433,7 @@ async fn approve_builtin(
         by_cli: Some(CliTool::Builtin(BuiltinRun {
             also: Vec::new(),
             own_outputs,
+            note_limit: Some(cli_mcp::MAX_NOTE),
             judging,
             decided,
             finished: wait,

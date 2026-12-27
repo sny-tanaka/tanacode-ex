@@ -13,14 +13,60 @@ use std::sync::{
     mpsc,
 };
 
-type Wake = Arc<dyn Fn() + Send + Sync>;
+/// 引数は、待つ時間（`None` ならすぐ）。
+type Wake = Arc<dyn Fn(Option<std::time::Duration>) + Send + Sync>;
+
+/// 起こす相手。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sleeper {
+    /// コアも同じスレッドで進める画面。
+    Both,
+    /// 描くだけの画面。
+    Screen,
+    /// 専用のスレッドで動くコア。
+    Core,
+}
+
+struct Entry {
+    id: u64,
+    sleeper: Sleeper,
+    wake: Wake,
+}
+
+/// 決まった画面の描き直しを頼む口。画面が作って渡すので、受け取る側は egui を知りません。引数は、待つ時間
+/// （`None` ならすぐ）です。
+#[derive(Clone)]
+pub(crate) struct Repaint(Arc<dyn Fn(Option<std::time::Duration>) + Send + Sync>);
+
+impl Default for Repaint {
+    /// 何もしない（画面が無いとき）。
+    fn default() -> Self {
+        Self::new(|_| {})
+    }
+}
+
+impl Repaint {
+    pub(crate) fn new(
+        repaint: impl Fn(Option<std::time::Duration>) + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(repaint))
+    }
+
+    pub(crate) fn request_repaint(&self) {
+        (self.0)(None);
+    }
+
+    pub(crate) fn request_repaint_after(&self, wait: std::time::Duration) {
+        (self.0)(Some(wait));
+    }
+}
 
 /// 画面の起こし方（足した番号と組で）。本物では窓が 1 つなので 1 つだけです。テストでは画面が同時にいくつも
 /// あるので、画面ごとに足し、画面を捨てたら外します（[`Installed`]。外さないと、捨てた画面の分まで起こし続ける）。
-static WAKE: Mutex<Vec<(u64, Wake)>> = Mutex::new(Vec::new());
+static WAKE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-fn wakes() -> std::sync::MutexGuard<'static, Vec<(u64, Wake)>> {
+fn wakes() -> std::sync::MutexGuard<'static, Vec<Entry>> {
     WAKE.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -36,8 +82,8 @@ impl Drop for Installed {
             let mut wakes = wakes();
             wakes
                 .iter()
-                .position(|(id, _)| *id == self.0)
-                .map(|index| wakes.remove(index).1)
+                .position(|entry| entry.id == self.0)
+                .map(|index| wakes.remove(index).wake)
         };
         // 外したあとに写す `wake` は、もうこの起こし方を持たない。外す前に写した `wake` が呼び終えて写しを捨てるまで待つ
         // （写しの数は減るだけなので終わる。起こし方は画面を起こすだけの短い物）。待たないと、テストで画面の起こし方を
@@ -94,21 +140,58 @@ impl std::fmt::Debug for Installed {
 }
 
 /// 画面の起こし方を足します（画面が起動したときに呼び、返った札を画面が持つ）。
+#[cfg(test)]
 pub(crate) fn install(wake: impl Fn() + Send + Sync + 'static) -> Installed {
+    install_for(Sleeper::Both, move |wait| {
+        if wait.is_none() {
+            wake();
+        }
+    })
+}
+
+/// `sleeper` の起こし方を足します。`wake` は、時間を渡されたらその後に起こします。
+pub(crate) fn install_for(
+    sleeper: Sleeper,
+    wake: impl Fn(Option<std::time::Duration>) + Send + Sync + 'static,
+) -> Installed {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    wakes().push((id, Arc::new(wake)));
+    wakes().push(Entry {
+        id,
+        sleeper,
+        wake: Arc::new(wake),
+    });
     Installed(id)
 }
 
 /// 画面を起こします。共有の表に、画面に出す物を書いたあと・取り下げたあとに呼びます。
 /// 起こし方がまだ無ければ（画面を作る前・画面の無いテスト）、何もしません。
+///
+/// コアが別のスレッドで動いていれば、コアも起こします。
 pub(crate) fn wake() {
-    // 起こす間は鍵を持たない（起こし方の中で、また `wake` を呼んでも止まらないように）。
-    let wakes: Vec<Wake> = wakes().iter().map(|(_, wake)| wake.clone()).collect();
+    wake_those(None, |_| true);
+}
+
+/// コアだけを起こします。コアが受け取るまで画面に出ない物を届けたときに使います（画面は、コアが公開してから起こす）。
+pub(crate) fn wake_core() {
+    wake_core_after(None);
+}
+
+/// `wait` の後に（`None` ならすぐ）、コアを起こします。
+pub(crate) fn wake_core_after(wait: Option<std::time::Duration>) {
+    wake_those(wait, |sleeper| sleeper != Sleeper::Screen);
+}
+
+fn wake_those(wait: Option<std::time::Duration>, chosen: impl Fn(Sleeper) -> bool) {
+    // 起こす間はロックを持たない（起こし方の中で、また `wake` を呼んでも止まらないように）。
+    let wakes: Vec<Wake> = wakes()
+        .iter()
+        .filter(|entry| chosen(entry.sleeper))
+        .map(|entry| entry.wake.clone())
+        .collect();
     #[cfg(debug_assertions)]
     IN_WAKE.with(|depth| depth.set(depth.get() + 1));
     for wake in wakes {
-        wake();
+        wake(wait);
     }
     #[cfg(debug_assertions)]
     IN_WAKE.with(|depth| depth.set(depth.get() - 1));
@@ -125,7 +208,7 @@ impl Installed {
 /// この番号の起こし方が、いま足してあるか（テスト用）。
 #[cfg(test)]
 pub(crate) fn is_installed(id: u64) -> bool {
-    wakes().iter().any(|(known, _)| *known == id)
+    wakes().iter().any(|entry| entry.id == id)
 }
 
 /// 捨てたら画面を起こす包み。画面が「閉じたか」を毎フレーム見ている物（MCP の質問の答えの受け口など）を包み、
@@ -163,6 +246,8 @@ pub(crate) struct WakeSender<T> {
     tx: mpsc::Sender<T>,
     /// この送り口だけの起こし方（テスト用）。無ければ [`install`] で決めた物を使う。
     wake: Option<Wake>,
+    /// コアだけが受け取るので、画面は起こさない。
+    core_only: bool,
 }
 
 // `T` が `Clone` でなくても複製できるよう、自分で書く（`mpsc::Sender` と同じ）。
@@ -171,6 +256,7 @@ impl<T> Clone for WakeSender<T> {
         Self {
             tx: self.tx.clone(),
             wake: self.wake.clone(),
+            core_only: self.core_only,
         }
     }
 }
@@ -186,7 +272,8 @@ impl<T> WakeSender<T> {
     pub(crate) fn send(&self, value: T) -> Result<(), mpsc::SendError<T>> {
         self.tx.send(value)?;
         match &self.wake {
-            Some(own) => own(),
+            Some(own) => own(None),
+            None if self.core_only => wake_core(),
             None => wake(),
         }
         Ok(())
@@ -197,14 +284,19 @@ impl<T> WakeSender<T> {
     pub(crate) fn with_wake(tx: mpsc::Sender<T>, wake: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
             tx,
-            wake: Some(Arc::new(wake)),
+            wake: Some(Arc::new(move |_| wake())),
+            core_only: false,
         }
     }
 }
 
 impl<T> From<mpsc::Sender<T>> for WakeSender<T> {
     fn from(tx: mpsc::Sender<T>) -> Self {
-        Self { tx, wake: None }
+        Self {
+            tx,
+            wake: None,
+            core_only: false,
+        }
     }
 }
 
@@ -212,6 +304,13 @@ impl<T> From<mpsc::Sender<T>> for WakeSender<T> {
 pub(crate) fn channel<T>() -> (WakeSender<T>, mpsc::Receiver<T>) {
     let (tx, rx) = mpsc::channel();
     (tx.into(), rx)
+}
+
+/// 送ったらコアだけを起こす道を作ります。
+pub(crate) fn core_channel<T>() -> (WakeSender<T>, mpsc::Receiver<T>) {
+    let (mut tx, rx) = channel();
+    tx.core_only = true;
+    (tx, rx)
 }
 
 #[cfg(test)]
@@ -347,5 +446,24 @@ mod tests {
         assert!(!is_installed(id));
         wake();
         assert_eq!(WOKEN_HERE.with(std::cell::Cell::get), 3);
+    }
+
+    #[test]
+    fn コアへの道は_描くだけの画面を起こさず_ほかの道は両方を起こす() {
+        thread_local! {
+            static CALLED: std::cell::RefCell<Vec<Sleeper>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let all = [Sleeper::Both, Sleeper::Screen, Sleeper::Core];
+        let _installed = all.map(|sleeper| {
+            install_for(sleeper, move |_| {
+                CALLED.with(|called| called.borrow_mut().push(sleeper));
+            })
+        });
+        let (tx, _rx) = core_channel();
+        tx.clone().send(1).unwrap();
+        assert_eq!(CALLED.take(), [Sleeper::Both, Sleeper::Core]);
+        let (tx, _rx) = channel();
+        tx.send(1).unwrap();
+        assert_eq!(CALLED.take(), all);
     }
 }

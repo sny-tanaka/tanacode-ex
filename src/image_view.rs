@@ -5,6 +5,7 @@
 
 use crate::disk_gate::{Gate, STALL, Ticket};
 use crate::icons::{ButtonStyle, Icon, icon_button};
+pub(crate) use crate::post_file::file_size_text;
 use crate::status_ui::{EmptyPlace, EmptyState};
 use crate::tokens::{self, TextRole};
 use crate::{theme, widgets::Segment};
@@ -581,21 +582,6 @@ fn decode(bytes: Vec<u8>, max_texture_side: usize, limits: bool) -> Result<Decod
         width,
         height,
     })
-}
-
-/// ファイルの大きさ（画像の帯）。1024 で区切り、KB 以上は小数 1 桁、1 KB 未満は B で。
-pub(crate) fn file_size_text(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    let value = bytes as f64;
-    if value >= KB.powi(3) {
-        format!("{:.1} GB", value / KB.powi(3))
-    } else if value >= KB.powi(2) {
-        format!("{:.1} MB", value / KB.powi(2))
-    } else if value >= KB {
-        format!("{:.1} KB", value / KB)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 /// ⌘＋／⌘−を画像の拡大・縮小に使うか。文字を打つ欄にフォーカスがあるときは、アプリ全体の拡大に任せます。

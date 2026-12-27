@@ -26,13 +26,14 @@ use crate::{
     aside::{Aside, AsideKind, Seen},
     handover::Cause,
     runtime::{Handover, MAX_STEPS, Message, ToolCall, ToolRequest, UiEvent},
-    tools, usage_limit,
+    shell_path, tools, usage_limit,
 };
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     collections::HashSet,
+    ffi::OsStr,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, LazyLock, Mutex, atomic::Ordering},
@@ -81,7 +82,9 @@ fn configured() -> Option<PathBuf> {
 }
 
 /// PATH と、インストーラーが置く決まった場所から探します（プロセスは起動しません）。
-fn quick_find() -> Option<PathBuf> {
+///
+/// `user_path` はユーザーのシェルの PATH。これまで見つかっていた CLI が変わらないよう、決まった場所の後に探します。
+fn quick_find(user_path: Option<&OsStr>) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
         .unwrap_or_default();
@@ -92,6 +95,7 @@ fn quick_find() -> Option<PathBuf> {
     }
     dirs.push(PathBuf::from("/opt/homebrew/bin"));
     dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs.extend(user_path.into_iter().flat_map(std::env::split_paths));
     dirs.into_iter()
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(file_name()))
@@ -109,7 +113,8 @@ pub(super) fn cached_cli() -> Option<PathBuf> {
         .clone();
     match detected {
         Some(found) => found,
-        None => quick_find(),
+        // 画面のスレッドからも呼ばれるため、PATH を取得し終えるのは待たない。
+        None => quick_find(shell_path::ready_path()),
     }
 }
 
@@ -119,7 +124,7 @@ pub(super) async fn detect_cli() -> Option<PathBuf> {
     if let Some(path) = configured() {
         return path.is_file().then_some(path);
     }
-    let found = match quick_find() {
+    let found = match quick_find(shell_path::user_path()) {
         Some(path) => Some(path),
         None => find_with_login_shell("claude").await,
     };
@@ -2130,7 +2135,13 @@ impl Job<'_> {
                 continue;
             }
             let before = history.len();
+            if let Some(note) = cli_mcp::accepted_note(&event) {
+                self.handover.news_entered(&note);
+            }
             if stream.opens_output(&event) {
+                if !hook_events {
+                    self.handover.assume_shown();
+                }
                 // 先に読んでいるスマホのターンの答えなら、この依頼はまだ渡っていない（読んだツールの結果だけが渡った）。
                 if ahead {
                     self.handover.spoke();
@@ -2141,6 +2152,8 @@ impl Job<'_> {
             stream.apply(&event, history, tx);
             self.handover
                 .recorded(history.get(before..).unwrap_or_default());
+            // 止めたときに捨てる結果は、断りの文に替えて出す（Claude Code 2.1.358 を偽の API につないで確かめた）。
+            self.handover.shown_is_kept();
             // CLI が依頼を読んで、そのターンを始めた（`init` は依頼を読んだあとに、ターンごとに出る）。標準入力に書き終えた
             // だけでは、CLI が読む前に止まったかもしれないので、これを待つ。
             if !ahead

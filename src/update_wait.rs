@@ -90,7 +90,7 @@ impl AfterWait {
 }
 
 /// アップデートの前の待ち合わせ。
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct UpdateWait {
     /// 待ち合わせが終わったあとにすること。
     pub(crate) after: AfterWait,

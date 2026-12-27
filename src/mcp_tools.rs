@@ -537,9 +537,11 @@ pub(crate) fn find_in_catalog<'a>(catalog: &'a Catalog, query: &str) -> Vec<&'a 
         .collect()
 }
 
-/// PATH に、そのコマンドがあるか。
+/// ユーザーの PATH（MCP サーバーを起動するときと同じもの）に、そのコマンドがあるか。
 fn on_path(command: &str) -> bool {
-    std::env::var_os("PATH")
+    crate::shell_path::user_path()
+        .map(std::ffi::OsStr::to_owned)
+        .or_else(|| std::env::var_os("PATH"))
         .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(command).is_file()))
 }
 
@@ -1610,6 +1612,18 @@ pub(crate) fn definitions(role: AgentRole) -> Vec<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn ユーザーの_path_にあるコマンドはインストール済みと判定する() {
+        use crate::shell_path::tests::{FixedPath, script};
+        let tools = tempfile::tempdir().unwrap();
+        script(&tools.path().join("tanacode-ex-test-runtime"), "exit 0");
+        let needs = Some("tanacode-ex-test-runtime");
+        assert_eq!(missing_runtime(needs).as_deref(), needs);
+        let _path = FixedPath::before_current(tools.path());
+        assert_eq!(missing_runtime(needs), None);
+    }
 
     fn config_in(dir: &Path, global: &Path) -> mcp::Config {
         mcp::load_with(dir, Some(global), &|_| None)

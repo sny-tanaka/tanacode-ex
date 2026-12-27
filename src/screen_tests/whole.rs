@@ -163,3 +163,27 @@ fn 書き出しのダイアログは_別の会話へ移っても出したまま�
     harness.run_steps(3);
     assert!(harness.query_all_by_label(&title).next().is_some());
 }
+
+#[test]
+fn 最後の1つのチャンネルを元に戻しても_最初の未読に線を引く() {
+    let (mut app, _, _dir) = app();
+    let data = tempfile::tempdir().unwrap();
+    app.core.db = Some(Db::open(&data.path().join("tanacode.db")).unwrap());
+    app.save_channel(0);
+    let id = app.core.channels[0].id.clone();
+    let name = app.core.channels[0].name.clone();
+    // 別の会話を見ている間に届いたので、未読のまま残る。
+    app.select_agent(1);
+    app.agent_post(0, &name, None, "報告".to_owned(), Vec::new(), 0.0);
+    let first = app.core.channels[0].posts.last().unwrap().id.clone();
+    app.update_public();
+    app.request(Command::Lists(ListsCommand::ArchiveChannel {
+        channel: id.clone(),
+    }));
+    app.show_effects();
+    assert!(app.public.channels.is_empty());
+    let undo = app.toasts.take_pending(|_| true);
+    app.undo_now(undo[0].clone());
+    assert_eq!(app.open_channel(), Some(id.as_str()));
+    assert!(UnreadLine::before(&app.top_line, &id, &first));
+}

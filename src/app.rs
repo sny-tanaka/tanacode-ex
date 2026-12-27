@@ -2746,8 +2746,9 @@ impl TanacodeApp {
                     );
                 }
                 Effect::ChannelOpened(id) => {
+                    // できたか戻したチャンネルなので、必ず移った扱いにする。一覧が空だった後は、位置では見分けられない。
                     if let Some(index) = channel_at(&self.public, &id) {
-                        self.select_channel(index);
+                        self.show_channel(index, true);
                     }
                 }
                 Effect::PhoneDiagram { source, answer } => {

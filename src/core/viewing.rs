@@ -68,6 +68,7 @@ impl Shown {
 }
 
 /// `Core::step` の 1 回ごとに、画面が渡す様子。
+#[derive(Clone)]
 pub(crate) struct Screen {
     pub shown: Shown,
     /// ウィンドウが前面にあるか。

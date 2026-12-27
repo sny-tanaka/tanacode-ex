@@ -18,6 +18,7 @@ pub(crate) use agents::AgentHead;
 pub(crate) use channels::scheduled_root;
 pub(crate) use lists::FileMarks;
 pub(in crate::core) use lists::{AwaitText, master_swap_check};
+pub(crate) use talk::Conversation;
 
 use super::{ArchivedAgent, Core};
 use crate::shared::Touched;

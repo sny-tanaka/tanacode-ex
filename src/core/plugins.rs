@@ -231,40 +231,36 @@ pub(crate) fn failure_text(l: &L10n, failure: &Failure) -> String {
     }
 }
 
-/// 入れた答えの文（できたか・文）。文は tanacode-ex の物で、CLI の `message` は「わけ」として添える。
+/// 入れた答えの文（できたか・文・会話に残すときの種類）。文は tanacode-ex の物で、CLI の `message` は「わけ」として添える。
 pub(crate) fn outcome_text(
     l: &L10n,
     action: &Action,
     result: &Result<Outcome, CliError>,
-) -> (bool, String) {
+) -> (bool, String, NoticeKind) {
     let plugin = action.plugin.as_str();
     let (done, failed) = ("plugin_done_install", "plugin_failed_install");
     let headline = |key: &str| l.t(key).replace("{plugin}", plugin);
+    // 理由には CLI の出力がそのまま入るので、添えた文は種類を分ける。
     let with_reason = |text: String, reason: &str| {
         if reason.trim().is_empty() {
-            text
+            (false, text, NoticeKind::Error)
         } else {
-            format!(
-                "{text}\n{}",
-                l.t("plugin_reason").replace("{reason}", reason.trim())
-            )
+            let reason = l.t("plugin_reason").replace("{reason}", reason.trim());
+            (false, format!("{text}\n{reason}"), NoticeKind::LocalDetail)
         }
     };
     match result {
-        Ok(outcome) if outcome.succeeded() => (true, headline(done)),
+        Ok(outcome) if outcome.succeeded() => (true, headline(done), NoticeKind::Info),
         Ok(outcome) => {
             let key = if outcome.shown.is_some() {
                 "plugin_fail_command_shown"
             } else {
                 failed
             };
-            (false, with_reason(headline(key), &outcome.message))
+            with_reason(headline(key), &outcome.message)
         }
-        Err(CliError::Missing) => (false, l.t("plugin_install_cli_missing")),
-        Err(CliError::Failed(failure)) => (
-            false,
-            with_reason(headline(failed), &failure_text(l, failure)),
-        ),
+        Err(CliError::Missing) => (false, l.t("plugin_install_cli_missing"), NoticeKind::Error),
+        Err(CliError::Failed(failure)) => with_reason(headline(failed), &failure_text(l, failure)),
     }
 }
 
@@ -588,7 +584,7 @@ impl Core {
         result: Result<Outcome, CliError>,
         discard: bool,
     ) {
-        let (succeeded, message) = outcome_text(&self.l, &action, &result);
+        let (succeeded, message, kind) = outcome_text(&self.l, &action, &result);
         let shown = match &result {
             Ok(outcome) if !succeeded => outcome.shown.clone(),
             _ => None,
@@ -636,7 +632,7 @@ impl Core {
         } else {
             self.agents[index].items.push(ChatItem::Notice {
                 text: message,
-                kind: NoticeKind::Error,
+                kind,
             });
             self.agents[index].news += 1;
         }
@@ -833,7 +829,7 @@ impl Core {
                 text.push_str("\n- ");
                 text.push_str(&reason.to_string());
             }
-            NoticeKind::Error
+            NoticeKind::ReloadSkipped
         };
         self.agents[index]
             .items

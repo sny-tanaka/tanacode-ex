@@ -152,7 +152,7 @@
           {
             "danger": true,
             "kind": "notice",
-            "text": "sample-lsp@example をインストールできませんでした。\n理由: claude plugin が結果を返しませんでした（入れられません）。"
+            "text": "sample-lsp@example をインストールできませんでした。\n詳しい内容は Mac で確認できます。"
           }
         ],
         "key": "agent-1",

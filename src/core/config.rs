@@ -47,6 +47,20 @@ pub(crate) fn os_locales() -> Vec<String> {
     sys_locale::get_locales().collect()
 }
 
+/// 接続を一覧に入れます（同じ ID があれば置き換え、置き換える前の物を返す）。
+pub(in crate::core) fn upsert_connection(
+    connections: &mut Vec<ConnectionProfile>,
+    profile: ConnectionProfile,
+) -> Option<ConnectionProfile> {
+    match connections.iter_mut().find(|other| other.id == profile.id) {
+        Some(other) => Some(std::mem::replace(other, profile)),
+        None => {
+            connections.push(profile);
+            None
+        }
+    }
+}
+
 impl Core {
     /// チャンネルマスターからの、アプリの設定を読むか変える依頼に答えます。変えるのは、利用者が許した文と
     /// 今の状態から作った文が同じときだけです。
@@ -355,27 +369,18 @@ impl Core {
     /// 接続を設定に入れます（同じ ID があれば置き換える。保存は呼ぶ側）。設定の画面とエージェントのツールのどちらの変更も
     /// ここを通し、前のサーバーから読んだ物と、動かしているサーバーを今の設定に合わせます。
     pub(crate) fn put_connection(&mut self, profile: ConnectionProfile) {
-        let before = match self
-            .settings
-            .connections
-            .iter_mut()
-            .find(|existing| existing.id == profile.id)
-        {
-            Some(existing) => {
-                // 別のサーバーになったら、前のサーバーから読んだ一覧は使わない。
-                if existing.base_url != profile.base_url
+        // 別のサーバーになったら、前のサーバーから読んだ一覧は使わない。
+        let moved = self
+            .connection_profile(&profile.id)
+            .is_some_and(|existing| {
+                existing.base_url != profile.base_url
                     || existing.server.command != profile.server.command
-                {
-                    self.models_by_connection.remove(&profile.id);
-                    self.models_known.remove(&profile.id);
-                }
-                Some(std::mem::replace(existing, profile))
-            }
-            None => {
-                self.settings.connections.push(profile);
-                None
-            }
-        };
+            });
+        if moved {
+            self.models_by_connection.remove(&profile.id);
+            self.models_known.remove(&profile.id);
+        }
+        let before = upsert_connection(&mut self.settings.connections, profile);
         provider::server_settings_changed(before.as_ref(), &self.settings.connections);
     }
 

@@ -1104,6 +1104,8 @@ struct AgentProfile {
     draft: Option<StoredTemplate>,
     /// 元の定義が削除されたことなど、入力の上に出す知らせ。
     notice: Option<String>,
+    /// 保存できなかった理由。入力の下に出します。
+    error: Option<String>,
     /// 下書きに取り込める定義（ホームと各チャンネルの作業フォルダの `.claude/agents` など）。開いたときに読みます。
     imports: Vec<PersonaImport>,
 }
@@ -1372,6 +1374,8 @@ pub(crate) struct TanacodeApp {
     remote_form: RemoteForm,
     /// 結果を待っている、ダイアログの入力の保存。
     saves: Saves,
+    /// 保存できなかった理由が届いたので、次に描くときに見える位置までスクロールします。
+    reveal_save_error: bool,
     /// 既存の会話を取り込むダイアログの入力。
     import_input: Option<ImportInput>,
     /// スマホの Markdown のプレビューに出す図。
@@ -1799,9 +1803,10 @@ impl TanacodeApp {
             image_files: draft_image_files,
             lost: lost_attachments,
         } = read_drafts(db.as_mut(), images_dir.as_deref(), kept_channels.as_deref());
-        // 受け箱の依頼の画像の写しのうち、もうどこからも指されない物（始めた直後や、取り消した直後に落ちた）。
+        // 受け箱の依頼の画像のコピーと予約した投稿の添付のうち、もうどこからも指されない物（始めた直後や取り消した直後に
+        // 落ちた・下書きに戻した後の保存に失敗した）。
         if let (Some(db), Some(dir)) = (db.as_ref(), images_dir.as_deref()) {
-            attach::remove_unused_queued(dir, |name| db.queued_image_used(name));
+            attach::remove_unused_copies(dir, |name| db.stored_name_used(name));
         }
         // 後で見る投稿（もう無いチャンネルの物は片付ける）。
         let saved = read_saved(db.as_mut(), live_posts.as_ref());
@@ -1989,6 +1994,7 @@ impl TanacodeApp {
             remote_server: None,
             remote_form: RemoteForm::default(),
             saves: Saves::default(),
+            reveal_save_error: false,
             import_input: None,
             phone_diagrams: crate::diagram::Diagrams::default(),
             click_shield: None,
@@ -3316,6 +3322,10 @@ impl TanacodeApp {
             Ok(()) => true,
             Err(RestoreRefusal::Deleting) => {
                 self.notify_warning(self.public.l.t("archive_restore_deleting"));
+                false
+            }
+            Err(RestoreRefusal::MasterCleaning(reason)) => {
+                self.notify_warning(reason);
                 false
             }
             Err(RestoreRefusal::Unavailable) => false,
@@ -14221,7 +14231,10 @@ impl TanacodeApp {
                         .on_hover_text(self.public.l.t(tip));
                     }
                     if let Some(error) = &form.error {
-                        ui.prose(RichText::new(error).color(theme::DANGER));
+                        let shown = ui.prose(RichText::new(error).color(theme::DANGER));
+                        if std::mem::take(&mut self.reveal_save_error) {
+                            shown.scroll_to_me(None);
+                        }
                     }
                 });
                 ui.add_space(tokens::SP_4);
@@ -15440,6 +15453,7 @@ impl TanacodeApp {
             confirm_delete: false,
             draft: None,
             notice: None,
+            error: None,
             imports: Vec::new(),
         });
     }
@@ -15927,6 +15941,7 @@ impl TanacodeApp {
                     import_icon = self.template_icon_field(ui, &mut icon);
                     ui.add_space(tokens::SP_8);
                     (edited, delete, name_ok) = self.template_editor(ui, &current, false, None);
+                    self.definition_save_error(ui, profile.error.as_deref());
                     return;
                 }
                 // Slack の「チャンネルに追加」。押すたびに、このテンプレからエージェントを 1 人追加する。
@@ -15982,6 +15997,7 @@ impl TanacodeApp {
                 import_icon = self.template_icon_field(ui, &mut icon);
                 ui.add_space(tokens::SP_8);
                 (edited, delete, name_ok) = self.template_editor(ui, &current, true, None);
+                self.definition_save_error(ui, profile.error.as_deref());
             });
             let (icon, label) = if drafting {
                 (Icon::Check, self.public.l.t("channel_create_submit"))
@@ -15997,6 +16013,9 @@ impl TanacodeApp {
             )
         });
         let confirmed = response.inner == Some(DialogChoice::Confirm) && name_ok && !waiting;
+        if confirmed {
+            profile.error = None;
+        }
         if response.close {
             if response.escaped && drafting {
                 self.kept_drafts.new_profile = Some(edited);
@@ -16048,6 +16067,18 @@ impl TanacodeApp {
             }));
         }
         self.agent_profile = Some(profile);
+    }
+
+    /// エージェント定義を保存できなかった理由を、ダイアログの入力の下に出します。
+    fn definition_save_error(&mut self, ui: &mut Ui, error: Option<&str>) {
+        let Some(error) = error else {
+            return;
+        };
+        ui.add_space(tokens::SP_8);
+        let shown = ui.scope(|ui| widgets::form_error(ui, error)).response;
+        if std::mem::take(&mut self.reveal_save_error) {
+            shown.scroll_to_me(None);
+        }
     }
 
     /// エージェント定義の保存を頼みます。結果が届くまで、ダイアログと入力を残します。
@@ -41126,7 +41157,7 @@ mod tests {
         }
         let used = |name: &str| {
             let db = Db::open(&db::path_in(data.path())).unwrap();
-            db.queued_image_used(name).unwrap()
+            db.stored_name_used(name).unwrap()
         };
         assert!(!used("skill-draft-1.png"));
         conn.execute(
@@ -41138,7 +41169,7 @@ mod tests {
         assert!(used("skill-draft-1.png"));
         let all = stored_files(&store);
         // 受け箱を読めなければ、何も消さない。
-        attach::remove_unused_queued(&store, |name| {
+        attach::remove_unused_copies(&store, |name| {
             if name.contains("lost") {
                 Ok(false)
             } else {
@@ -41150,6 +41181,105 @@ mod tests {
         let left: Vec<String> = all
             .into_iter()
             .filter(|name| !name.contains("-lost-"))
+            .collect();
+        assert_eq!(stored_files(&store), left);
+    }
+
+    #[test]
+    fn 起動したとき_どこからも指されない予約の添付だけを削除し_一覧を読めなければ何も削除しない() {
+        const ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        let store = app.core.post_images_dir.clone().unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        let image = |index: u32| format!("scheduled-{ID}-{index}-1.png");
+        // 予約（待ち・時刻を過ぎた）、下書き、投稿（削除した物も）、会話の添付が指す物。
+        let kept = [
+            image(1),
+            image(2),
+            image(3),
+            image(4),
+            image(5),
+            format!("scheduled-{ID}~\"見積\".pdf"),
+        ];
+        let orphans = [
+            image(6),
+            "scheduled-7c9e6679-7425-40de-944b-e07fc1f90ae7~資料.pdf".to_owned(),
+        ];
+        // 保存する名前の形でない物。
+        let others = [
+            "scheduled-x-1.png".to_owned(),
+            format!("scheduled-{ID}.png"),
+            format!("scheduled-{ID}-1.png"),
+            format!("scheduled{ID}~a.pdf"),
+        ];
+        for name in kept.iter().chain(&orphans).chain(&others) {
+            std::fs::write(store.join(name), b"x").unwrap();
+        }
+        std::fs::create_dir(store.join(format!("scheduled-{ID}~folder"))).unwrap();
+        app.agent_mut()
+            .items
+            .push(ChatItem::AttachedFiles(vec![image(5)]));
+        app.save_all();
+        drop(app);
+        let conn = rusqlite::Connection::open(db::path_in(data.path())).unwrap();
+        let channel: String = conn
+            .query_row("SELECT id FROM channels LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+        let names = |names: &[String]| serde_json::json!(names).to_string();
+        // アーカイブしたチャンネルの予約も残す。
+        conn.execute(
+            "INSERT INTO channels (id, name, master, is_archived, created_at, updated_at)
+             VALUES ('archived', 'old', 'a', 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+        for (id, channel, images, state) in [
+            ("waiting", channel.as_str(), names(&[image(1)]), "waiting"),
+            (
+                "missed",
+                "archived",
+                names(&[image(2), kept[5].clone()]),
+                "missed",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO scheduled_posts (id, channel, text, images, at, created_at, state)
+                 VALUES (?1, ?2, '', ?3, 0, 0, ?4)",
+                rusqlite::params![id, channel, images, state],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO drafts (kind, id, channel, text, images, updated_at)
+             VALUES ('channel', ?1, ?1, '', ?2, 0)",
+            rusqlite::params![channel, names(&[image(3)])],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO posts (id, channel, text, created_at, position, mentions, quiet,
+                 reactions, deleted_at, images)
+             VALUES ('p', ?1, '', 0, 0, '[]', '[]', '[]', 1, ?2)",
+            rusqlite::params![channel, names(&[image(4)])],
+        )
+        .unwrap();
+        let all = stored_files(&store);
+        // 一覧を 1 つでも読めなければ、何も削除しない。
+        for table in ["scheduled_posts", "drafts", "posts"] {
+            let db = Db::open(&db::path_in(data.path())).unwrap();
+            conn.execute_batch(&format!("ALTER TABLE {table} RENAME TO hidden"))
+                .unwrap();
+            attach::remove_unused_copies(&store, |name| db.stored_name_used(name));
+            conn.execute_batch(&format!("ALTER TABLE hidden RENAME TO {table}"))
+                .unwrap();
+            assert_eq!(stored_files(&store), all, "{table}");
+        }
+        drop(conn);
+        drop(open_store(dir.path(), data.path()));
+        let left: Vec<String> = all
+            .into_iter()
+            .filter(|name| !orphans.contains(name))
             .collect();
         assert_eq!(stored_files(&store), left);
     }
@@ -59919,6 +60049,7 @@ mod tests {
             confirm_delete: false,
             draft: None,
             notice: None,
+            error: None,
             imports: Vec::new(),
         });
         // #a をアーカイブして元に戻すと、元の位置に戻り、開いている窓は #b を指したまま。

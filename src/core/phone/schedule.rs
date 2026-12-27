@@ -7,7 +7,7 @@
 
 use crate::{
     channel::PostQuote,
-    core::{Core, for_phone},
+    core::{Core, SCHEDULED_HEAD, for_phone},
     remote_app::{self as ra, PhonePlace, ScheduleDeed, ScheduleRequest, SendOutcome},
     scheduled::{By, State},
     store,
@@ -62,7 +62,7 @@ impl Core {
                     }
                     Err(_) => return gone,
                 };
-                let Some(placed) = self.place_attachments("scheduled", &items) else {
+                let Some(placed) = self.place_attachments(SCHEDULED_HEAD, &items) else {
                     let reason = self.l.t("post_images_failed");
                     return json!({ "state": "refused", "reason": reason });
                 };

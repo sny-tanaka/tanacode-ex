@@ -167,8 +167,12 @@ impl Core {
                 self.read_archive_list();
             }
             ListsCommand::RestoreChannel { channel } => {
-                if self.restore_channel(&channel) == Err(RestoreRefusal::Deleting) {
-                    self.warn(self.l.t("archive_restore_deleting"));
+                match self.restore_channel(&channel) {
+                    Err(RestoreRefusal::Deleting) => {
+                        self.warn(self.l.t("archive_restore_deleting"));
+                    }
+                    Err(RestoreRefusal::MasterCleaning(reason)) => self.warn(reason),
+                    Ok(()) | Err(RestoreRefusal::Unavailable) => {}
                 }
                 self.read_archive_list();
             }

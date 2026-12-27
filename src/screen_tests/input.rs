@@ -825,9 +825,10 @@ fn 送り直しと同時に加えた物は_欄に残す() {
         app.add_pastes(&key, vec!["前".to_owned()]);
         app.sync_waiting_prompt();
         // ここから後は、コアに伝わる前の変更。
-        let added = png("後.png").into();
-        app.attachments.get_mut(&key).unwrap().push(added);
-        app.add_pastes(&key, vec!["後".to_owned()]);
+        // 送った物と同じ画像とチップも、後から加えた分は残す。
+        let added = ["前.png", "後.png"].map(|name| png(name).into());
+        app.attachments.get_mut(&key).unwrap().extend(added);
+        app.add_pastes(&key, vec!["前".to_owned(), "後".to_owned()]);
         let quote = PostQuote::whole("row".to_owned());
         app.quotes.insert(key.clone(), quote.clone());
         if rewritten {
@@ -841,8 +842,8 @@ fn 送り直しと同時に加えた物は_欄に残す() {
             ""
         };
         assert_eq!(app.shown_view().input, left);
-        assert_eq!(names(&app, &key), ["後.png"]);
-        assert_eq!(app.pastes[&key], ["後"]);
+        assert_eq!(names(&app, &key), ["前.png", "後.png"]);
+        assert_eq!(app.pastes[&key], ["前", "後"]);
         assert_eq!(app.quotes[&key], quote);
     }
 }

@@ -11,10 +11,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// 担当と、その一覧。
-const LISTS: [(&str, &str); 5] = [
+const LISTS: [(&str, &str); 6] = [
     ("lists.txt", include_str!("lists.txt")),
     ("channels.txt", include_str!("channels.txt")),
     ("talk.txt", include_str!("talk.txt")),
+    ("input.txt", include_str!("input.txt")),
     ("settings.txt", include_str!("settings.txt")),
     ("last.txt", include_str!("last.txt")),
 ];
@@ -28,7 +29,7 @@ fn screen_files(dir: &Path, found: &mut Vec<PathBuf>) {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         if path.is_dir() {
-            if !["core", "provider", "screen_refs"].contains(&name.as_str()) {
+            if !["core", "provider", "screen_refs", "screen_tests"].contains(&name.as_str()) {
                 screen_files(&path, found);
             }
         } else if name.ends_with(".rs")

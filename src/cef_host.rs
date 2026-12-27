@@ -1316,6 +1316,11 @@ impl HiddenBrowser for HiddenSearch {
 /// 検索のページを作るときの空のページ。
 const BLANK_PAGE: &str = "about:blank";
 
+/// 検索のページが `url` へ移ってよいか。空のページは、検索の URL を開き始める前（`opened` が false）だけ。
+fn search_may_open(url: &str, opened: bool) -> bool {
+    url.starts_with("https://") || url.starts_with("http://") || (url == BLANK_PAGE && !opened)
+}
+
 /// 検索のページの始め方。検索はエージェントの操作なので、空のページで作って `navigator.webdriver` を true にし、
 /// 済んでから `url` を開きます（`url` で作ると、最初のスクリプトに間に合わない）。
 #[derive(Clone)]
@@ -1626,10 +1631,8 @@ wrap_request_handler! {
             _is_redirect: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
             let web = request.is_some_and(|request| {
-                let url = request_url(request);
-                url.starts_with("https://")
-                    || url.starts_with("http://")
-                    || (url == BLANK_PAGE && !self.start.opened.load(Ordering::SeqCst))
+                let opened = self.start.opened.load(Ordering::SeqCst);
+                search_may_open(&request_url(request), opened)
             });
             // 1 で移動を取り消す（最初の空のページと、http・https のほかへは移らない）。
             i32::from(!web)
@@ -1922,6 +1925,13 @@ struct AutomatedTabs {
     decided: Vec<String>,
 }
 
+impl AutomatedTabs {
+    /// このタブが開いたポップアップの最初の読み込みを止めるか（人が操作しているタブからなら止めない）。
+    fn holds_popups_of(&self, opener: Option<&str>) -> bool {
+        opener.is_some_and(|opener| self.on.contains(opener))
+    }
+}
+
 static AUTOMATED: LazyLock<Mutex<AutomatedTabs>> = LazyLock::new(Mutex::default);
 
 /// `Browsers` が、タブを「自動操作中」にするかを決めた（設定は済んでいる）。止めている読み込みがあれば続けます。
@@ -1968,11 +1978,11 @@ fn hold_first_load(target: &str, load: PopupLoad) {
     }
 }
 
-/// このブラウザのタブが「自動操作中」か。
-fn is_automated(browser: &Browser) -> bool {
+/// このブラウザのページが開くポップアップの、最初の読み込みを止めるか。
+fn holds_popups(browser: &Browser) -> bool {
     let id = browser.identifier();
     let target = HOST.with(|host| host.borrow().as_ref()?.targets.get(&id).cloned());
-    target.is_some_and(|target| lock(&AUTOMATED).on.contains(&target))
+    lock(&AUTOMATED).holds_popups_of(target.as_deref())
 }
 
 wrap_request_handler! {
@@ -2058,7 +2068,7 @@ wrap_life_span_handler! {
             // 分かったら [`remember_target`] が結び付ける。順に組み合わせない）。
             if let Some(client) = client {
                 let first_load = browser
-                    .is_some_and(|browser| is_automated(browser))
+                    .is_some_and(|browser| holds_popups(browser))
                     .then(|| Arc::new(FirstLoad::new()));
                 *client = Some(TanacodeClient::new(
                     Some(opened_as(target_disposition)),
@@ -2414,6 +2424,25 @@ mod tests {
         let version = env!("CARGO_PKG_VERSION");
         assert!(product.starts_with("Chrome/"));
         assert!(product.ends_with(&format!(".0.0.0 tanacode-ex/{version}")));
+    }
+
+    #[test]
+    fn 読み込みを止めるのは自動操作中のタブが開いたポップアップだけ() {
+        let mut tabs = AutomatedTabs::default();
+        tabs.on.insert("agent".to_owned());
+        assert!(tabs.holds_popups_of(Some("agent")));
+        assert!(!tabs.holds_popups_of(Some("human")));
+        assert!(!tabs.holds_popups_of(None));
+    }
+
+    #[test]
+    fn 検索のページは最初の空のページと_http_だけへ移る() {
+        assert!(search_may_open(BLANK_PAGE, false));
+        assert!(!search_may_open(BLANK_PAGE, true));
+        for opened in [false, true] {
+            assert!(search_may_open("https://www.google.com/search?q=a", opened));
+            assert!(!search_may_open("file:///etc/hosts", opened));
+        }
     }
 
     #[test]

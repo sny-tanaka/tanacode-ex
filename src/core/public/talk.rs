@@ -35,6 +35,11 @@ agent_part! {
         copied {
             /// 作業を始めた時刻（画面の時計）。
             run_started: Option<f64>,
+            /// 画面の部品の ID に使う番号。
+            id: u64,
+            /// 会話に物が増えた回数と、一番下まで送ることを頼んだ回数。
+            news: u64,
+            latest: u64,
             compacting: bool,
             compact_failed: bool,
             reset_offer: bool,
@@ -117,7 +122,6 @@ impl PartialEq for ElicitationCard {
 
 /// 会話 1 つ。中身はすべて `Arc` なので、変わった物だけを作り直して差し替えます。
 #[derive(Clone)]
-#[allow(dead_code, reason = "会話の画面を置き換えるときに読む")]
 pub(crate) struct Conversation {
     /// エージェントの ID。
     pub agent: String,

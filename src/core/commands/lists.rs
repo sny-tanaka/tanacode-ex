@@ -319,7 +319,7 @@ impl Core {
             Ok(list) => list,
             Err(error) => {
                 self.fail("archive_read_failed", error);
-                let shown = self.archive_list.as_ref().as_ref();
+                let shown = (*self.archive_list).as_ref();
                 let shown = shown.filter(|(shown, _)| *shown == kind);
                 let before = match (shown, &kind) {
                     (Some((_, list)), _) => list.clone(),

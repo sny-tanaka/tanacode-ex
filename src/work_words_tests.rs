@@ -277,7 +277,8 @@ fn バックグラウンドのコマンドの終了は_始めた作業とその�
     finish(&mut app, 1);
     // 待つ間に届いた取り消しを見せる。
     app.publish(0, Member::User, "やめて".to_owned(), Some(root), 2.0);
-    app.core.agents[1].busy = false;
+    // この投稿で始まった作業は止める。動かしたままだと、次に終わるコマンドの知らせをその作業が受け取る。
+    finish(&mut app, 1);
     app.core.agents[1].inbox.clear();
     command_ends(&mut app, &first);
     wake(&mut app);

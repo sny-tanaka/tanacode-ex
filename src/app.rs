@@ -26601,7 +26601,7 @@ mod tests {
         tick_now(&mut app, 3.0);
         assert!(!app.core.agents[0].busy);
         assert_eq!(background_wakes_shown(&app, 0), 1);
-        assert!(app.core.background.notice(&key).is_none());
+        assert!(app.core.background.notice(&key, || false).is_none());
     }
 
     #[test]
@@ -26616,7 +26616,11 @@ mod tests {
         assert_eq!(background_wakes_shown(&app, 0), 0);
         assert_eq!(background_rows(&app, &key).len(), 1);
         // ツールの区切りで、Runtime が結果に添える（`runtime::add_background_news` と同じ取り出し）。
-        assert!(app.core.background.notice(&key).is_some());
+        app.core
+            .background
+            .notice(&key, || false)
+            .unwrap()
+            .delivered();
         assert!(background_rows(&app, &key).is_empty());
         app.agent().tx.send(UiEvent::Finished).unwrap();
         app.handle_events(2.0);

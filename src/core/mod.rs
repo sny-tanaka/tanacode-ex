@@ -72,7 +72,7 @@ pub(crate) use channels::ChannelDraft;
 pub(crate) use clock::{Clock, SYNC_TICK};
 pub(crate) use commands::{
     ChannelsCommand, ChannelsEffect, Command, InputCommand, InputEffect, ListsCommand, ListsEffect,
-    SettingsCommand, SettingsEffect, TalkEffect,
+    SettingsCommand, SettingsEffect, TalkCommand, TalkEffect,
 };
 #[cfg(test)]
 pub(crate) use config::RestartReply;

@@ -285,7 +285,7 @@ pub(crate) enum Answered {
 pub(crate) struct PendingElicitation {
     /// このエージェントのカードの通し番号（`Agent::card_number`）。
     pub(crate) number: u64,
-    pub(crate) request: elicitation::ElicitationRequest,
+    pub(crate) request: elicitation::Held,
 }
 
 /// 「キーを入れてください」のカード（MCP サーバーの設定の `${secret:…}` のキー）。
@@ -1100,7 +1100,7 @@ impl Agent {
         let pending = self
             .pending_elicitation
             .take_if(|held| held.number == card)?;
-        let mode = pending.request.mode;
+        let mode = pending.request.mode.clone();
         let _ = pending.request.answer.send(reply);
         Some(mode)
     }
@@ -1419,7 +1419,7 @@ impl Agent {
             UiEvent::Elicitation(request) => {
                 self.pending_elicitation = Some(PendingElicitation {
                     number: self.next_card(),
-                    request,
+                    request: request.into(),
                 });
                 self.news += 1;
             }

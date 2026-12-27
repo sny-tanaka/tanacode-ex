@@ -274,3 +274,67 @@ fn 順番待ちの様子は_動いているか待っているエージェント�
     let queue = app.public.queue(&key).unwrap();
     assert_eq!(queue.note(&second), Some("queue_note_usage"));
 }
+
+#[test]
+fn mcp_の質問への答えは_出ているカードにだけ届き_同意したページを開く() {
+    use crate::elicitation::{ElicitationRequest, Mode, Reply};
+    let (mut app, _, _dir) = app();
+    app.select_agent(1);
+    let key = app.core.agents[1].key.clone();
+    let ask = |app: &mut TanacodeApp, url: &str| {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        app.core.agents[1]
+            .tx
+            .send(UiEvent::Elicitation(ElicitationRequest {
+                server: "github".to_owned(),
+                message: "ログインしてください".to_owned(),
+                mode: Mode::Url {
+                    url: url.to_owned(),
+                    openable: true,
+                },
+                answer,
+            }))
+            .unwrap();
+        app.handle_events(1.0);
+        answered
+    };
+    let card = |app: &TanacodeApp| {
+        let public = app.snapshot();
+        let head = public.agent(&key).unwrap();
+        head.talk.elicitation.as_ref().map(|card| card.number)
+    };
+    let answer = |agent: &str, card: u64, reply: Reply| {
+        Command::Talk(TalkCommand::AnswerElicitation {
+            agent: agent.to_owned(),
+            card,
+            reply,
+        })
+    };
+    let mut first = ask(&mut app, "https://example.com/1");
+    let old = card(&app).unwrap();
+    let mut second = ask(&mut app, "https://example.com/2");
+    let now = card(&app).unwrap();
+    assert_ne!(old, now);
+    let accept = || Reply::Accept(serde_json::json!({}));
+    // 前のカードと、いないエージェントへの答えは捨てる。
+    app.request(answer(&key, old, accept()));
+    app.request(answer("無い", now, accept()));
+    assert!(first.try_recv().is_err() && second.try_recv().is_err());
+    assert!(app.core.take_effects().is_empty());
+    // 同意すると、答えが届いてからページを開く。2 度目は何も起きない。
+    app.request(answer(&key, now, accept()));
+    app.request(answer(&key, now, accept()));
+    assert_eq!(second.try_recv(), Ok(accept()));
+    assert_eq!(
+        app.core.take_effects(),
+        [Effect::OpenUrl("https://example.com/2".to_owned())]
+    );
+    app.update_public();
+    assert_eq!(card(&app), None);
+    // 断ったときは開かない。
+    let mut third = ask(&mut app, "https://example.com/3");
+    let number = card(&app).unwrap();
+    app.request(answer(&key, number, Reply::Decline));
+    assert_eq!(third.try_recv(), Ok(Reply::Decline));
+    assert!(app.core.take_effects().is_empty());
+}

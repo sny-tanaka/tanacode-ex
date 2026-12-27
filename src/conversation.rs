@@ -1692,7 +1692,7 @@ pub(super) fn lsp_recommendation_card(
 pub(super) fn elicitation_form(
     ui: &mut Ui,
     l: &L10n,
-    request: &elicitation::ElicitationRequest,
+    request: &elicitation::Asked,
     draft: &mut super::ElicitationDraft,
     who: Option<&str>,
 ) -> Option<elicitation::Reply> {
@@ -5888,12 +5888,10 @@ mod tests {
             "message": "Fill in",
             "requestedSchema": {"type": "object", "properties": properties},
         }));
-        let (answer, _) = tokio::sync::oneshot::channel();
-        let request = elicitation::ElicitationRequest {
+        let request = elicitation::Asked {
             server: "server".to_owned(),
             message,
             mode,
-            answer,
         };
         let draft = std::cell::RefCell::new(super::super::ElicitationDraft::new(&request));
         move |ui| {

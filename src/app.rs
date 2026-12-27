@@ -27,7 +27,7 @@ use crate::core::{
 };
 use crate::core::{
     ChannelsCommand, ChannelsEffect, InputCommand, InputEffect, ListsCommand, ListsEffect,
-    ReadBottom, SettingsCommand, SettingsEffect, TalkEffect,
+    ReadBottom, SettingsCommand, SettingsEffect, TalkCommand, TalkEffect,
 };
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
@@ -563,7 +563,7 @@ struct ElicitationDraft {
 }
 
 impl ElicitationDraft {
-    fn new(request: &elicitation::ElicitationRequest) -> Self {
+    fn new(request: &elicitation::Asked) -> Self {
         let inputs = match &request.mode {
             elicitation::Mode::Form { fields, .. } => {
                 fields.iter().map(|field| field.default.clone()).collect()
@@ -10029,13 +10029,13 @@ impl TanacodeApp {
         let mut choose_workspace = false;
         let input_id = agent_input_id(ui, id);
         composer::tray(ui, ("agent", id), input_id, column, |ui| {
-            let url = self.with_view(self.current(), |agent, view| {
+            self.with_view(self.current(), |agent, view| {
                 agent.permission_card(view, ui, &l);
                 agent.question_card(view, ui, &l);
-                agent.elicitation_card(view, ui, &l, None)
             });
-            if let Some(url) = url {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            let public = self.snapshot();
+            if let Some(agent) = self.current_agent().and_then(|key| public.agent(key)) {
+                self.mcp_question_card(ui, agent, None);
             }
             self.mcp_login_cards(ui);
             self.lsp_recommendation_card(ui);
@@ -10074,6 +10074,35 @@ impl TanacodeApp {
         });
         if choose_workspace {
             self.select_workspace();
+        }
+    }
+
+    /// エージェントの、MCP サーバーの質問のカード（無ければ何も出さない）。答えはコアに頼みます。`who` は頼んだエージェント
+    /// （`@名前`）で、エージェントの会話の中では省きます。
+    fn mcp_question_card(
+        &mut self,
+        ui: &mut Ui,
+        agent: &crate::core::public::AgentHead,
+        who: Option<&str>,
+    ) {
+        let Some(card) = &agent.talk.elicitation else {
+            return;
+        };
+        let l = self.public.l.clone();
+        let view = self.agent_views.of_mut(&agent.key);
+        let draft = view
+            .elicitation
+            .of(card.number, || ElicitationDraft::new(&card.asked));
+        let reply = stopping_guard(ui, agent.stopping, |ui| {
+            conversation::elicitation_form(ui, &l, &card.asked, draft, who)
+        });
+        ui.add_space(tokens::SP_8);
+        if let Some(reply) = reply {
+            self.request(Command::Talk(TalkCommand::AnswerElicitation {
+                agent: agent.key.clone(),
+                card: card.number,
+                reply,
+            }));
         }
     }
 

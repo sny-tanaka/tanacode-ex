@@ -1,7 +1,8 @@
 //! 会話を読む側（段階 5 の C1）が使う、公開する項目。
 
 use crate::{
-    core::{Agent, ChatItem, Core, QueueHead, ThreadNote, WorkflowView},
+    core::{Agent, CardPost, ChatItem, Core, QueueHead, ThreadNote, WorkflowView},
+    elicitation::Asked,
     store::EntryMarks,
 };
 use std::{collections::HashMap, sync::Arc};
@@ -34,11 +35,41 @@ agent_part! {
             compacting: bool,
             compact_failed: bool,
             reset_offer: bool,
+            /// MCP の質問のカードを出したスレッド。
+            elicitation_post: Option<CardPost>,
+            /// 内蔵ブラウザで頼んでいる操作（番号）と、それを出したスレッド。
+            browser_post: Option<(u64, CardPost)>,
         }
         made {
+            /// 答えを待っている、MCP サーバーの質問のカード。
+            elicitation: Option<ElicitationCard> = ElicitationCard::of,
         }
         live {
         }
+    }
+}
+
+/// MCP サーバーの質問のカード。
+#[derive(Clone, Debug)]
+pub(crate) struct ElicitationCard {
+    /// エージェントの中で重ならない番号。答えるときに付けて、別のカードに答えないようにします。
+    pub number: u64,
+    pub asked: Arc<Asked>,
+}
+
+impl ElicitationCard {
+    fn of(agent: &Agent) -> Option<Self> {
+        let pending = agent.pending_elicitation.as_ref()?;
+        Some(Self {
+            number: pending.number,
+            asked: Arc::clone(&pending.request.asked),
+        })
+    }
+}
+
+impl PartialEq for ElicitationCard {
+    fn eq(&self, other: &Self) -> bool {
+        self.number == other.number && Arc::ptr_eq(&self.asked, &other.asked)
     }
 }
 

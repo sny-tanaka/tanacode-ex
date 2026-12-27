@@ -9,7 +9,6 @@ use crate::{
     persona,
     provider::{self, Connection},
     runtime::{self, AgentEnv, Request},
-    settings::ConnectionProfile,
     stamp::{self, Stamp},
     status::UserStatus,
     store,
@@ -433,21 +432,6 @@ impl Core {
         }
     }
 
-    /// エージェントが使う接続とモデル。選んでいなければ（選んだ接続が消えていても）既定。
-    /// 接続が 1 つも無ければ `None`。
-    pub(crate) fn agent_connection(&self, index: usize) -> Option<(ConnectionProfile, String)> {
-        if let Some((id, model)) = self
-            .agents
-            .get(index)
-            .and_then(|agent| agent.connection.as_ref())
-            && let Some(profile) = self.connection_profile(id)
-        {
-            return Some((profile.clone(), model.clone()));
-        }
-        self.default_connection()
-            .map(|profile| (profile.clone(), self.model.trim().to_owned()))
-    }
-
     /// エージェントが使うエフォート: エージェントで決めたもの、無ければ既定のエフォート（その接続で選べる値だけ）。
     pub(crate) fn agent_effort(&self, index: usize, kind: ProviderKind) -> Option<String> {
         self.agents[index]
@@ -455,14 +439,6 @@ impl Core {
             .as_deref()
             .and_then(|effort| provider::clean_effort(kind, effort))
             .or_else(|| self.default_effort(kind))
-    }
-
-    /// 既定のエフォートのうち、`kind` の接続で選べるもの（選べなければモデルの既定）。
-    pub(crate) fn default_effort(&self, kind: ProviderKind) -> Option<String> {
-        self.settings
-            .effort
-            .as_deref()
-            .and_then(|effort| provider::clean_effort(kind, effort))
     }
 
     /// エージェント（`index`）の圧縮の設定。大きさは、エージェントで手で決めたもの、最後の依頼で決まったもの、

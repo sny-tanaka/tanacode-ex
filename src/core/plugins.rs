@@ -368,6 +368,9 @@ impl Core {
     /// 付けたままにできない確認（アーカイブした・フォルダが変わった）を捨てて知らせます（入力欄の上と欄の出し方を
     /// そろえる。毎フレーム）。
     pub(crate) fn prune_plugin_commands(&mut self, index: usize) {
+        if self.agents[index].plugin_commands.is_empty() {
+            return;
+        }
         let (kept, dropped): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.agents[index].plugin_commands)
                 .into_iter()

@@ -1,7 +1,10 @@
 //! チャンネルの作成と編集。
 
 use super::{Core, Effect, Shown};
-use crate::{channel, store};
+use crate::{
+    channel,
+    store::{self, StoredTemplate},
+};
 use std::path::{Path, PathBuf};
 
 /// チャンネルを作るダイアログの書きかけ。
@@ -20,19 +23,49 @@ pub(crate) struct ChannelDraft {
     pub adding: bool,
 }
 
+/// まだ使っていないチャンネルの名前（general、channel-2、…）。
+pub(crate) fn next_channel_name<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let names: Vec<&str> = names.collect();
+    (1..)
+        .map(|n| {
+            if n == 1 {
+                "general".to_owned()
+            } else {
+                format!("channel-{n}")
+            }
+        })
+        .find(|name| !names.contains(&name.as_str()))
+        .unwrap_or_default()
+}
+
+/// `Core::check_channel_draft` の中身。`taken` は、その名前のチャンネルがあるかを答えます。
+pub(crate) fn check_channel_draft(
+    draft: &ChannelDraft,
+    taken: impl FnOnce(&str) -> bool,
+    templates: &[StoredTemplate],
+) -> Result<(String, PathBuf), &'static str> {
+    let name = draft.name.trim().trim_start_matches('#').to_owned();
+    if !channel::valid_name(&name) {
+        return Err("channel_name_invalid");
+    }
+    if taken(&name) {
+        return Err("channel_name_taken");
+    }
+    let Some(workspace) = draft.workspace.clone().filter(|path| path.is_dir()) else {
+        return Err("channel_folder_choose");
+    };
+    if let Some(id) = &draft.master
+        && !templates.iter().any(|template| &template.id == id)
+    {
+        return Err("template_missing");
+    }
+    Ok((name, workspace))
+}
+
 impl Core {
     /// まだ使っていないチャンネルの名前（general、channel-2、…）。
     pub(crate) fn next_channel_name(&self) -> String {
-        (1..)
-            .map(|n| {
-                if n == 1 {
-                    "general".to_owned()
-                } else {
-                    format!("channel-{n}")
-                }
-            })
-            .find(|name| !self.channels.iter().any(|channel| &channel.name == name))
-            .unwrap_or_default()
+        next_channel_name(self.channels.iter().map(|channel| channel.name.as_str()))
     }
 
     /// チャンネルを作るダイアログの 1 段目（名前・フォルダ・マスター）を確かめ、名前と作業フォルダを返します。使えない物が
@@ -41,22 +74,12 @@ impl Core {
         &self,
         draft: &ChannelDraft,
     ) -> Result<(String, PathBuf), &'static str> {
-        let name = draft.name.trim().trim_start_matches('#').to_owned();
-        if !channel::valid_name(&name) {
-            return Err("channel_name_invalid");
-        }
-        if self.channels.iter().any(|channel| channel.name == name) {
-            return Err("channel_name_taken");
-        }
-        let Some(workspace) = draft.workspace.clone().filter(|path| path.is_dir()) else {
-            return Err("channel_folder_choose");
-        };
-        if let Some(id) = &draft.master
-            && self.template(id).is_none()
-        {
-            return Err("template_missing");
-        }
-        Ok((name, workspace))
+        let mut names = self.channels.iter().map(|channel| channel.name.as_str());
+        check_channel_draft(
+            draft,
+            |name| names.any(|known| known == name),
+            &self.templates,
+        )
     }
 
     /// `create_channel_with` の中身。作ったチャンネルを選ばず、見ている画面は変えません（スマホからの作成でも使う）。

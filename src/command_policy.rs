@@ -1334,38 +1334,7 @@ impl<'a> Checker<'a> {
             "--dry-run=client",
             "--dry-run=server",
         ];
-        let words = tables::Words::of(name, args);
-        // `kubectl rollout status` は様子を見るだけ。
-        let looks = name == "kubectl"
-            && (words.has(&["rollout", "status"]) || words.has(&["rollout", "history"]));
-        let hit = tables::IRREVERSIBLE
-            .iter()
-            .find(|(program, sub, _)| *program == name && (sub.is_empty() || words.has(sub)))
-            .map(|(_, _, kind)| *kind)
-            .or_else(|| tables::deletes_cloud(name, &words).then_some(Irreversible::DeleteData))
-            .or_else(|| {
-                // `docker buildx build --push`。
-                (["docker", "podman", "nerdctl", "buildah"].contains(&name)
-                    && args
-                        .iter()
-                        .any(|arg| arg == "--push" || arg == "--push=true"))
-                .then_some(Irreversible::Publish)
-            })
-            .or_else(|| {
-                (name == "fastlane" && !tables::harmless_lane(&words))
-                    .then_some(Irreversible::Deploy)
-            })
-            .or_else(|| {
-                (name == "aws" && tables::sends_to_s3(&words)).then_some(Irreversible::SendFile)
-            })
-            .or_else(|| {
-                // 引数なしの `vercel` は反映する。
-                (name == "vercel"
-                    && (words.sure().is_empty() || args.iter().any(|arg| arg == "--prod")))
-                .then_some(Irreversible::Deploy)
-            })
-            .filter(|_| !looks);
-        let Some(kind) = hit else {
+        let Some(kind) = tables::irreversible_kind(name, args) else {
             return;
         };
         let rehearses = args.iter().any(|arg| REHEARSALS.contains(&arg.as_str()));

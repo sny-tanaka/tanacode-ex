@@ -13,7 +13,7 @@ use crate::{
     worktree,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -95,6 +95,43 @@ fn close_past_plans(
     )
 }
 
+/// 名前の重なりを調べる相手。
+pub(crate) struct NamedAgent<'a> {
+    pub key: &'a str,
+    pub name: &'a str,
+    pub channel: &'a str,
+    pub archived: bool,
+}
+
+/// `Core::name_taken` の中身（`except` はエージェントの ID）。画面は、公開した状態で調べます。
+pub(crate) fn name_taken<'a>(
+    (name, channel): (&str, &str),
+    except: Option<&str>,
+    user: &str,
+    agents: impl Iterator<Item = NamedAgent<'a>>,
+    archived: &HashMap<String, ArchivedAgent>,
+) -> bool {
+    let mut kept = false;
+    let mut used = false;
+    for agent in agents {
+        if Some(agent.key) == except {
+            kept |= agent.name == name;
+        } else {
+            used |= !agent.archived && agent.channel == channel && agent.name == name;
+        }
+    }
+    name == user
+        || (!kept && channel::same_name(name, user))
+        || used
+        // 消したエージェント（名簿）の名前は取っておかない（戻せないので、新しいエージェントに使ってよい）。
+        || archived.iter().any(|(key, agent)| {
+            !agent.departed
+                && agent.channel == channel
+                && agent.name == name
+                && except != Some(key.as_str())
+        })
+}
+
 impl Core {
     /// チャンネル（ID）の中で、まだ使っていないエージェントの名前（claude、claude-2、…）。
     pub(crate) fn next_agent_name(&self, channel: &str) -> String {
@@ -115,22 +152,18 @@ impl Core {
     /// 全角と半角の違いを除いて比べる（`channel::same_name`）。ただし `except` のエージェントが今の名前のままなら、以前のバージョンから
     /// 自分と似た名前でも使い続けられる。
     pub(crate) fn name_taken(&self, name: &str, channel: &str, except: Option<usize>) -> bool {
-        let kept = except.is_some_and(|index| self.agents[index].name == name);
-        name == self.user_name()
-            || (!kept && channel::same_name(name, self.user_name()))
-            || self.agents.iter().enumerate().any(|(index, agent)| {
-                Some(index) != except
-                    && !agent.archived
-                    && agent.channel == channel
-                    && agent.name == name
-            })
-            // 消したエージェント（名簿）の名前は取っておかない（戻せないので、新しいエージェントに使ってよい）。
-            || self.archived_agents.iter().any(|(key, agent)| {
-                !agent.departed
-                    && agent.channel == channel
-                    && agent.name == name
-                    && except.is_none_or(|index| self.agents[index].key != *key)
-            })
+        name_taken(
+            (name, channel),
+            except.map(|index| self.agents[index].key.as_str()),
+            self.user_name(),
+            self.agents.iter().map(|agent| NamedAgent {
+                key: &agent.key,
+                name: &agent.name,
+                channel: &agent.channel,
+                archived: agent.archived,
+            }),
+            &self.archived_agents,
+        )
     }
 
     /// エージェントの名前として使えるか確かめ、使えなければ理由を返します。

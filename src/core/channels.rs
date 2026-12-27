@@ -157,9 +157,16 @@ impl Core {
     pub(crate) fn archive_channel_with_undo(&mut self, index: usize, shown: &mut Shown) {
         let id = self.channels[index].id.clone();
         let name = self.channels[index].name.clone();
+        let has_worktree = self.channels[index]
+            .members
+            .iter()
+            .any(|key| self.archived_worktree(key).is_some());
         self.archive_channel(index, shown);
         if !self.channels.iter().any(|channel| channel.id == id) {
-            let text = self.l.t("archived_channel").replace("{name}", &name);
+            let mut text = self.l.t("archived_channel").replace("{name}", &name);
+            if has_worktree {
+                text = format!("{text}\n{}", self.l.t("archived_worktree_removes"));
+            }
             self.effects.push(Effect::ChannelArchived {
                 channel: id,
                 position: index,

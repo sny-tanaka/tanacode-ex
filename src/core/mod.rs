@@ -162,6 +162,7 @@ pub(crate) use viewing::{OpenConversations, ReadBottom, Screen, Shown, ViewedPla
 #[cfg(test)]
 pub(crate) use window::KeptPosts;
 pub(crate) use window::{ShownRange, ShownRanges, head_hidden};
+use worktrees::AutoCleanup;
 #[cfg(test)]
 pub(crate) use worktrees::{CleanupOutcome, InUseCheck, PrepareEvent};
 pub(crate) use worktrees::{Preparing, WorktreeCleanup, WorktreePrepare};
@@ -229,6 +230,12 @@ pub(crate) enum Effect {
     ChannelShown {
         channel: String,
         unread: Option<String>,
+    },
+    /// アーカイブしたエージェント（キー）の worktree を消し始めたので、「元に戻す」を閉じる。`channel` は、一緒に
+    /// アーカイブしたチャンネル。
+    ArchiveUndoExpired {
+        agent: String,
+        channel: Option<String>,
     },
     /// エージェントをアーカイブしたことを、「元に戻す」付きのトーストで知らせる。`position` は、チャンネルのメンバーの中の
     /// 元の位置。
@@ -494,6 +501,8 @@ pub(crate) struct Core {
     pub worktree_cleanups: (Sender<WorktreeCleanup>, Receiver<WorktreeCleanup>),
     /// アーカイブしたエージェントの worktree を削除できなかったわけ（鍵ごと）。
     pub cleanup_failures: HashMap<String, String>,
+    /// worktree を自動で消す予定（エージェントのキーごと）。
+    auto_cleanups: HashMap<String, AutoCleanup>,
     /// 「再起動して更新」を押したとき作業中のエージェントがいたので、区切りで止まるのを待っている。
     pub update_wait: Option<crate::update_wait::UpdateWait>,
     /// 区切りで止まり、アップデートのあとに続けるエージェント（閉じる直前に予約を入れる）。
@@ -707,6 +716,7 @@ impl Core {
             cleaning_worktrees: Kept::default(),
             worktree_cleanups: mpsc::channel(),
             cleanup_failures: HashMap::new(),
+            auto_cleanups: HashMap::new(),
             update_wait: None,
             update_resumes: Vec::new(),
             reaping: crate::leftover::reaping,

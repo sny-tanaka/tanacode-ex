@@ -151,6 +151,7 @@ impl Core {
             return;
         }
         self.close_after_cleanup(shown.now);
+        self.auto_cleanup_tick(shown.now);
         self.recheck_claude_version(shown.now);
         self.prune_archives_when_due(shown.now);
         // 最初のチャンネルを作るまでは、エージェントも予約も無い。

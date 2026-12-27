@@ -299,6 +299,16 @@ fn 下書きに画像だけ書けなければ_写しを残し_次に書けたと
         assert_eq!(images(&app), drafts);
         assert!(blocked.exists());
         assert!(!store.path().join(&stored).exists());
+        // 一度書けた後にまた書けなければ、もう一度知らせる。
+        assert_eq!(app.last_error, "");
+        let mut other = png("y.png");
+        other.data.push(0);
+        let (drafts, _) = draft_image_names(elsewhere.path(), &[other.clone().into()]);
+        std::os::unix::fs::symlink(&nowhere, store.path().join(&drafts[0])).unwrap();
+        app.attachments.get_mut(&key).unwrap().push(other.into());
+        app.save_drafts();
+        let text = app.public.l.t("draft_images_failed");
+        assert!(app.last_error.contains(&text), "{}", app.last_error);
     }
 }
 

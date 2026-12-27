@@ -13,19 +13,15 @@ impl TanacodeApp {
                     self.save_drafts();
                 }
             }
-            InputEffect::Waiting { agent } => {
-                let rest = self.rest_of_input(&ComposerKey::Agent(agent.clone()));
-                let view = self.agent_views.of_mut(&agent);
-                let body = view.input.clone();
-                view.waiting_prompt = Some(WaitingPrompt { body, rest });
+            InputEffect::Waiting { agent, written } => {
+                // 欄には次の文も書かれているかもしれないので、欄ではなく、待っている文を覚える。
+                let waiting = WaitingPrompt::of(&written);
+                self.agent_views.of_mut(&agent).waiting_prompt = Some(waiting);
             }
             InputEffect::WaitEnded { agent, sent } => {
-                let view = self.agent_views.of_mut(&agent);
-                let waiting = view.waiting_prompt.take();
-                // 送り直すのと同時に書き換えた文は、残す。
-                if sent && waiting.is_some_and(|waiting| waiting.body == view.input) {
-                    view.input.clear();
-                    self.clear_attachments(&ComposerKey::Agent(agent));
+                self.agent_views.of_mut(&agent).waiting_prompt = None;
+                if let Some(sent) = sent {
+                    self.remove_sent(&ComposerKey::Agent(agent), &sent);
                 }
             }
             InputEffect::OpenExport { agent } => {

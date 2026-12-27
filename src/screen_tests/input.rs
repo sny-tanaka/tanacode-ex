@@ -704,11 +704,15 @@ fn 投稿の結果を待つ間の下書きには_送っている物も含め_断
         let channel = app.core.channels[0].id.clone();
         app.open_thread(root.clone());
         let key = ComposerKey::Thread(root.clone());
-        let place = InputPlace::Thread { channel, root: root.clone() };
+        let place = InputPlace::Thread {
+            channel,
+            root: root.clone(),
+        };
         // 欄に添えたファイル。下書きが、保存先の写しを指している。
         std::fs::write(store.path().join("draft-1~資料.pdf"), "x").unwrap();
         let file = crate::post_file::Copying::stored(store.path(), "draft-1~資料.pdf").unwrap();
-        app.attachments.insert(key.clone(), vec![attach::Attachment::File(file)]);
+        app.attachments
+            .insert(key.clone(), vec![attach::Attachment::File(file)]);
         app.thread_input = "送る文".to_owned();
         app.save_drafts();
         let items = app.attachments.remove(&key).unwrap();
@@ -732,10 +736,144 @@ fn 投稿の結果を待つ間の下書きには_送っている物も含め_断
         }
         app.show_input_effect(InputEffect::Sent(place));
         assert!(app.in_flight.is_empty());
-        let expected = if refused { "送る文\n次の文" } else { "次の文" };
+        let expected = if refused {
+            "送る文\n次の文"
+        } else {
+            "次の文"
+        };
         assert_eq!(app.thread_input, expected);
         assert_eq!(saved(&app, &root).as_deref(), Some(expected));
-        assert_eq!(app.attachments.get(&key).map_or(0, Vec::len), usize::from(refused));
+        assert_eq!(
+            app.attachments.get(&key).map_or(0, Vec::len),
+            usize::from(refused)
+        );
         assert_eq!(store.path().join("draft-1~資料.pdf").exists(), refused);
     }
+}
+
+const REVIEW: &str = "/mcp__github__pr_review 456";
+
+/// 接続を待つ文 [`REVIEW`] がある画面。
+fn waiting_app(dir: &Path) -> (TanacodeApp, ComposerKey) {
+    let mut app = ollama_app(dir);
+    app.select_agent(0);
+    connect_review_prompt(&mut app);
+    app.wait_for_mcp(REVIEW);
+    let key = ComposerKey::Agent(app.agent().key.clone());
+    (app, key)
+}
+
+/// 画面が欄の変更を伝える前に、接続の終わりと送り直しがコアで進んだ形。
+fn resend_first(app: &mut TanacodeApp) {
+    let mut shown = app.shown_at(2.0);
+    app.on_core(|core| {
+        core.apply_event(0, UiEvent::McpConnected, &mut shown);
+        core.resend_connected(&shown);
+    });
+}
+
+#[test]
+fn 接続を待つ文を予約したら_つながっても予約とは別に送らない() {
+    let dir = workspace();
+    let (mut app, _) = waiting_app(dir.path());
+    app.schedule_input(store::now_secs() + 600);
+    assert_eq!(app.core.scheduled.list(None).len(), 1);
+    app.finish_mcp_connect(0, 2.0);
+    assert!(!app.agent().busy && app.agent().inbox.is_empty());
+}
+
+#[test]
+fn 接続を待つ文を作業中にもう一度送ったら_つながっても受け箱に_2_件目を積まない() {
+    let dir = workspace();
+    let (mut app, _) = waiting_app(dir.path());
+    app.agent_mut().busy = true;
+    app.send(1.0);
+    assert_eq!(app.agent().inbox.len(), 1);
+    app.finish_mcp_connect(0, 2.0);
+    assert_eq!(app.agent().inbox.len(), 1);
+}
+
+#[test]
+fn 送信の結果を待つ間に次の文を書いたら_接続を待つのをやめて両方の文を残す() {
+    let (mut app, _dir) = {
+        let dir = workspace();
+        (ollama_app(dir.path()), dir)
+    };
+    app.select_agent(0);
+    app.agent_mut().mcp_connecting = true;
+    app.update_public();
+    app.shown_view_mut().input = REVIEW.to_owned();
+    app.send_input(1.0);
+    app.shown_view_mut().input = "次の文".to_owned();
+    app.show_effects();
+    assert!(app.agent().connect_wait.is_some());
+    connect_review_prompt(&mut app);
+    app.update_public();
+    app.finish_mcp_connect(0, 2.0);
+    assert!(!app.agent().busy && app.agent().inbox.is_empty());
+    assert_eq!(app.shown_view().input, format!("{REVIEW}\n次の文"));
+}
+
+#[test]
+fn 送り直しと同時に加えた物は_欄に残す() {
+    for rewritten in [false, true] {
+        let dir = workspace();
+        let (mut app, key) = waiting_app(dir.path());
+        app.attachments
+            .insert(key.clone(), vec![png("前.png").into()]);
+        app.add_pastes(&key, vec!["前".to_owned()]);
+        app.sync_waiting_prompt();
+        // ここから後は、コアに伝わる前の変更。
+        let added = png("後.png").into();
+        app.attachments.get_mut(&key).unwrap().push(added);
+        app.add_pastes(&key, vec!["後".to_owned()]);
+        let quote = PostQuote::whole("row".to_owned());
+        app.quotes.insert(key.clone(), quote.clone());
+        if rewritten {
+            app.shown_view_mut().input.push('7');
+        }
+        resend_first(&mut app);
+        assert!(app.agent().busy, "{}", app.last_error);
+        let left = if rewritten {
+            "/mcp__github__pr_review 4567"
+        } else {
+            ""
+        };
+        assert_eq!(app.shown_view().input, left);
+        assert_eq!(names(&app, &key), ["後.png"]);
+        assert_eq!(app.pastes[&key], ["後"]);
+        assert_eq!(app.quotes[&key], quote);
+    }
+}
+
+/// 小さな画像は保存先に写さないので、画像に変えずに送ると、ファイルが無くて断られる。
+#[test]
+fn 接続と同じ回に読み終えた画像も_画像として送り直す() {
+    let dir = workspace();
+    let (mut app, key) = waiting_app(dir.path());
+    let source = crate::post_file::Source::Bytes(png("絵.png").data);
+    let file = crate::post_file::Copying::start(None, "絵.png", source, || {}).unwrap();
+    app.attachments
+        .insert(key.clone(), vec![attach::Attachment::File(file.clone())]);
+    let started = std::time::Instant::now();
+    while file.state() != crate::post_file::State::Ready {
+        assert!(started.elapsed().as_secs() < 30, "読み終わらない");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    app.finish_mcp_connect(0, 2.0);
+    assert!(app.agent().busy, "{}", app.last_error);
+    assert!(app.shown_view().input.is_empty());
+    assert!(!app.attachments.contains_key(&key));
+}
+
+/// スマホへの公開は送り直しより前に済んでいるので、次の回をすぐ頼む。
+#[test]
+fn 送り直したら_すぐ次の回を頼む() {
+    let dir = workspace();
+    let (mut app, _) = waiting_app(dir.path());
+    let mut shown = app.shown_at(2.0);
+    app.core.take_wait();
+    app.core.apply_event(0, UiEvent::McpConnected, &mut shown);
+    app.core.resend_connected(&shown);
+    assert_eq!(app.core.take_wait(), Some(std::time::Duration::ZERO));
 }

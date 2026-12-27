@@ -325,6 +325,38 @@ impl TanacodeApp {
         self.inserted_text.remove(key);
     }
 
+    /// 入力欄（`key`）から、送った物 `sent` だけを外します。同時に書き換えた文と、加えた添付、チップ、引用は残します。
+    pub(super) fn remove_sent(&mut self, key: &ComposerKey, sent: &Written) {
+        let input = self.composer_text(key);
+        if *input == sent.body {
+            input.clear();
+            self.inserted_text.remove(key);
+        }
+        if let Some(list) = self.attachments.remove(key) {
+            let items: Vec<Attachment> = sent.items.iter().map(Attachment::settled).collect();
+            let (gone, kept): (Vec<_>, Vec<_>) = list
+                .into_iter()
+                .partition(|item| items.contains(&item.settled()));
+            forget(&self.ctx, &gone);
+            if !kept.is_empty() {
+                self.attachments.insert(key.clone(), kept);
+            }
+        }
+        if let Some(mut pastes) = self.pastes.remove(key) {
+            for paste in &sent.pastes {
+                if let Some(index) = pastes.iter().position(|kept| kept == paste) {
+                    pastes.remove(index);
+                }
+            }
+            if !pastes.is_empty() {
+                self.pastes.insert(key.clone(), pastes);
+            }
+        }
+        if self.quotes.get(key) == sent.quote.as_ref() {
+            self.quotes.remove(key);
+        }
+    }
+
     /// 裏の糸が終えた物を片付けます。依頼に中身を添えられる画像だった物は画像にし、読めなかった・写せなかった物は入力欄から
     /// 外して、わけを知らせます（あれば真を返す）。「保存」の結果も知らせます（フレームごと。どれも、裏の糸が終わったときに
     /// 描き直しを頼む）。
@@ -335,7 +367,7 @@ impl TanacodeApp {
             for item in list.iter_mut() {
                 if let Attachment::File(file) = item
                     && file.state() == State::Ready
-                    && let Some(image) = file.take_image()
+                    && let Some(image) = file.image()
                 {
                     *item = Attachment::Image(image);
                 }

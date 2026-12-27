@@ -86,10 +86,16 @@ pub(crate) enum InputCommand {
 pub(crate) enum InputEffect {
     /// 送信、投稿、予約を受け取り終えた。断った物は、先に [`InputEffect::Return`] で前に戻してある。
     Sent(InputPlace),
-    /// 欄に戻した文は、MCP の接続を待っている。欄を書き換えたら [`InputCommand::ChangeWaiting`] で伝える。
-    Waiting { agent: String },
-    /// 接続を待つのが終わった。`sent` なら、待っていた文を送った。
-    WaitEnded { agent: String, sent: bool },
+    /// 欄に戻した文 `written` は、MCP の接続を待っている。欄を書き換えたら [`InputCommand::ChangeWaiting`] で伝える。
+    Waiting {
+        agent: String,
+        written: Box<Written>,
+    },
+    /// 接続を待つのが終わった。`sent` は、送った物（送らなかったら `None`）。
+    WaitEnded {
+        agent: String,
+        sent: Option<Box<Written>>,
+    },
     /// 会話の書き出しのダイアログを開く。
     OpenExport { agent: String },
     /// 予約が変わったので、予約から作った文を捨てる。

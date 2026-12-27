@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// 入力欄に書いた物。画面が 1 つにまとめて渡します。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Written {
     /// 打った本文（貼り付けのチップの中身は入らない）。コマンドと `@サーバー:URI` は、これだけから読む。
     pub body: String,
@@ -97,6 +97,17 @@ impl Attachment {
                 file.info().map_or(0, |info| info.size),
                 file.state() == State::Ready,
             ),
+        }
+    }
+
+    /// ファイルとして読んだ物が、依頼に中身を添えられる画像だったなら画像にした物。断られて欄に戻ることもあるので、
+    /// 元の物からは取り出しません。
+    pub(crate) fn settled(&self) -> Self {
+        match self {
+            Self::File(file) if file.state() == State::Ready => {
+                file.image().map_or_else(|| self.clone(), Self::Image)
+            }
+            _ => self.clone(),
         }
     }
 
@@ -187,6 +198,8 @@ impl Core {
             self.refuse(self.l.t("send_archived"));
             return self.give_back(agent, written);
         };
+        // 前に送った文がまだ接続を待っていれば、この送信に置き換える。
+        self.agents[index].connect_wait = None;
         let command = |written: Written| Written {
             // コマンドは文だけを消し、チップなどは残す。
             body: String::new(),
@@ -199,9 +212,11 @@ impl Core {
             Sent::Refused => self.give_back(agent, written),
             Sent::Connecting => {
                 self.give_back(agent, written.clone());
-                self.agents[index].connect_wait = Some(Box::new(written));
+                let written = Box::new(written);
+                self.agents[index].connect_wait = Some(written.clone());
                 self.tell_input(InputEffect::Waiting {
                     agent: agent.to_owned(),
+                    written,
                 });
             }
             Sent::Builtin(builtin) => {
@@ -264,6 +279,8 @@ impl Core {
             self.refuse(self.l.t("send_archived"));
             return self.give_back(agent, written);
         };
+        // 同じ文が接続を待っていれば、予約とは別に送らないよう、待つのをやめる。
+        self.agents[index].connect_wait = None;
         let text = with_pastes(&written.body, &written.pastes);
         // 人が入力欄で打った文の `@サーバー:URI` も、入力欄から送るのと同じく拾い、予約に持たせる。
         let resources = self.typed_resource_mentions(index, &written.body);
@@ -327,7 +344,7 @@ impl Core {
             let Some(index) = self.agent_index(&agent) else {
                 continue;
             };
-            let mut sent = false;
+            let mut sent = None;
             // 待つ間にサーバーを止めていれば（オフライン・アーカイブ）、もう待っていない。
             if let Some(written) = self.agents[index].connect_wait.take() {
                 if shown.selected.as_ref() != Some(&agent) {
@@ -341,7 +358,9 @@ impl Core {
                     };
                     if let Some(hold) = hold {
                         self.settle_sent(index, hold);
-                        sent = true;
+                        sent = Some(written);
+                        // スマホへの公開は、この回ではもう済んでいる。
+                        self.wake_after(std::time::Duration::ZERO);
                     }
                 }
             }
@@ -380,6 +399,7 @@ impl Core {
             self.inform(self.l.t("attach_copying_wait"));
             return Sent::Refused;
         }
+        let items: Vec<Attachment> = items.iter().map(Attachment::settled).collect();
         let shown = crate::review::compose(&text, comments, &self.l.t("review_prompt"));
         let parts = written.split(&shown, comments);
         // `/コマンド` は送るときに中身へ置き換える（会話には打ったとおりに出す）。コマンドかは打った本文だけで見る
@@ -467,7 +487,7 @@ impl Core {
         // 打った文だけを見て、貼り付けのチップの中身は拾わない）。
         let mentioned_resources = self.typed_resource_mentions(current, body);
         let prompt = crate::review::compose(&model_text, comments, &self.l.t("review_prompt"));
-        let Some(mut outgoing) = self.outgoing(shown, prompt, items.clone()) else {
+        let Some(mut outgoing) = self.outgoing(shown, prompt, items) else {
             return Sent::Refused;
         };
         outgoing.parts = parts.clone();

@@ -477,6 +477,33 @@ struct WaitingPrompt {
     rest: u64,
 }
 
+impl WaitingPrompt {
+    fn of(written: &Written) -> Self {
+        let Written {
+            body,
+            inserted,
+            pastes,
+            items,
+            quote,
+        } = written;
+        Self {
+            body: body.clone(),
+            rest: rest_of(items, pastes, quote.as_ref(), inserted),
+        }
+    }
+}
+
+/// 入力欄にある、本文のほかの物の様子。
+fn rest_of(
+    items: &[attach::Attachment],
+    pastes: &[String],
+    quote: Option<&PostQuote>,
+    inserted: &InsertedText,
+) -> u64 {
+    let items: Vec<_> = items.iter().map(attach::Attachment::signature).collect();
+    hash_of((items, pastes, quote, format!("{inserted:?}")))
+}
+
 /// エージェントごとの、画面だけの状態。会話や作業の状態（`Agent`）とは別に、エージェントの ID で引きます。
 #[derive(Default)]
 struct AgentView {
@@ -5591,10 +5618,12 @@ impl TanacodeApp {
 
     /// 本文のほかに、入力欄（`key`）にある物の様子。
     fn rest_of_input(&self, key: &ComposerKey) -> u64 {
-        let items = self.attachments.get(key).into_iter().flatten();
-        let items: Vec<_> = items.map(attach::Attachment::signature).collect();
-        let inserted = format!("{:?}", self.inserted_in(key));
-        hash_of((items, self.pastes.get(key), self.quotes.get(key), inserted))
+        rest_of(
+            self.attachments.get(key).map_or(&[], Vec::as_slice),
+            self.pastes.get(key).map_or(&[], Vec::as_slice),
+            self.quotes.get(key),
+            &self.inserted_in(key),
+        )
     }
 
     /// MCP の接続を待つ文を、欄の今の中身に合わせます。文を書き換えていれば、もう別の依頼なので待つのをやめます。

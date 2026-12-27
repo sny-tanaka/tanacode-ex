@@ -11,7 +11,10 @@ use crate::{
     tools::ToolKind,
     workflow::{AgentRun, RunState},
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// タスクが動いている間、経過時間と出力を描き直す間隔。
 pub(crate) const TASK_TICK: std::time::Duration = std::time::Duration::from_secs(1);
@@ -189,7 +192,11 @@ fn from_job(job: &crate::background::JobView) -> Task {
 }
 
 /// 会話のツールの行（ワークフローと委任）をタスクにします。ほかのツールは `None`。
-fn from_tool(row: &ToolRow, workflows: &HashMap<String, WorkflowView>, now: f64) -> Option<Task> {
+fn from_tool(
+    row: &ToolRow,
+    workflows: &HashMap<String, Arc<WorkflowView>>,
+    now: f64,
+) -> Option<Task> {
     let kind = if row.kind == ToolKind::Delegate {
         TaskKind::Delegate
     } else if row.name == crate::workflow::RUN_TOOL {
@@ -248,15 +255,15 @@ fn from_tool(row: &ToolRow, workflows: &HashMap<String, WorkflowView>, now: f64)
 /// エージェントのタスクの一覧。動いているものを先に、それぞれ新しいものを上にします
 /// （会話のツール → 裏のコマンドの順に起きた順で並べ、裏返す）。終わったものは `MAX_FINISHED` まで。
 /// `jobs` は出力を最後の行だけにした写し（`Background::brief`）でよい。`stopping` は止めるを押した裏のコマンドの ID。
-pub(crate) fn collect(
-    items: &[ChatItem],
-    workflows: &HashMap<String, WorkflowView>,
+pub(crate) fn collect<'a>(
+    items: impl IntoIterator<Item = &'a ChatItem>,
+    workflows: &HashMap<String, Arc<WorkflowView>>,
     jobs: &[crate::background::JobView],
     stopping: &HashSet<String>,
     now: f64,
 ) -> Vec<Task> {
     let mut all: Vec<Task> = items
-        .iter()
+        .into_iter()
         .filter_map(|item| match item {
             ChatItem::Tools(rows) => Some(rows),
             _ => None,
@@ -329,7 +336,7 @@ impl Core {
     pub(crate) fn tasks_of(&self, index: usize, now: f64) -> Vec<Task> {
         let agent = &self.agents[index];
         collect(
-            &agent.items,
+            agent.items.iter(),
             &agent.workflows,
             &self.background.brief(&agent.key),
             &self.task_stopping,

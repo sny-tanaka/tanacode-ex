@@ -863,6 +863,16 @@ pub(super) fn changes_programs(name: &str, value: Option<&str>, exported: bool) 
 
 /// タスクやスクリプトの名前が反映や公開を指すか（`make deploy`・`npm run release` など）。
 pub(super) fn task_effect(name: &str) -> Option<Irreversible> {
+    task_basis(name).map(|(kind, _)| kind)
+}
+
+/// [`task_effect`] の根拠が `release` の語だけか。リリースビルドの意味もあるので、スクリプトでは名前だけで決めない。
+pub(super) fn only_release(name: &str) -> bool {
+    matches!(task_basis(name), Some((_, true)))
+}
+
+/// [`task_effect`] の答えと、根拠が `release` の語だけかどうか。
+fn task_basis(name: &str) -> Option<(Irreversible, bool)> {
     let words = crate::irreversible::words(name);
     let has = |list: &[&str]| words.iter().any(|word| list.contains(&word.as_str()));
     // `build-release`・`check-deploy` のような、作るか調べるだけの物。
@@ -871,19 +881,20 @@ pub(super) fn task_effect(name: &str) -> Option<Irreversible> {
     ]) {
         None
     } else if has(&["publish"]) {
-        Some(Publish)
+        Some((Publish, false))
     } else if has(&["deploy", "destroy", "rollout", "rollback", "ship"]) {
-        Some(Deploy)
+        Some((Deploy, false))
     } else if has(&[
         "build", "test", "tests", "assemble", "bundle", "start", "serve", "dev", "watch",
     ]) {
         None
-    } else if has(&["release"]) {
-        Some(Publish)
-    } else if has(&["production", "prod"]) {
-        Some(Deploy)
     } else {
-        None
+        let production = has(&["production", "prod"]);
+        if has(&["release"]) {
+            Some((Publish, !production))
+        } else {
+            production.then_some((Deploy, false))
+        }
     }
 }
 
@@ -903,6 +914,67 @@ pub(super) enum Effect {
     Human(Irreversible),
     /// 名前だけでは決まらない。
     Judge,
+}
+
+/// コマンドの名前と引数が、取り消せない操作の表に当たるか。名前は小文字で渡す。
+pub(super) fn irreversible_kind(name: &str, args: &[String]) -> Option<Irreversible> {
+    let words = Words::of(name, args);
+    // `kubectl rollout status` は様子を見るだけ。
+    let looks = name == "kubectl"
+        && (words.has(&["rollout", "status"]) || words.has(&["rollout", "history"]));
+    IRREVERSIBLE
+        .iter()
+        .find(|(program, sub, _)| *program == name && (sub.is_empty() || words.has(sub)))
+        .map(|(_, _, kind)| *kind)
+        .or_else(|| deletes_cloud(name, &words).then_some(Irreversible::DeleteData))
+        .or_else(|| {
+            // `docker buildx build --push`。
+            (["docker", "podman", "nerdctl", "buildah"].contains(&name)
+                && args
+                    .iter()
+                    .any(|arg| arg == "--push" || arg == "--push=true"))
+            .then_some(Irreversible::Publish)
+        })
+        .or_else(|| (name == "fastlane" && !harmless_lane(&words)).then_some(Irreversible::Deploy))
+        .or_else(|| (name == "aws" && sends_to_s3(&words)).then_some(Irreversible::SendFile))
+        .or_else(|| {
+            // 引数なしの `vercel` は反映する。
+            (name == "vercel"
+                && (words.sure().is_empty() || args.iter().any(|arg| arg == "--prod")))
+            .then_some(Irreversible::Deploy)
+        })
+        .filter(|_| !looks)
+}
+
+/// スクリプトのファイル名と引数の中で、公開や反映の根拠が `release` の語だけか。空白や記号のある引数は文かもしれず、
+/// 公開の道具（`goreleaser release` など）は名前で決まるので、どちらもあれば違うとする。
+pub(super) fn release_is_only_basis(name: &str, args: &[String]) -> bool {
+    // 公開の道具は語ごとに残りの引数を読むので、多すぎるときは調べずに違うとする（人に聞く）。
+    const MAX_ARGS: usize = 64;
+    if args.len() > MAX_ARGS {
+        return false;
+    }
+    let plain = |word: &str| {
+        word.chars()
+            .all(|c| c.is_alphanumeric() || "_-.:=/,@+~".contains(c))
+    };
+    let words: Vec<&str> = std::iter::once(name)
+        .chain(args.iter().map(String::as_str))
+        .collect();
+    let tool = words.iter().enumerate().any(|(at, word)| {
+        // 直接の実行と同じく、大文字と小文字を区別しない。
+        let lower = word.to_lowercase();
+        let base = lower.rsplit('/').next().unwrap_or_default();
+        let program = [".js", ".mjs", ".cjs"]
+            .iter()
+            .find_map(|extension| base.strip_suffix(extension))
+            .unwrap_or(base);
+        program == "cargo-release" || irreversible_kind(program, &args[at..]).is_some()
+    });
+    !tool
+        && words
+            .iter()
+            .all(|word| plain(word) && (task_effect(word).is_none() || only_release(word)))
 }
 
 /// `make`・`npm run` などのタスクの名前が、反映や公開を指すか。スクリプトのファイルの名前には使わない。

@@ -1587,7 +1587,8 @@ fn screenshots_table_links() {
             app.core.agents[coder].items = vec![ChatItem::Assistant {
                 label: "Claude Code".to_owned(),
                 text: text.to_owned(),
-            }];
+            }]
+            .into();
             app.core.agents[coder].stamp_items();
         } else {
             let author = Member::Agent(app.core.agents[coder].key.clone());
@@ -1635,7 +1636,8 @@ fn screenshots_table_border() {
             app.core.agents[coder].items = vec![ChatItem::Assistant {
                 label: "Claude Code".to_owned(),
                 text: text.clone(),
-            }];
+            }]
+            .into();
             app.core.agents[coder].stamp_items();
         } else {
             let author = Member::Agent(app.core.agents[coder].key.clone());
@@ -1783,7 +1785,7 @@ fn direct_quote_scene(app: &mut TanacodeApp, queued: bool) -> usize {
         label,
         text: "進めます。`src/tax.test.ts` に端数のテストを足しました。".to_owned(),
     });
-    agent.item_times = vec![t - 60; agent.items.len()];
+    *agent.item_times = vec![t - 60; agent.items.len()];
     let id = "e-source".to_owned();
     agent.item_marks.entry(source).or_default().id = Some(id.clone());
     agent.item_marks.entry(source + 1).or_default().quote = Some(id.clone());
@@ -1986,7 +1988,7 @@ fn permission_and_question(app: &mut TanacodeApp, _root: &std::path::Path) {
             option("そのまま", "小数のまま持つ"),
         ],
     };
-    agent.pending_question = Some(crate::core::PendingQuestion {
+    agent.pending_question = Some(Arc::new(crate::core::PendingQuestion {
         number: 1,
         note: None,
         request: question::Asked {
@@ -1995,7 +1997,7 @@ fn permission_and_question(app: &mut TanacodeApp, _root: &std::path::Path) {
         },
         origin: None,
         card: None,
-    });
+    }));
 }
 
 /// 画面を組み、`prepare` で開くものを決め、何フレームか描いてから `act` で押したり打ったりして撮ります。
@@ -2763,7 +2765,7 @@ fn screenshots() {
             ..Default::default()
         };
         dialog.connection = connection;
-        app.core.imports.mac = Some(dialog);
+        *app.core.imports.mac = Some(dialog);
     });
     // 取り込んだあとの会話。Claude Code の会話ログ（一時フォルダ）を読んで写した形で、依頼・考えの行・応答・ツールの行・
     // 画像を取り込めない知らせ・コマンドの補足の行が並ぶ。次の依頼で、同じ会話を --resume で続ける。
@@ -5517,8 +5519,9 @@ fn tasks_conversation(app: &mut TanacodeApp) {
     }
     app.handle_events(0.0);
     // 経過時間が出るよう、始めた時刻を前にずらす。
-    for item in &mut app.core.agents[coder].items {
-        if let ChatItem::Tools(rows) = item {
+    let agent = &mut app.core.agents[coder];
+    for at in 0..agent.items.len() {
+        if let ChatItem::Tools(rows) = &mut agent.items[at] {
             for row in rows
                 .iter_mut()
                 .filter(|row| row.state == ToolState::Running)

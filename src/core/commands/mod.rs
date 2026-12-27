@@ -13,11 +13,14 @@ mod undo;
 
 pub(crate) use channels::{ChannelsCommand, ChannelsEffect};
 pub(crate) use input::{
-    InputCommand, InputEffect, InputPlace, Returned, ReturnedFiles, ReturnedInput,
+    CLICK_SHIELD_SECS, InputCommand, InputEffect, InputPlace, Returned, ReturnedFiles,
+    ReturnedInput,
 };
 pub(crate) use lists::{ListsCommand, ListsEffect};
 pub(crate) use quit::QuitCommand;
-pub(crate) use settings::{SettingsCommand, SettingsEffect};
+pub(crate) use settings::{
+    ConnectionDraft, NewMember, SaveRefusal, Secret, SettingChange, SettingsCommand, SettingsEffect,
+};
 pub(crate) use talk::{TalkCommand, TalkEffect};
 pub(crate) use undo::{UndoAction, UndoCommand};
 
@@ -34,10 +37,6 @@ pub(crate) enum Command {
     /// チャンネルとスレッド。
     Channels(ChannelsCommand),
     /// 会話を読む側。
-    #[allow(
-        dead_code,
-        reason = "段階 5 の C1 が最初の操作を加えたら、この行を外す"
-    )]
     Talk(TalkCommand),
     /// 入力欄から送る側。
     Input(InputCommand),

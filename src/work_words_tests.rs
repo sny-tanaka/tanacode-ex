@@ -3,6 +3,7 @@
 
 use super::thread_work_tests::app;
 use super::*;
+use crate::judge::Task;
 
 /// `from`（`None` なら人）が `text` を投稿する。返すのは投稿の ID。
 fn post(app: &mut TanacodeApp, from: Option<usize>, text: &str) -> String {
@@ -118,7 +119,7 @@ fn permission(answer: PermissionAnswer) -> Answered {
         card: None,
         skill_call: None,
     };
-    Answered::Permission(Box::new(pending), answer)
+    Answered::Permission(Arc::new(pending), answer)
 }
 
 /// 答えを届けて始める（順番待ちとして保存し、読み戻した形で）。

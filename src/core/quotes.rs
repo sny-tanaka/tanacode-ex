@@ -14,6 +14,7 @@ use crate::{
     store::{self, EntryMarks},
     tools::truncate_chars,
 };
+use std::sync::Arc;
 
 /// 引用した投稿の、出す中身。
 pub(crate) struct QuoteView {
@@ -106,7 +107,7 @@ pub(crate) fn for_phone(
 /// 会話の行と、その印と時刻。
 #[derive(Clone, Copy)]
 pub(crate) struct Rows<'a> {
-    pub items: &'a [ChatItem],
+    pub items: &'a [Arc<ChatItem>],
     pub marks: &'a EntryMarks,
     pub times: &'a [u64],
 }
@@ -121,7 +122,7 @@ impl Rows<'_> {
         now: u64,
     ) -> QuoteView {
         let found = place(self.marks, id)
-            .and_then(|at| Some((at, self.items.get(at)?)))
+            .and_then(|at| Some((at, &**self.items.get(at)?)))
             .and_then(|(at, item)| Some((at, item, quotable(item)?)));
         let Some((at, item, text)) = found else {
             return QuoteView {
@@ -166,9 +167,9 @@ impl Agent {
         };
         let counted = shown.filter(|(_, item)| !uncounted(item)).take(count);
         for (at, _) in counted.filter(|(_, item)| quotable(item).is_some()) {
-            let mark = self.item_marks.entry(at).or_default();
-            if row_name(mark).is_none() {
-                mark.candidate = Some(store::new_id());
+            // スマホへの公開のたびに通るので、名前の無い行があるときだけ書き換える。
+            if self.item_marks.get(&at).and_then(row_name).is_none() {
+                self.item_marks.entry(at).or_default().candidate = Some(store::new_id());
             }
         }
     }
@@ -184,7 +185,7 @@ impl Agent {
 
     pub(crate) fn rows(&self) -> Rows<'_> {
         Rows {
-            items: &self.items,
+            items: self.items.rows(),
             marks: &self.item_marks,
             times: &self.item_times,
         }

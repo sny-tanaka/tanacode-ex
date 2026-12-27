@@ -1,48 +1,4 @@
 app.rs cancel_agent 1 共有
-app.rs cancel_queued 6
-app.rs clear_sent 3
-app.rs command_suggestions 4
-app.rs composer 12
 app.rs deliver 1 共有
-app.rs draft_channel 1 共有
-app.rs file_suggestions 3
-app.rs focus_shown_composer 2 共有
-app.rs forget_empty_inputs 2
-app.rs insert_into_input 3 共有
-app.rs mark_run_quote 1
-app.rs mcp_connected 4 共有
-app.rs notify_lost 1 共有
-app.rs open_request 1
-app.rs output_style_command 4
-app.rs queue_list 6
-app.rs refresh_mcp_lists_if_stale 2
 app.rs refresh_schedule_cache 1 共有
-app.rs release_typed 1
-app.rs resend_unsure 1
-app.rs resume_interrupted 1
-app.rs resume_offer_banner 1
-app.rs save_drafts 2 共有
-app.rs schedule_input 8
-app.rs scheduled_list 8
-app.rs select_workspace 1 共有
-app.rs send 7
-app.rs send_prompt 4 共有
-app.rs show_attached 1
-app.rs start_mcp_connect 1
-app.rs start_run 1
-app.rs stop_from_composer 1
-app.rs submit 22
-app.rs sync_drafts_at 1 共有
-app.rs typed_resource_mentions 1
-app.rs usage_resume_times 1 共有
-attach.rs open_stored 1
 attach.rs place_attachments 1 共有
-attach.rs settle_attachments 1 共有
-attach.rs start_copy 1
-entry_quote.rs restore_entry_quote 1 共有
-picker.rs apply_picked 7
-picker.rs attach_picked 1
-picker.rs fill_field 1
-picker.rs open_picker 4
-picker.rs present_agent 2
-picker.rs present_channel 2

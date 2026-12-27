@@ -1,6 +1,7 @@
 use super::*;
 use crate::core::{
     CLAUDE_JSON, FolderCheck, MAX_CONCURRENT_LISTS, ProblemKey, find_offer, outcome_text,
+    plugin_sections,
 };
 use crate::plugin_cli::{self, Action, Failure, LspOffer, RecommendationOff};
 use serde_json::json;
@@ -858,4 +859,25 @@ async fn おすすめは本体が_path_にある物だけで_claude_json_の決�
         found.map(|offer| offer.id),
         Some("acme-rust@acme".to_owned())
     );
+}
+
+#[test]
+fn 一覧を読んでいる間は_届くまで公開した結果を作り直さない() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_in(dir.path());
+    let mut folder = FolderCheck::default();
+    let (answer, receiver) = tokio::sync::oneshot::channel();
+    let task = app.core.rt.spawn(std::future::pending::<()>());
+    folder.pending = Some((task.abort_handle(), std::sync::Mutex::new(receiver)));
+    let workspace = dir.path().join("reading");
+    app.core.plugins.folders.insert(workspace.clone(), folder);
+    let before = app.core.plugins.folders.revision();
+    app.core.poll_plugin_jobs();
+    assert_eq!(app.core.plugins.folders.revision(), before);
+    answer.send(Err(CliError::Missing)).unwrap();
+    app.core.poll_plugin_jobs();
+    assert_ne!(app.core.plugins.folders.revision(), before);
+    let read = &app.core.plugins.folders[&workspace];
+    assert!(matches!(read.listing, Some(Err(CliError::Missing))));
+    assert!(read.pending.is_none());
 }

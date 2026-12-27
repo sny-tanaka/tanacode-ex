@@ -202,7 +202,7 @@ fn sample_for_replies() -> Sample {
     sample.names.push((post, "post-secret".to_owned()));
     // 引用には発言の時刻が出るので、決まった時刻にする。
     for agent in &mut sample.app.core.agents {
-        agent.item_times = vec![BASE; agent.items.len()];
+        *agent.item_times = vec![BASE; agent.items.len()];
     }
     let channel = sample.app.core.channels[1].id.clone();
     let added = sample.app.core.scheduled.add_post_quoting(

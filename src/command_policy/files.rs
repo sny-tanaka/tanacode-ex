@@ -58,11 +58,16 @@ impl Checker<'_> {
             .parent()
             .is_some_and(|parent| parent.to_string_lossy().contains(WILDCARDS));
         let enters = role != Role::Delete || inner || path.to_string_lossy().ends_with('/');
-        if enters && role != Role::Meta {
+        // フォルダを解くのはファイルを読むので、比べるリンクがあるときだけにする。
+        if enters && role != Role::Meta && !self.suspects.is_empty() {
             let folder = self.resolved(&folder);
             if self.suspects.iter().any(|link| link.starts_with(&folder)) {
                 self.ask_judge(CommandRisk::OutsidePathArgument);
             }
+        }
+        // 当たる物を探すのはファイルを読むので時間がかかる。上限の後は探さない。
+        if self.is_over() {
+            return self.unreadable();
         }
         match self.around.matches(path) {
             Some(found) => {
@@ -78,7 +83,9 @@ impl Checker<'_> {
     /// `everything` はフォルダの中の全部（`*`）を指すか。
     fn place(&mut self, path: &Path, role: Role, everything: bool) {
         self.paths += 1;
-        self.changes |= matches!(role, Role::Write | Role::Make | Role::Delete)
+        // 場所を調べるのはファイルを読むので、決まっていないときだけ調べる。
+        self.changes |= !self.changes
+            && matches!(role, Role::Write | Role::Make | Role::Delete)
             && !matches!(self.around.spot(path), Some(Spot::Device));
         if self.is_over() {
             return self.unreadable();
@@ -153,6 +160,10 @@ impl Checker<'_> {
 
     /// リンクが来たかもしれない場所を覚える。
     fn suspect(&mut self, state: &State, target: &str, sources: &[String]) {
+        // 上限の後は、覚えても使う所が無い。
+        if self.is_over() {
+            return self.unreadable();
+        }
         let Some(cwds) = &state.cwds else {
             return self.unreadable();
         };
@@ -575,6 +586,9 @@ impl Checker<'_> {
     /// `source` が今いるフォルダか、その上のフォルダか。
     fn holds_cwd(&self, state: &State, source: &str) -> bool {
         state.cwds.iter().flatten().any(|cwd| {
+            if self.is_over() {
+                return true;
+            }
             let Some(path) = self.around.absolute(cwd, source) else {
                 return true;
             };
@@ -627,13 +641,15 @@ impl Checker<'_> {
     /// 移すか写す物がリンクか、中にリンクを含むか。
     fn brings_links(&self, state: &State, source: &str) -> bool {
         state.cwds.iter().flatten().any(|cwd| {
+            if self.is_over() {
+                return true;
+            }
             let Some(path) = self.around.absolute(cwd, source) else {
                 return true;
             };
             // 前の部分で作ったリンクか、それを含むフォルダ。
             let inside = self.resolved(&path);
-            if self.is_over()
-                || self.under_suspect(&path, false)
+            if self.under_suspect(&path, false)
                 || self.suspects.iter().any(|link| link.starts_with(&inside))
             {
                 return true;
@@ -650,6 +666,9 @@ impl Checker<'_> {
 
     /// この文の中で書いたファイルを写すか移したら、写した先も同じ中身とする。
     fn copy_written(&mut self, state: &State, sources: &[String], target: &str) {
+        if self.written.is_empty() {
+            return;
+        }
         for source in sources {
             let text = state.cwds.iter().flatten().find_map(|cwd| {
                 let path = self.around.absolute(cwd, source)?;

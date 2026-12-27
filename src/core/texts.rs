@@ -1,6 +1,6 @@
 //! エージェントに渡す文。投稿、引用、名前を、今の内容から作ります。
 
-use super::{ChatItem, Core, ToolState};
+use super::{ChatItem, ChatItems, Core, ToolState};
 use crate::{
     channel::{Channel, Member, Post},
     elicitation,
@@ -290,16 +290,7 @@ impl Core {
 
     /// コマンドの候補に添える説明。
     pub(crate) fn command_detail(&self, command: &crate::commands::Command) -> String {
-        use crate::commands::{Builtin, Source};
-        match &command.source {
-            Source::Builtin(Builtin::Compact) => self.l.t("command_compact"),
-            Source::Builtin(Builtin::Export) => self.l.t("command_export"),
-            Source::Builtin(Builtin::OutputStyle) => self.l.t("command_output_style"),
-            Source::Builtin(Builtin::ReloadPlugins) => self.l.t("command_reload_plugins"),
-            // MCP の prompt は、どのサーバーの物かと引数（必須は <名前>、ほかは [名前]）を出す。
-            Source::McpPrompt(prompt) => mcp_prompt_detail(prompt, &self.l),
-            _ => command.description.clone(),
-        }
+        command_detail(&self.l, command)
     }
 
     /// 書き手・担当の ID を、画面に出す名前にします。
@@ -530,14 +521,14 @@ pub(crate) fn utc_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
 }
 
 /// いちばん新しいメンションのあとの返事の文と、作った画像（画像の生成の行に出した保存先から読む）。
-pub(crate) fn last_reply(items: &[ChatItem]) -> (String, Vec<crate::attachment::Image>) {
+pub(crate) fn last_reply(items: &ChatItems) -> (String, Vec<crate::attachment::Image>) {
     let start = items
         .iter()
         .rposition(|item| matches!(item, ChatItem::Mention { .. }))
         .map_or(0, |at| at + 1);
     let mut texts = Vec::new();
     let mut images = Vec::new();
-    for item in &items[start..] {
+    for item in items.iter().skip(start) {
         match item {
             ChatItem::Assistant { text, .. } if !text.trim().is_empty() => {
                 texts.push(text.trim().to_owned());
@@ -631,6 +622,20 @@ pub(crate) fn work_end_words(
             };
             (text, Some(post_clock(at, now)))
         }
+    }
+}
+
+/// コマンドの候補に添える説明。
+pub(crate) fn command_detail(l: &L10n, command: &crate::commands::Command) -> String {
+    use crate::commands::{Builtin, Source};
+    match &command.source {
+        Source::Builtin(Builtin::Compact) => l.t("command_compact"),
+        Source::Builtin(Builtin::Export) => l.t("command_export"),
+        Source::Builtin(Builtin::OutputStyle) => l.t("command_output_style"),
+        Source::Builtin(Builtin::ReloadPlugins) => l.t("command_reload_plugins"),
+        // MCP の prompt は、どのサーバーの物かと引数（必須は <名前>、ほかは [名前]）を出す。
+        Source::McpPrompt(prompt) => mcp_prompt_detail(prompt, l),
+        _ => command.description.clone(),
     }
 }
 

@@ -53,9 +53,9 @@ mod window;
 mod worktrees;
 
 pub(crate) use agent::{
-    Agent, Answered, ArchivedAgent, Asked, CardPost, CardRef, ChatItem, LOADED_AT, MentionNotice,
-    NoticeTarget, PendingElicitation, PendingPermission, PendingQuestion, QueueEnd, SecretCard,
-    Stall, ToolRow, ToolState, TurnKind, WaitingSkill, WorkflowView, chat_item, entry,
+    Agent, Answered, ArchivedAgent, Asked, CardPost, CardRef, ChatItem, ChatItems, LOADED_AT,
+    MentionNotice, NoticeTarget, PendingElicitation, PendingPermission, PendingQuestion, QueueEnd,
+    SecretCard, Stall, ToolRow, ToolState, TurnKind, WaitingSkill, WorkflowView, chat_item, entry,
     master_note_text, remote_note, short_tokens, started_in_thread, with_master_note,
 };
 pub(crate) use agent_tools::AgentAttached;
@@ -64,17 +64,18 @@ pub(crate) use agent_tools::PostSources;
 pub(crate) use answers::CardReply;
 #[cfg(test)]
 pub(crate) use answers::declines;
-pub(crate) use archive::{ArchiveKind, Archived};
+pub(crate) use archive::{ArchiveKind, Archived, retention_label, retention_lines};
 #[cfg(test)]
 pub(crate) use archive::{PruneWait, gate_allows_delete};
 pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
 pub(crate) use attached::{card_line, info_line, shown_in};
-pub(crate) use channels::ChannelDraft;
+pub(crate) use channels::{ChannelDraft, check_channel_draft, next_channel_name};
 pub(crate) use clock::{Clock, SYNC_TICK};
 pub(crate) use commands::{
-    ChannelsCommand, ChannelsEffect, Command, InputCommand, InputEffect, InputPlace, ListsCommand,
-    ListsEffect, QuitCommand, Returned, ReturnedFiles, ReturnedInput, SettingsCommand,
-    SettingsEffect, TalkEffect, UndoAction, UndoCommand,
+    CLICK_SHIELD_SECS, ChannelsCommand, ChannelsEffect, Command, ConnectionDraft, InputCommand,
+    InputEffect, InputPlace, ListsCommand, ListsEffect, NewMember, QuitCommand, Returned,
+    ReturnedFiles, ReturnedInput, SaveRefusal, Secret, SettingChange, SettingsCommand,
+    SettingsEffect, TalkCommand, TalkEffect, UndoAction, UndoCommand,
 };
 #[cfg(test)]
 pub(crate) use config::RestartReply;
@@ -84,7 +85,8 @@ pub(crate) use conversations::{
     READ_RETRY_FIRST, READ_RETRY_MAX, RELEASE_CONVERSATION_AFTER, read_retry_wait,
 };
 pub(crate) use definitions::{
-    InviteChoice, PersonaImport, agent_settings, template_avatar, template_base_name,
+    InviteChoice, PersonaImport, agent_settings, blank_template, import_persona, persona_imports,
+    template_avatar, template_base_name, template_name_taken,
 };
 #[cfg(test)]
 pub(crate) use delivery::{
@@ -96,7 +98,8 @@ pub(crate) use events::answers_without_conversation;
 pub(crate) use exports::ExportDialog;
 pub(crate) use imports::{PhoneImport, import_folder};
 pub(crate) use members::{
-    ArchiveCause, Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,
+    ArchiveCause, Invited, MasterSwapBlock, NamedAgent, RestoreRefusal, later_failure, name_taken,
+    settings_workspace,
 };
 pub(crate) use notices::NOTICE_TEXT_CHARS;
 pub(crate) use phone::{PhonePermission, card_id};
@@ -109,8 +112,8 @@ pub(crate) use plugins::{
     CLAUDE_JSON, FolderCheck, MAX_CONCURRENT_LISTS, ProblemKey, find_offer, outcome_text,
 };
 pub(crate) use plugins::{
-    CliError, PendingCommand, ProblemLevel, RecommendAction, SectionPlace, failure_text,
-    plugin_sections, short_folder_name,
+    CliError, PendingCommand, PluginFolder, ProblemLevel, RecommendAction, Section, SectionPlace,
+    failure_text, plugin_sections, plugin_sections_of, short_folder_name,
 };
 pub(crate) use posts::{
     AddedPost, PostChangeError, PostImages, PrefixEdit, ThreadSummary, WorkEndRow,
@@ -120,27 +123,29 @@ pub(crate) use publish::{
 };
 #[cfg(test)]
 pub(crate) use publish::{PREVIEWS_MADE, post_in_history};
-pub(crate) use queue::wait_icon;
+pub(crate) use queue::{QueueHead, ThreadNote, wait_icon};
 #[cfg(test)]
 pub(crate) use quit::CLEANUP_EXIT_WAIT;
 pub(crate) use quit::{QuitAnswer, Unsaved};
 pub(crate) use quotes::{People, QuoteView, Rows, for_phone, row_name};
 #[cfg(test)]
 pub(crate) use resumes::usage_limit_notice;
-pub(crate) use schedule::ScheduleChange;
-pub(crate) use sending::{Attachment, Called, Hold, Outgoing, Placed, QUEUE_HEAD};
+pub(crate) use schedule::{ScheduleChange, usage_resume_times};
+pub(crate) use sending::{
+    Attachment, Called, Placed, QUEUE_HEAD, Written, persona_tools, with_pastes,
+};
 pub(crate) use settings::StampDraft;
-pub(crate) use start::{MAX_TITLE_CHARS, find_persona};
+pub(crate) use start::MAX_TITLE_CHARS;
 #[cfg(test)]
 pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};
 pub(crate) use step::Stepped;
 #[cfg(test)]
 pub(crate) use texts::utc_parts;
 pub(crate) use texts::{
-    MAX_QUOTE_CHARS, aside_title, closed_quote, elicitation_problem, failure_reason, first_line,
-    inline_images, is_aside_like, last_reply, local_parts, localized_text, permission_plain,
-    permission_summary, permission_title_key, place, post_clock, quotable, sent_files_notice,
-    work_end_words,
+    MAX_QUOTE_CHARS, aside_title, closed_quote, command_detail, elicitation_problem,
+    failure_reason, first_line, inline_images, is_aside_like, last_reply, local_parts,
+    localized_text, permission_plain, permission_summary, permission_title_key, place, post_clock,
+    quotable, sent_files_notice, work_end_words,
 };
 pub(crate) use timers::background_news_text;
 #[cfg(test)]
@@ -334,7 +339,7 @@ pub(crate) struct Core {
     /// 出し、始められたらそのエージェントの組を外します（`note_start_refused`）。
     pub schedule_refused: HashSet<(String, &'static str)>,
     /// 画面に出す予約（保存先を書き換えた回数と、全員の分）。毎フレーム読まないよう取っておきます。
-    pub schedule_cache: (u64, Vec<Message>),
+    pub schedule_cache: (u64, Arc<Vec<Message>>),
     /// 画面に出す予約した投稿（保存先を書き換えた回数と、全チャンネルの分）。
     pub schedule_post_cache: (u64, Vec<ScheduledPost>),
     /// エージェントが自分で予約した起こしの、予約したときのきっかけの投稿（予約の ID ごと）。
@@ -435,6 +440,8 @@ pub(crate) struct Core {
     /// 最後に会話が必要だった（開いていた・動いていた）時刻（エージェントの `id` ごと）。読んだばかりの会話は無く、次の
     /// 見回りから数え始める（`release_conversations`）。毎回書くので、`Agent` には入れない（全員を比べ直すことになる）。
     pub conversations_needed: HashMap<u64, f64>,
+    /// 画面に出している会話（エージェントの ID）。会話の行は、この分だけを画面に公開する。
+    pub shown_talks: Vec<String>,
     /// DB から読めなかった会話（エージェントの鍵と、わけ）。見回り（`release_conversations`）とスマホの写しは読み直さず、
     /// スマホには読めなかったことを返す。開き直す（`select_agent`）と読み直す。
     pub failed_reads: HashMap<String, String>,
@@ -445,6 +452,12 @@ pub(crate) struct Core {
     pub queue_ends: VecDeque<(String, QueueEnd)>,
     /// 前に閉じたとき残っていたメンションを、まだ始めていない（起動して最初の一回で始めます）。
     pub resume_inbox: bool,
+    /// MCP の接続が終わり、待っていた文をまだ送り直していないエージェントの ID。
+    pub mcp_connected: Vec<String>,
+    /// 最後に保存した下書きが指している画像のファイルの名前（次に保存するとき、指さなくなった物だけを消す）。
+    pub draft_images: HashSet<String>,
+    /// 入力欄に戻した画像の、保存先に残っている写しの名前。画像も下書きに書けたら消す。
+    pub returned_images: Vec<String>,
     /// 以前のバージョンのプランモードの、答えを待っていた計画のカードを閉じたエージェント（保存用 ID）。次の依頼に 1 回だけ、
     /// プランモードが無くなったことを添えます（`with_plan_mode_note`）。
     pub plan_mode_notes: HashSet<String>,
@@ -520,15 +533,15 @@ pub(crate) struct Core {
     /// どのエージェントの物でもない出来事（モデルの一覧、CLI の状態など）の送り口と受け口。
     pub tx: crate::runtime::UiSender,
     pub rx: Receiver<crate::runtime::UiEvent>,
-    pub cli_status: HashMap<String, crate::provider::CliStatus>,
+    pub cli_status: Kept<HashMap<String, crate::provider::CliStatus>>,
     /// Claude Code CLI のバージョンの覚えと確かめ直し（バージョンの印の正本。接続を読み直している間も以前のバージョンを残す）。
     pub claude_version: crate::claude_version::Watch,
     /// 接続ごと（接続の ID）のモデルの一覧と、読めなかった訳。
-    pub models_by_connection: HashMap<String, Result<Vec<String>, String>>,
+    pub models_by_connection: Kept<HashMap<String, Result<Vec<String>, String>>>,
     /// 一覧を読みに行っている接続（同じ接続を重ねて読みに行かない）。
-    pub models_pending: HashSet<String>,
+    pub models_pending: Kept<HashSet<String>>,
     /// 起動コマンドのある接続のうち、サーバーが止まっていてモデルの一覧をまだ読んでいない物（失敗とは違う色で出す）。
-    pub servers_asleep: HashSet<String>,
+    pub servers_asleep: Kept<HashSet<String>>,
     /// 接続ごとの、最後に読めたモデルの一覧（起動コマンドのある接続のサーバーが止まっている間に使う。別のサーバーに変えたら
     /// 捨てる）。
     pub models_known: HashMap<String, Vec<String>>,
@@ -572,7 +585,7 @@ impl Core {
             browsers,
             background,
         } = stored;
-        let (tx, rx) = crate::wake::channel();
+        let (tx, rx) = crate::wake::core_channel();
         let remote_app = crate::remote_app::AppSide::new(terminals.clone(), browsers.clone());
         if let Some(dir) = data_dir.as_deref() {
             remote_app.stall().save_to(crate::stall::path_in(dir));
@@ -607,7 +620,7 @@ impl Core {
             scheduled,
             schedule_checked: 0,
             schedule_refused: HashSet::new(),
-            schedule_cache: (u64::MAX, Vec::new()),
+            schedule_cache: (u64::MAX, Arc::default()),
             schedule_post_cache: (u64::MAX, Vec::new()),
             wakeup_origins: HashMap::new(),
             wakeup_revision: u64::MAX,
@@ -657,10 +670,14 @@ impl Core {
             archived_agents: Kept::new(archived_agents),
             works: Default::default(),
             conversations_needed: HashMap::new(),
+            shown_talks: Vec::new(),
             failed_reads: HashMap::new(),
             stalled_inboxes: HashMap::new(),
             queue_ends: VecDeque::new(),
             resume_inbox: true,
+            mcp_connected: Vec::new(),
+            draft_images: HashSet::new(),
+            returned_images: Vec::new(),
             plan_mode_notes: HashSet::new(),
             notices: Vec::new(),
             attention: false,
@@ -696,11 +713,11 @@ impl Core {
             outside_temp_dirs: crate::outside_reads::temp_dirs(),
             tx,
             rx,
-            cli_status: HashMap::new(),
+            cli_status: Kept::default(),
             claude_version: Default::default(),
-            models_by_connection: HashMap::new(),
-            models_pending: HashSet::new(),
-            servers_asleep: HashSet::new(),
+            models_by_connection: Kept::default(),
+            models_pending: Kept::default(),
+            servers_asleep: Kept::default(),
             models_known: HashMap::new(),
             updater: None,
             update_relaunch: false,

@@ -161,6 +161,9 @@ impl Core {
         match self.restore_channel(id) {
             Ok(()) => json!({ "state": "done" }),
             Err(RestoreRefusal::Deleting) => self.refused("", "archive_restore_deleting"),
+            Err(RestoreRefusal::MasterCleaning(reason)) => {
+                json!({ "state": "refused", "field": "", "reason": reason })
+            }
             Err(RestoreRefusal::Unavailable) => json!({ "state": "gone" }),
         }
     }

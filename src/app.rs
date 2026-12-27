@@ -3324,6 +3324,10 @@ impl TanacodeApp {
                 self.notify_warning(self.public.l.t("archive_restore_deleting"));
                 false
             }
+            Err(RestoreRefusal::MasterCleaning(reason)) => {
+                self.notify_warning(reason);
+                false
+            }
             Err(RestoreRefusal::Unavailable) => false,
         }
     }

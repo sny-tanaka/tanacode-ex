@@ -26,10 +26,12 @@ pub(crate) struct Invited {
 }
 
 /// アーカイブしたチャンネルを戻せなかったわけ。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RestoreRefusal {
     /// 古いアーカイブとして裏で消している最中（終わるまで待つ）。
     Deleting,
+    /// チャンネルマスターの worktree を削除している最中（終わるまで待つ）。知らせる文を持つ。
+    MasterCleaning(String),
     /// もう無いか、もう開いている。
     Unavailable,
 }
@@ -874,6 +876,14 @@ impl Core {
         };
         if self.channels.iter().any(|open| open.id == channel.id) {
             return Err(RestoreRefusal::Unavailable);
+        }
+        // マスターを戻せないまま開くと新しいマスターを作ってしまうので、削除が終わるまでチャンネルを戻さない。
+        if self.cleaning_worktrees.contains(&channel.master) {
+            let name = self.agent_name(&channel.master);
+            let text = self.l.t("worktree_cleaning_restore_channel");
+            return Err(RestoreRefusal::MasterCleaning(
+                text.replace("{name}", &name),
+            ));
         }
         let base = channel.name.clone();
         channel.name = (1..)

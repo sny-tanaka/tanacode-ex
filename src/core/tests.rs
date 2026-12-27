@@ -124,6 +124,8 @@ fn uses_screen_library(code: &str) -> bool {
         .any(|name| code.contains(name))
 }
 
+use crate::core::members::RestoreRefusal;
+
 #[test]
 fn コアと_コアが直接使うモジュールは_画面のライブラリを使わない() {
     let core = sources("core");
@@ -1254,6 +1256,155 @@ fn チャンネルごとアーカイブしても_worktree_を消し_戻せば消
 }
 
 #[test]
+fn ターミナルのタブが使っている_worktree_はタブを閉じてから消す() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut core, _) = core_with_agent(dir.path());
+    let (index, path) = invite_with_worktree(&mut core, repo.path());
+    let channel = core.channels[0].id.clone();
+    let tab = core.terminals.open(&channel, &path, 24, 80).unwrap();
+    assert!(core.archive_agent(index, &mut Shown::default()));
+    tick_at(&mut core, 0.0);
+    tick_at(&mut core, 31.0);
+    assert!(core.cleaning_worktrees.is_empty() && path.exists());
+    core.terminals.close(&tab);
+    tick_at(&mut core, 33.0);
+    finish_cleanup(&mut core);
+    assert!(!path.exists());
+}
+
+#[test]
+fn チャンネルのアーカイブでは_1_つずつ消し_閉じたチャンネルのタブが使う物は残して知らせる() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut core, _) = core_with_agent(dir.path());
+    let (first, first_path) = invite_with_worktree(&mut core, repo.path());
+    let invited = core.try_invite_new_agent(0, None, Some("second".to_owned()));
+    let second = invited.unwrap_or_else(|reason| panic!("{reason}")).index;
+    let invited = core.try_invite_new_agent(0, None, Some("used".to_owned()));
+    let used = invited.unwrap_or_else(|reason| panic!("{reason}")).index;
+    crate::test_wait::until("worktree の用意", || {
+        core.finish_worktree_prepares();
+        core.preparing_worktrees.is_empty()
+    });
+    let second_path = core.agents[second].workspace.clone().unwrap();
+    let used_path = core.agents[used].workspace.clone().unwrap();
+    assert_ne!(first_path, second_path);
+    let name = core.agents[used].name.clone();
+    assert_ne!(core.agents[first].name, name);
+    let channel = core.channels[0].id.clone();
+    let tab = core.terminals.open(&channel, &used_path, 24, 80).unwrap();
+    assert!(core.archive_channel(0, &mut Shown::default()));
+    tick_at(&mut core, 0.0);
+    core.take_effects();
+    tick_at(&mut core, 31.0);
+    // 残す知らせは、ほかの 2 つが終わるまで出さない。
+    assert_eq!(core.cleaning_worktrees.len(), 1);
+    let kept = |effects: &[Effect]| {
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Info(text) if text.contains(&name)))
+            .count()
+    };
+    assert_eq!(kept(&core.take_effects()), 0);
+    finish_cleanup(&mut core);
+    tick_at(&mut core, 33.0);
+    assert_eq!(core.cleaning_worktrees.len(), 1);
+    finish_cleanup(&mut core);
+    assert!(!first_path.exists() && !second_path.exists() && used_path.exists());
+    assert_eq!(kept(&core.take_effects()), 1);
+    core.terminals.close(&tab);
+}
+
+#[test]
+fn マスターの_worktree_を消している間は_チャンネルを戻さない() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_with_agent(dir.path());
+    let channel = core.channels[0].id.clone();
+    let master = core.channels[0].master.clone();
+    assert!(core.archive_channel(0, &mut Shown::default()));
+    core.cleaning_worktrees.insert(master.clone());
+    let refused = core.restore_channel(&channel);
+    assert!(matches!(refused, Err(RestoreRefusal::MasterCleaning(_))));
+    assert!(core.channels.is_empty());
+    core.cleaning_worktrees.clear();
+    assert!(core.restore_channel(&channel).is_ok());
+    assert_eq!(core.channels[0].master, master);
+}
+
+#[test]
+fn チャンネルの_worktree_を消せなければ_名前を付けて_1_回だけ知らせる() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut core, _) = core_with_agent(dir.path());
+    let (first, first_path) = invite_with_worktree(&mut core, repo.path());
+    let invited = core.try_invite_new_agent(0, None, Some("second".to_owned()));
+    let second = invited.unwrap_or_else(|reason| panic!("{reason}")).index;
+    crate::test_wait::until("worktree の用意", || {
+        core.finish_worktree_prepares();
+        core.preparing_worktrees.is_empty()
+    });
+    let second_path = core.agents[second].workspace.clone().unwrap();
+    for path in [first_path, second_path] {
+        git(repo.path(), &["worktree", "lock", path.to_str().unwrap()]);
+    }
+    let names = [first, second].map(|index| format!("@{}", core.agents[index].name));
+    assert!(core.archive_channel(0, &mut Shown::default()));
+    tick_at(&mut core, 0.0);
+    core.take_effects();
+    tick_at(&mut core, 31.0);
+    finish_cleanup(&mut core);
+    tick_at(&mut core, 33.0);
+    finish_cleanup(&mut core);
+    let warnings: Vec<String> = core
+        .take_effects()
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Warning(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    let locked = core.l.t("worktree_cleanup_locked");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains(&locked), "{warnings:?}");
+    assert!(names.iter().all(|name| warnings[0].contains(name)));
+}
+
+#[test]
+fn 自動の削除が失敗したら_名前と詳細を知らせる() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut core, _) = core_with_agent(dir.path());
+    let (index, path) = invite_with_worktree(&mut core, repo.path());
+    std::fs::write(path.join(".git"), "壊れた内容\n").unwrap();
+    let name = format!("@{}: ", core.agents[index].name);
+    assert!(core.archive_agent(index, &mut Shown::default()));
+    tick_at(&mut core, 0.0);
+    core.take_effects();
+    tick_at(&mut core, 31.0);
+    finish_cleanup(&mut core);
+    let effects = core.take_effects();
+    assert!(path.exists());
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Failure(failure) if failure.key == "worktree_cleanup_failed"
+                && failure.detail.starts_with(&name)
+                && failure.detail.len() > name.len()
+        )),
+        "{effects:?}"
+    );
+}
+
+#[test]
 fn 自動で消せなかった_worktree_はやり直さない() {
     if !crate::worktree::tests::git_available() {
         return;
@@ -1285,9 +1436,14 @@ fn ほかのチャンネルが使っている_worktree_は自動で消さない(
     core.save_channel(0);
     assert!(core.archive_agent(index, &mut Shown::default()));
     tick_at(&mut core, 0.0);
+    core.take_effects();
     tick_at(&mut core, 31.0);
     finish_cleanup(&mut core);
     assert!(path.exists());
+    let effects = core.take_effects();
+    let kept = core.l.t("worktree_kept_in_use");
+    let kept = kept.replace("{names}", &format!("@{}", core.agents[index].name));
+    assert!(effects.contains(&Effect::Info(kept)), "{effects:?}");
 }
 
 #[test]

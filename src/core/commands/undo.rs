@@ -157,6 +157,10 @@ impl Core {
                 self.warn(self.l.t("archive_restore_deleting"));
                 return;
             }
+            Err(RestoreRefusal::MasterCleaning(reason)) => {
+                self.warn(reason);
+                return;
+            }
             Err(RestoreRefusal::Unavailable) => {
                 self.refuse(self.l.t("undo_failed"));
                 return;

@@ -8162,6 +8162,8 @@ impl TanacodeApp {
     /// 2 列目: 選んでいるチャンネルの投稿か、選んでいるセッションの会話。
     fn center_column(&mut self, ui: &mut Ui, now: f64) {
         match self.view() {
+            // このフレームの左の列で最後のチャンネルをアーカイブした。次のフレームから案内を出す。
+            View::Channel(_) if self.core.channels.is_empty() => {}
             View::Channel(index) => self.channel_view(ui, index, now),
             View::Agent(index) => self.with_focus(index, |app| {
                 app.chat(ui, now, "agent", |app, ui| app.agent_header(ui))
@@ -18577,6 +18579,11 @@ impl TanacodeApp {
                     self.center_column(ui, now);
                 });
         });
+        // 左の列か見出しで最後のチャンネルをアーカイブした。右の列もチャンネルを読むので、描くのをやめる。
+        if self.core.channels.is_empty() {
+            ui.ctx().request_repaint();
+            return;
+        }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BG_PANEL))
             .show(ui, |ui| self.workbench(ui, now));
@@ -44051,6 +44058,45 @@ mod tests {
             harness.run_steps(1);
         }
         harness.run_steps(3);
+    }
+
+    #[test]
+    fn 最後のチャンネルを画面からアーカイブしても落ちず_案内を出す() {
+        for case in ["channel", "thread", "agent", "header"] {
+            let dir = workspace();
+            // 「元に戻す」には、保存先が必要。
+            let data = tempfile::tempdir().unwrap();
+            let mut app = open_store(dir.path(), data.path());
+            let root =
+                app.core.channels[0].post(Member::User, "税率の件".to_owned(), None, Vec::new());
+            app.select_channel(0);
+            match case {
+                "thread" => app.open_thread(root),
+                "agent" => app.select_agent(0),
+                _ => {}
+            }
+            let mut harness = harness(app);
+            harness.run_steps(3);
+            if case != "header" {
+                harness.get_by_label("# general").click_secondary();
+                harness.run_steps(3);
+            }
+            // 右クリックのメニューは左の列、見出しのボタンはそれより右に出る。
+            let at = labels_at(&harness, "archive")
+                .into_iter()
+                .find(|at| (at.x < SESSIONS_WIDTH.0) == (case != "header"))
+                .unwrap();
+            click_at(&mut harness, at);
+            harness.run_steps(3);
+            assert!(harness.state().core.channels.is_empty(), "{case}");
+            let heading = harness.state().core.l.t("welcome_heading");
+            harness.get_by_label(&heading);
+            // 「元に戻す」で戻した後も描ける。
+            let undo = labels_at(&harness, "undo")[0];
+            click_at(&mut harness, undo);
+            harness.run_steps(3);
+            assert_eq!(harness.state().core.channels.len(), 1, "{case}");
+        }
     }
 
     /// 文言のキーの名前を持つ部品の場所（上から順）。

@@ -5,35 +5,13 @@
 //! 取り込んだ画像は真ん中を正方形に切り抜き、128px の PNG にして、データ領域の `avatars/` に置きます。
 
 pub(crate) use crate::avatar_id::{Avatar, TEMPLATES};
+use crate::face_image::AVATARS;
 use crate::theme;
 use eframe::egui::{self, ColorImage, CornerRadius, Rect, TextureHandle, TextureOptions, Ui};
 use std::{collections::HashMap, path::Path};
 
 /// 取り込んだ画像の大きさ（px）。
 const IMAGE_SIZE: u32 = 128;
-
-/// テンプレートの画像（作者が用意したもので、128px の透過 PNG）。並びは保存した `template:N` の番号です。
-const IMAGES: [(&str, &[u8]); TEMPLATES] = [
-    ("robot", include_bytes!("../assets/avatars/01-robot.png")),
-    ("owl", include_bytes!("../assets/avatars/02-owl.png")),
-    ("fox", include_bytes!("../assets/avatars/03-fox.png")),
-    ("cat", include_bytes!("../assets/avatars/04-cat.png")),
-    ("bear", include_bytes!("../assets/avatars/05-bear.png")),
-    (
-        "penguin",
-        include_bytes!("../assets/avatars/06-penguin.png"),
-    ),
-    ("rabbit", include_bytes!("../assets/avatars/07-rabbit.png")),
-    (
-        "octopus",
-        include_bytes!("../assets/avatars/08-octopus.png"),
-    ),
-    (
-        "hedgehog",
-        include_bytes!("../assets/avatars/09-hedgehog.png"),
-    ),
-    ("turtle", include_bytes!("../assets/avatars/10-turtle.png")),
-];
 
 /// 取り込んだ画像の貼り付け（読み込んだものを覚えておきます）。
 #[derive(Default)]
@@ -150,7 +128,7 @@ pub(crate) fn paint(
     } % TEMPLATES;
     // 暗い地に、描いたアイコンを少し内側に置く。
     ui.painter().rect_filled(rect, radius, theme::BG_SURFACE);
-    let (key, bytes) = IMAGES[index];
+    let (key, bytes) = AVATARS[index];
     if let Some(texture) = textures.bundled(ui.ctx(), &format!("avatar-{key}"), bytes, rect.width())
     {
         egui::Image::new((texture.id(), rect.size()))
@@ -191,38 +169,6 @@ fn place(image: &image::DynamicImage, dir: &Path) -> Result<String, String> {
     Ok(file)
 }
 
-/// スマホの画面へ出すアイコンの大きさ（px）。
-const REMOTE_SIZE: u32 = 64;
-
-/// スマホの画面へ出す、小さくしたアイコンの data URL。画像が読めないときは、テンプレート `fallback` にします。
-pub(crate) fn data_url(avatar: &Avatar, fallback: usize, dir: Option<&Path>) -> Option<String> {
-    let imported = match avatar {
-        Avatar::Image(file) => dir.and_then(|dir| image::open(dir.join(file)).ok()),
-        Avatar::Template(_) => None,
-    };
-    let image = match imported {
-        Some(image) => image,
-        None => {
-            let index = match avatar {
-                Avatar::Template(index) => *index,
-                Avatar::Image(_) => fallback,
-            };
-            image::load_from_memory(IMAGES[index % TEMPLATES].1).ok()?
-        }
-    };
-    small_png(&image, REMOTE_SIZE)
-}
-
-/// 画像を `size` px 角に縮めた PNG の data URL。
-pub(crate) fn small_png(image: &image::DynamicImage, size: u32) -> Option<String> {
-    use base64::Engine as _;
-    let small = image.resize_exact(size, size, image::imageops::FilterType::Lanczos3);
-    let mut png = std::io::Cursor::new(Vec::new());
-    small.write_to(&mut png, image::ImageFormat::Png).ok()?;
-    let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
-    Some(format!("data:image/png;base64,{data}"))
-}
-
 /// 取り込める画像の拡張子。
 pub(crate) const EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
@@ -232,7 +178,7 @@ mod tests {
 
     #[test]
     fn テンプレートの画像はどれも読め_128px_の透過画像() {
-        for (key, bytes) in IMAGES {
+        for (key, bytes) in AVATARS {
             let image = image::load_from_memory(bytes).unwrap().to_rgba8();
             assert_eq!(image.dimensions(), (128, 128), "{key}");
             assert_eq!(image.get_pixel(0, 0).0[3], 0, "{key}");

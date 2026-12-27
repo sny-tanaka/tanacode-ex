@@ -381,7 +381,7 @@ fn posts(
 impl Sample {
     /// スマホを、場所ごとに 1 台ずつつなぐ。
     fn open(&self, places: &[String]) {
-        let link = self.app.remote_app.link();
+        let link = self.app.core.remote_app.link();
         for (at, place) in places.iter().enumerate() {
             link.clients
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -409,17 +409,27 @@ impl Sample {
     }
 
     fn published(&self) -> Snapshot {
-        (**self.app.remote_app.link().snapshot.borrow()).clone()
+        (**self.app.core.remote_app.link().snapshot.borrow()).clone()
     }
 
     /// 見本 `name` と比べる。
     fn check(&self, name: &str, value: &Value) {
+        self.check_with(name, value, |value| value);
+    }
+
+    /// 長い並びの途中を縮めてから、見本 `name` と比べる。
+    fn check_short(&self, name: &str, value: &Value) {
+        self.check_with(name, value, shorten);
+    }
+
+    fn check_with(&self, name: &str, value: &Value, adjust: fn(Value) -> Value) {
         let mut text = value.to_string();
         for (from, to) in &self.names {
             text = text.replace(from, to);
         }
         for (pattern, to) in [
             (r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", "<id>"),
+            (r#""version":"[0-9a-f]+""#, r#""version":"<version>""#),
             (r"\b[0-9a-f]{16}\b", "<mark>"),
             (r"\b1[789]\d{8}\b", "\"<now>\""),
             (r"\d{4}/\d{1,2}/\d{1,2} \d{1,2}:\d{2}", "<clock>"),
@@ -443,7 +453,7 @@ impl Sample {
             .into_owned();
         assert!(!text.contains(SECRET), "{name}");
         // 名前を置き換えた後で並べ直す（ID の並びは毎回変わる）。
-        let value: Value = serde_json::from_str(&text).unwrap();
+        let value = adjust(serde_json::from_str(&text).unwrap());
         let text = serde_json::to_string_pretty(&value).unwrap() + "\n";
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/phone_samples")
@@ -547,7 +557,7 @@ fn 公開する内容は_スマホが何も開いていなければ一覧だけ�
     let mut sample = sample();
     sample.app.handle_events(1000.0);
     assert_eq!(sample.published(), Snapshot::default());
-    let link = sample.app.remote_app.link();
+    let link = sample.app.core.remote_app.link();
     link.clients
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     sample.app.handle_events(1010.0);
@@ -641,7 +651,7 @@ fn 公開する内容は_共有の状態が変わった後も見本と同じ() {
         label: String::new(),
         text: "This sample reply is written in English.".to_owned(),
     });
-    let link = app.remote_app.link();
+    let link = app.core.remote_app.link();
     link.clients
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     link.viewing
@@ -698,6 +708,7 @@ fn 公開する内容は_共有の状態が変わった後も見本と同じ() {
         .push((made.clone(), "agent-imported".to_owned()));
     sample
         .app
+        .core
         .remote_app
         .link()
         .viewing
@@ -707,4 +718,318 @@ fn 公開する内容は_共有の状態が変わった後も見本と同じ() {
         "changed",
         &json!({ "answers": answers, "shown": shown(&sample.published()) }),
     );
+}
+
+/// 長い並びは両端の 2 つずつ、長い文は始めだけにし、残りは数と中身のハッシュにする（見本を読める長さにするため）。
+fn shorten(value: Value) -> Value {
+    let left_out = |count: usize, content: &str| {
+        let sum = Sha256::digest(content);
+        format!(
+            "<ほか {count} {:02x}{:02x}{:02x}{:02x}>",
+            sum[0], sum[1], sum[2], sum[3]
+        )
+    };
+    match value {
+        Value::Array(items) if items.len() > 12 => {
+            let middle = &items[2..items.len() - 2];
+            let note = left_out(middle.len(), &Value::Array(middle.to_vec()).to_string());
+            let mut short: Vec<Value> = items[..2].iter().cloned().map(shorten).collect();
+            short.push(json!(note));
+            short.extend(items[items.len() - 2..].iter().cloned().map(shorten));
+            Value::Array(short)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(shorten).collect()),
+        Value::Object(fields) => {
+            let fields = fields.into_iter();
+            Value::Object(fields.map(|(key, value)| (key, shorten(value))).collect())
+        }
+        Value::String(text) if text.chars().count() > 1_000 => {
+            let head: String = text.chars().take(20).collect();
+            json!(head + &left_out(text.chars().count() - 20, &text))
+        }
+        value => value,
+    }
+}
+
+/// 会話を読めない、件数が上限を超える、添付があるなど、`sample` に無い場面を加える。
+fn sample_more() -> Sample {
+    let mut sample = sample();
+    let app = &mut sample.app;
+    let stored = sample.dir.path().join("stored");
+    std::fs::create_dir(&stored).unwrap();
+    app.core.post_images_dir = Some(stored.clone());
+    let files = [
+        ("shot.png", &b"\x89PNG\r\n\x1a\nxx"[..]),
+        ("data.csv", b"a,b\n"),
+        ("gone.csv", b"-"),
+    ]
+    .map(|(name, data)| crate::post_file::store_bytes(&stored, name, data).unwrap());
+    std::fs::remove_file(stored.join(&files[2])).unwrap();
+    for (at, file) in files.iter().enumerate() {
+        sample.names.push((file.clone(), format!("stored-{at}")));
+    }
+    talk_more(app, &files);
+    posts_more(app, sample.dir.path(), &files);
+    asks_more(app);
+    // どのチャンネルにも入っていないエージェントと、アーカイブしたチャンネル（中身は出さない）。
+    let alone = app
+        .core
+        .add_agent(Some(sample.dir.path().to_owned()), "no-channel");
+    app.core.agents[alone].key = store::new_id();
+    let member = Member::Agent(app.core.agents[alone].key.clone());
+    app.set_avatar(&member, Some(Avatar::Template(6)));
+    sample
+        .names
+        .push((app.core.agents[alone].key.clone(), "agent-alone".to_owned()));
+    let closed = app
+        .create_channel_with(&ChannelDraft {
+            name: "閉じた話題".to_owned(),
+            workspace: Some(sample.dir.path().join("other")),
+            ..ChannelDraft::default()
+        })
+        .unwrap();
+    app.core.channels[closed].post(Member::User, format!("{SECRET} の話"), None, vec![]);
+    let id = app.core.channels[closed].id.clone();
+    let master = app.core.channels[closed].master.clone();
+    app.archive_channel(closed);
+    sample.names.push((id, "channel-closed".to_owned()));
+    sample.names.push((master, "agent-closed".to_owned()));
+    // 読めなかった会話。ほかの準備で読み直さないよう、最後に置く。
+    let key = app.core.agents[0].key.clone();
+    app.core.agents[0].held = store::Held::Header;
+    app.core
+        .failed_reads
+        .insert(key, "データベースを読めません".to_owned());
+    sample
+}
+
+/// @a の会話に、上限を超える行、引用、渡したファイル、補足、動いているタスク、順番待ちの依頼を置く。
+fn talk_more(app: &mut TanacodeApp, files: &[String]) {
+    let agent = &mut app.core.agents[1];
+    let old = (0..60).map(|at| ChatItem::User(format!("前の依頼 {at}")));
+    let mut items: Vec<ChatItem> = old.collect();
+    items.append(&mut agent.items);
+    agent.items = items;
+    let aside = |name: &str| {
+        ChatItem::Aside(crate::aside::Aside::new(
+            crate::aside::AsideKind::Warning,
+            name,
+            "くわしい内容",
+        ))
+    };
+    let quoted = agent.items.len();
+    agent.items.extend([
+        ChatItem::User("引用される発言".to_owned()),
+        ChatItem::User("引用した発言".to_owned()),
+        ChatItem::Assistant {
+            label: String::new(),
+            text: "長い返事。".repeat(1_000),
+        },
+        aside("警告 1"),
+        aside("警告 2"),
+        ChatItem::SentFiles(store::SentFiles {
+            paths: vec![PathBuf::from("/sample/report.html")],
+            caption: Some("結果です".to_owned()),
+            refusal: None,
+        }),
+        ChatItem::SentFiles(store::SentFiles {
+            paths: vec![PathBuf::from("/sample/missing.html")],
+            caption: None,
+            refusal: Some(store::SendRefusal::Missing),
+        }),
+        ChatItem::User(String::new()),
+        ChatItem::AttachedFiles(files.to_vec()),
+    ]);
+    let id = store::new_id();
+    agent.item_marks.entry(quoted).or_default().id = Some(id.clone());
+    agent.item_marks.entry(quoted + 1).or_default().quote = Some(id);
+    // 引用には発言の時刻が出るので、決まった時刻にする。
+    agent.item_times = vec![BASE; agent.items.len()];
+    agent
+        .tx
+        .send(UiEvent::ToolStarted {
+            id: "task-1".to_owned(),
+            name: "delegate_task".to_owned(),
+            kind: ToolKind::Delegate,
+            summary: "下調べ".to_owned(),
+            file: None,
+            arguments: Default::default(),
+        })
+        .unwrap();
+    app.handle_events(0.0);
+    let agent = &mut app.core.agents[1];
+    let mut waiting = crate::steer::tests::typed("次の依頼");
+    waiting.images = files[..2].to_vec();
+    agent.inbox.push_back(waiting);
+    agent
+        .unsure
+        .push(crate::steer::tests::typed("届いたか分からない依頼"));
+}
+
+/// 上限を超える投稿とスレッド、添付、答えたカードと以前の記録、後で見る投稿、投稿の予約を置く。
+fn posts_more(app: &mut TanacodeApp, dir: &std::path::Path, files: &[String]) {
+    use crate::card::{Card, CardAnswer, CardKind, LogEntry, LogKind, LogOutcome};
+    let (a, far) = (
+        app.core.agents[1].key.clone(),
+        app.core.agents[3].key.clone(),
+    );
+    let answered = |delivered: bool| CardAnswer {
+        at: BASE + 7000,
+        text: "許可しました".to_owned(),
+        answers: Vec::new(),
+        declined: false,
+        closed: false,
+        delivered: Some(delivered),
+        reason: None,
+    };
+    let card = |kind: CardKind, answered: Option<CardAnswer>| Card {
+        kind,
+        ..permission_card(&a, answered)
+    };
+    let cards = [
+        permission_card(&a, Some(answered(true))),
+        permission_card(&a, Some(answered(false))),
+        card(
+            CardKind::MasterLog {
+                member: a.clone(),
+                entries: vec![LogEntry {
+                    at: BASE,
+                    kind: LogKind::Command,
+                    target: "make sample".to_owned(),
+                    outcome: LogOutcome::Allowed,
+                    reason: Some("安全です".to_owned()),
+                }],
+            },
+            None,
+        ),
+        card(
+            CardKind::PastPlan {
+                plan: "1. 調べる\n2. 直す".to_owned(),
+                raw: Value::Null,
+            },
+            Some(answered(true)),
+        ),
+    ];
+    let author = Member::Agent(a.clone());
+    let channel = &mut app.core.channels[0];
+    for card in cards {
+        channel.post_card(author.clone(), "カードです".to_owned(), None, vec![], card);
+    }
+    let attached = channel.post(author.clone(), "添付です".to_owned(), None, vec![]);
+    let long = channel.post(author, "長い投稿。".repeat(1_000), None, vec![]);
+    let far = Member::Agent(far);
+    let other = &mut app.core.channels[1];
+    let mut roots = Vec::new();
+    for at in 0..60 {
+        let root = other.post(far.clone(), format!("話題 {at}"), None, vec![]);
+        other.post(
+            Member::User,
+            format!("返信 {at}"),
+            Some(root.clone()),
+            vec![],
+        );
+        roots.push(root);
+    }
+    for at in 0..60 {
+        other.post(
+            far.clone(),
+            format!("続き {at}"),
+            Some(roots[0].clone()),
+            vec![],
+        );
+    }
+    let linked = dir.join("linked.txt");
+    std::fs::write(&linked, "リンク").unwrap();
+    for channel in &mut app.core.channels {
+        let mut at = BASE + 10_000;
+        channel.posts.update_each(|post| {
+            if post.created_at > BASE + 10_000 {
+                at += 60;
+                post.created_at = at;
+            }
+            if post.id == attached {
+                post.images = files.to_vec();
+                post.files = vec![linked.clone(), dir.join("not-found.txt")];
+            }
+            if post.id == long {
+                post.quiet = vec![channel::EndMark {
+                    agent: a.clone(),
+                    end: channel::WorkEnd::Failed { at: BASE + 8000 },
+                }];
+            }
+            true
+        });
+    }
+    let id = app.core.channels[1].id.clone();
+    for (at, root) in roots.iter().enumerate() {
+        app.core.saved.save(root, &id, BASE + 20_000 + at as u64);
+    }
+    app.core.saved.done(&roots[1], BASE + 30_000);
+    app.core
+        .thread_names
+        .set(&id, &roots[0], Some("名前を付けた話題".to_owned()));
+    let soon = 4_000_000_000;
+    let scheduled = &app.core.scheduled;
+    scheduled
+        .add_post(&id, None, "直下の予約", &[], soon, BASE)
+        .unwrap();
+    scheduled
+        .add_post(&id, Some(&roots[0]), "返信の予約", &files[..1], soon, BASE)
+        .unwrap();
+    app.save_channel(0);
+    app.save_channel(1);
+}
+
+/// MCP のログインとキー、内蔵ブラウザの操作を、@b に頼ませる。
+fn asks_more(app: &mut TanacodeApp) {
+    let agent = &mut app.core.agents[2];
+    agent.login_cards.push("sample".to_owned());
+    agent.secret_cards.push(SecretCard {
+        number: 1,
+        server: "sample".to_owned(),
+        names: vec!["SAMPLE_KEY".to_owned()],
+    });
+    let key = agent.key.clone();
+    let browsers = &app.core.browsers;
+    std::mem::forget(browsers.insert_ask_for_test(&key, 7, "確認の番号を入れてください"));
+}
+
+#[test]
+fn 公開する内容は_読めない会話と上限を超える件数と添付も見本と同じ() {
+    let mut sample = sample_more();
+    let app = &sample.app;
+    let (one, two) = (&app.core.channels[0].id, &app.core.channels[1].id);
+    let root = app.core.channels[1].posts[1].parent.clone();
+    let root = root.or_else(|| Some(app.core.channels[1].posts[1].id.clone()));
+    let mut places: Vec<String> = ["threads", "inbox", "later"]
+        .map(|list| format!("view:{list}"))
+        .to_vec();
+    places.extend([
+        format!("channel:{one}"),
+        format!("channel:{two}"),
+        format!("thread:{two}:{}", root.unwrap()),
+        // アーカイブしたチャンネルは、開いていても中身を出さない。
+        format!(
+            "channel:{}",
+            sample
+                .names
+                .iter()
+                .find(|(_, name)| name == "channel-closed")
+                .unwrap()
+                .0
+        ),
+    ]);
+    places.extend(app.core.agents[..3].iter().map(|agent| agent.key.clone()));
+    sample.open(&places);
+    let mut now = 1000.0;
+    crate::test_wait::until("添付の確認", || {
+        now += 1.0;
+        sample.app.handle_events(now);
+        // ファイルの確認の結果は、時刻で進む処理が受け取る。
+        sample.app.tick(now);
+        !shown(&sample.published())
+            .to_string()
+            .contains(r#""checking":true"#)
+    });
+    sample.check_short("more", &shown(&sample.published()));
 }

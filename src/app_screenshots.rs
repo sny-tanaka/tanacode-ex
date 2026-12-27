@@ -94,7 +94,7 @@ fn draw_full(ui: &mut Ui, app: &mut TanacodeApp) {
     // 片付ける。進めないと、図が描く前のまま写る）。
     let now = child.input(|input| input.time);
     app.editor.tick(child.ctx(), now);
-    app.tick(child.ctx(), now);
+    app.tick(now);
     app.draw(&mut child);
 }
 
@@ -1978,7 +1978,7 @@ fn permission_and_question(app: &mut TanacodeApp, _root: &std::path::Path) {
             option("そのまま", "小数のまま持つ"),
         ],
     };
-    agent.pending_question = Some(PendingQuestion {
+    agent.pending_question = Some(crate::core::PendingQuestion {
         number: 1,
         note: None,
         request: question::Asked {
@@ -4609,7 +4609,7 @@ fn screenshots_browser_mirroring() {
             .into_iter()
             .map(|tab| tab.target)
             .collect();
-        app.remote_app.link().mirrored.set(targets);
+        app.core.remote_app.link().mirrored.set(targets);
     });
 }
 

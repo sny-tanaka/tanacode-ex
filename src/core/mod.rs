@@ -10,6 +10,7 @@ mod agent_tools;
 mod answers;
 mod archive;
 mod asks;
+mod attached;
 mod clock;
 mod config;
 mod conversations;
@@ -20,10 +21,13 @@ mod mcp_wakes;
 mod members;
 mod notices;
 mod online;
+mod phone;
 mod plugins;
 mod posts;
 mod publish;
+mod queue;
 mod quit;
+mod quotes;
 mod remote_control;
 mod resumes;
 mod schedule;
@@ -31,6 +35,7 @@ mod settings;
 mod start;
 mod steering;
 mod step;
+pub(crate) mod tasks;
 mod texts;
 mod timers;
 mod translations;
@@ -42,7 +47,7 @@ pub(crate) use agent::{
     Agent, Answered, ArchivedAgent, Asked, CardPost, CardRef, ChatItem, LOADED_AT, MentionNotice,
     NoticeTarget, PendingElicitation, PendingPermission, PendingQuestion, QueueEnd, SecretCard,
     Stall, ToolRow, ToolState, TurnKind, WaitingSkill, WorkflowView, chat_item, entry,
-    master_note_text, remote_note, short_tokens, with_master_note,
+    master_note_text, remote_note, short_tokens, started_in_thread, with_master_note,
 };
 pub(crate) use agent_tools::AgentAttached;
 #[cfg(test)]
@@ -53,6 +58,7 @@ pub(crate) use answers::declines;
 #[cfg(test)]
 pub(crate) use archive::{PruneWait, gate_allows_delete};
 pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
+pub(crate) use attached::{card_line, info_line, shown_in};
 pub(crate) use clock::{Clock, SYNC_TICK};
 #[cfg(test)]
 pub(crate) use config::RestartReply;
@@ -73,6 +79,9 @@ pub(crate) use members::{
     ArchiveCause, Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,
 };
 pub(crate) use notices::NOTICE_TEXT_CHARS;
+pub(crate) use phone::{PhonePermission, card_id, remote_permission_id, remote_question_id};
+#[cfg(test)]
+pub(crate) use phone::{REMOTE_PUBLISH_GAP, REMOTE_RESYNC_EVERY};
 #[cfg(test)]
 pub(crate) use plugins::{
     CLAUDE_JSON, FolderCheck, MAX_CONCURRENT_LISTS, ProblemKey, find_offer, outcome_text,
@@ -81,13 +90,17 @@ pub(crate) use plugins::{
     CliError, PendingCommand, ProblemLevel, RecommendAction, SectionPlace, failure_text,
     plugin_sections, short_folder_name,
 };
-pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit};
+pub(crate) use posts::{
+    AddedPost, PostChangeError, PostImages, PrefixEdit, ThreadSummary, WorkEndRow,
+};
 pub(crate) use publish::{BODY_PREVIEW_CHARS, Followers, NewPost, body_preview, one_line};
 #[cfg(test)]
 pub(crate) use publish::{PLACE_THREAD_CHARS, PREVIEWS_MADE, post_in_history};
+pub(crate) use queue::wait_icon;
 #[cfg(test)]
 pub(crate) use quit::CLEANUP_EXIT_WAIT;
 pub(crate) use quit::{QuitAnswer, Unsaved};
+pub(crate) use quotes::{People, QuoteView, Rows, for_phone, row_name};
 #[cfg(test)]
 pub(crate) use resumes::usage_limit_notice;
 pub(crate) use schedule::ScheduleChange;
@@ -97,8 +110,9 @@ pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};
 #[cfg(test)]
 pub(crate) use texts::utc_parts;
 pub(crate) use texts::{
-    MAX_QUOTE_CHARS, closed_quote, first_line, inline_images, last_reply, local_parts,
-    permission_plain, permission_summary, permission_title_key, place, post_clock, quotable,
+    MAX_QUOTE_CHARS, aside_title, closed_quote, first_line, inline_images, is_aside_like,
+    last_reply, local_parts, permission_plain, permission_summary, permission_title_key, place,
+    post_clock, quotable, sent_files_notice, work_end_words,
 };
 pub(crate) use timers::background_news_text;
 #[cfg(test)]
@@ -206,6 +220,8 @@ pub(crate) enum Effect {
     BrowserAsked { agent: String },
     /// エージェントの MCP の接続が終わった。`wait` の番号で待っていた入力欄の文があれば、送り直す。
     McpConnected { agent: String, wait: Option<u64> },
+    /// スマホが開いているチャンネル（ID）の、前の投稿を読み足せなかった。
+    WidenFailed { channel: String, reason: String },
     /// Mac で取り込んだ会話のエージェントを開く。
     AgentSelected(String),
     /// 既定のブラウザで URL を開く。
@@ -440,6 +456,16 @@ pub(crate) struct Core {
     pub translations: std::cell::RefCell<crate::translate::Translations>,
     /// 読めなかったプラグインと、CLI への依頼。
     pub plugins: plugins::Plugins,
+    /// 投稿の本文と、付いたファイルのパスが実在するかの覚え。描きながら頼むので、読むだけの所からも変えられるようにする。
+    pub post_files: std::cell::RefCell<crate::post_files::Store>,
+    /// 保存先のファイルの、画面に出す中身（名前ごと。初めて出すときに調べる）。
+    pub attached_shown: std::cell::RefCell<HashMap<String, crate::post_file::Shown>>,
+    /// 停止を押して、終わるのを待っているバックグラウンドのコマンドの ID。
+    pub task_stopping: HashSet<String>,
+    /// スマホの待ち受けとやり取りする口。
+    pub remote_app: crate::remote_app::AppSide,
+    /// スマホに出す物の覚え。
+    pub phone: phone::Phone,
     /// 既存の会話の取り込み。
     pub imports: imports::Imports,
     /// エージェントごとの、次の依頼に添えるレビューのコメント。Mac のエディタとスマホの両方で付けます。
@@ -515,6 +541,10 @@ impl Core {
             background,
         } = stored;
         let (tx, rx) = crate::wake::channel();
+        let remote_app = crate::remote_app::AppSide::new(terminals.clone(), browsers.clone());
+        if let Some(dir) = data_dir.as_deref() {
+            remote_app.stall().save_to(crate::stall::path_in(dir));
+        }
         let dir = data_dir.as_deref();
         let window = Worker::new(dir.filter(|_| db.is_some()).map(db::path_in));
         let saved_posts = channels
@@ -620,6 +650,11 @@ impl Core {
             plugins: Default::default(),
             // 使うかは画面の言葉で決まる（`load_translations`）。
             translations: std::cell::RefCell::new(crate::translate::Translations::new(false)),
+            post_files: Default::default(),
+            attached_shown: Default::default(),
+            task_stopping: HashSet::new(),
+            remote_app,
+            phone: Default::default(),
             imports: Default::default(),
             review_comments: HashMap::new(),
             lsp: crate::lsp::LspManager::shared(),

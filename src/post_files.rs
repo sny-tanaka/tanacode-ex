@@ -15,7 +15,7 @@
 use crate::disk_gate::{Gate, STALL, Ticket};
 use crate::file_links::{Files, Hit, Resolver};
 use crate::post_file::Shown;
-use eframe::egui;
+use crate::wake::Repaint;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
@@ -162,16 +162,16 @@ where
     A: Send + 'static,
 {
     /// 確かめるように頼みます。既に頼んであれば何もしません。
-    fn ask(&mut self, ctx: &egui::Context, question: Q) {
+    fn ask(&mut self, repaint: &Repaint, question: Q) {
         if !self.pending.contains(&question) && self.asked.insert(question) {
-            ctx.request_repaint();
+            repaint.request_repaint();
         }
     }
 
     /// 終わった結果（と、頼んだときの `round`）を返し、頼まれた物があれば確かめ始めます。
     fn poll<C>(
         &mut self,
-        ctx: &egui::Context,
+        repaint: &Repaint,
         round: u64,
         check: impl FnOnce() -> C,
     ) -> Vec<(Q, Known<A>)>
@@ -194,14 +194,14 @@ where
             Ok(first) => first,
             Err(retry) => {
                 if let Some(retry) = retry {
-                    ctx.request_repaint_after(retry);
+                    repaint.request_repaint_after(retry);
                 }
                 return finished;
             }
         };
         let check = Arc::new(check());
         let retry = loop {
-            let (check, ctx) = (check.clone(), ctx.clone());
+            let (check, repaint) = (check.clone(), repaint.clone());
             let (waiting, gate) = (self.waiting.clone(), self.gate.clone());
             let sender = self.sender.clone();
             std::thread::spawn(move || {
@@ -212,7 +212,7 @@ where
                     let found = std::panic::catch_unwind(look).ok().flatten();
                     drop(ticket);
                     let _ = sender.send((question, Known { found, round }));
-                    ctx.request_repaint();
+                    repaint.request_repaint();
                     next = next_job(&waiting, &gate);
                 }
             });
@@ -223,7 +223,7 @@ where
         };
         // 動いている物が止まったら、その分のスレッドを足せるように見直す。
         if retry.is_some() {
-            ctx.request_repaint_after(STALL);
+            repaint.request_repaint_after(STALL);
         }
         finished
     }
@@ -254,20 +254,29 @@ pub(crate) struct Store {
     linked_checker: Checker<PathBuf, Shown>,
     /// `refresh` のたびに進む数。これより前に頼んだ結果は、次に画面に出たときに確かめ直す。
     round: u64,
+    /// 確かめ終えたときなどに、描き直しを頼む。
+    repaint: Repaint,
     /// ディスクを確かめに行った回数（テスト用）。
     #[cfg(test)]
     pub checked: usize,
 }
 
 impl Store {
+    pub(crate) fn new(repaint: Repaint) -> Self {
+        Self {
+            repaint,
+            ..Self::default()
+        }
+    }
+
     /// ファイルが変わったかもしれない。覚えた結果を、次に画面に出たときに確かめ直します。
     pub(crate) fn refresh(&mut self) {
         self.round += 1;
     }
 
     /// 確かめ終えた物を受け取り、頼まれた物があれば裏で確かめ始めます（描き始めに 1 回呼ぶ）。
-    pub(crate) fn poll(&mut self, ctx: &egui::Context, home: impl FnOnce() -> Option<PathBuf>) {
-        let finished = self.checker.poll(ctx, self.round, || {
+    pub(crate) fn poll(&mut self, home: impl FnOnce() -> Option<PathBuf>) {
+        let finished = self.checker.poll(&self.repaint, self.round, || {
             let home = home();
             move |(place, path): &Question| check(place, home.clone(), path)
         });
@@ -278,7 +287,7 @@ impl Store {
         for (question, known) in finished {
             self.keep(question, known);
         }
-        let finished = self.linked_checker.poll(ctx, self.round, || {
+        let finished = self.linked_checker.poll(&self.repaint, self.round, || {
             |path: &PathBuf| Some(Shown::look(path, &crate::post_file::file_name(path)))
         });
         #[cfg(test)]
@@ -290,20 +299,20 @@ impl Store {
         }
         // スマホに出す中身は、描き直したフレームで作り直す。
         if !finished.is_empty() {
-            ctx.request_repaint();
+            self.repaint.request_repaint();
         }
         self.linked.extend(finished);
     }
 
     /// 投稿に付いたファイルの、カードに出す中身。覚えた結果だけを返し、無いか古ければバックグラウンドで確かめます。
-    pub(crate) fn linked(&mut self, ctx: &egui::Context, path: &Path) -> Shown {
+    pub(crate) fn linked(&mut self, path: &Path) -> Shown {
         let known = self.linked.get(path);
         let shown = known.map_or_else(
             || Shown::unchecked(path),
             |known| known.found.unwrap_or(Shown::MISSING),
         );
         if known.is_none_or(|known| known.round != self.round) {
-            self.linked_checker.ask(ctx, path.to_path_buf());
+            self.linked_checker.ask(&self.repaint, path.to_path_buf());
         }
         shown
     }
@@ -346,14 +355,17 @@ impl<'a> PostFiles<'a> {
     }
 
     /// 本文が画面に見えていた。足りなかったパスを、次のフレームで裏で確かめます（見えなければ呼ばない）。
-    pub(crate) fn seen(&self, ctx: &egui::Context) {
+    pub(crate) fn seen(&self) {
         let wanted = self.wanted.take();
         if wanted.is_empty() {
             return;
         }
         let mut store = self.store.borrow_mut();
         for path in wanted {
-            store.checker.ask(ctx, (self.place.clone(), path));
+            let Store {
+                checker, repaint, ..
+            } = &mut *store;
+            checker.ask(repaint, (self.place.clone(), path));
         }
     }
 }
@@ -464,7 +476,6 @@ mod tests {
     #[test]
     fn 見えた投稿のパスだけを裏で_1_回確かめ_変わったと知らされたら確かめ直す() {
         let dir = tempfile::tempdir().unwrap();
-        let ctx = egui::Context::default();
         let store = RefCell::new(Store::default());
         let place = Place {
             own: Some(dir.path().to_path_buf()),
@@ -474,14 +485,14 @@ mod tests {
             let files = PostFiles::new(&store, place.clone(), Notes::default());
             let hit = files.find("src/a.rs").map(|hit| hit.path);
             if visible {
-                files.seen(&ctx);
+                files.seen();
             }
             hit
         };
         let settle = || {
             let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
             loop {
-                store.borrow_mut().poll(&ctx, || None);
+                store.borrow_mut().poll(|| None);
                 if store.borrow().idle() {
                     break;
                 }
@@ -515,12 +526,11 @@ mod tests {
     #[test]
     fn 付いたファイルは_1_回だけ確かめ_消えて戻ったら確かめ直す() {
         let dir = tempfile::tempdir().unwrap();
-        let ctx = egui::Context::default();
         let mut store = Store::default();
         let settle = |store: &mut Store| {
             let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
             while {
-                store.poll(&ctx, || None);
+                store.poll(|| None);
                 !store.idle()
             } {
                 assert!(std::time::Instant::now() < limit);
@@ -529,36 +539,36 @@ mod tests {
         };
         let path = file(dir.path(), "まとめ.md");
         // 確かめ終わるまでは「見つかりません」と出さない。
-        assert!(store.linked(&ctx, &path).checking);
+        assert!(store.linked(&path).checking);
         settle(&mut store);
         for _ in 0..3 {
-            let shown = store.linked(&ctx, &path);
+            let shown = store.linked(&path);
             assert!(!shown.checking && shown.info.is_some());
             settle(&mut store);
         }
         assert_eq!(store.checked, 1, "描くたびにディスクを見ない");
         std::fs::remove_file(&path).unwrap();
         store.refresh();
-        store.linked(&ctx, &path);
+        store.linked(&path);
         settle(&mut store);
-        assert_eq!(store.linked(&ctx, &path), Shown::MISSING);
+        assert_eq!(store.linked(&path), Shown::MISSING);
         file(dir.path(), "まとめ.md");
         store.refresh();
-        store.linked(&ctx, &path);
+        store.linked(&path);
         settle(&mut store);
-        assert!(store.linked(&ctx, &path).info.is_some());
+        assert!(store.linked(&path).info.is_some());
     }
 
     #[test]
     fn 戻ってこないファイルがあっても_ほかのファイルは確かめ終える() {
-        let ctx = egui::Context::default();
+        let repaint = Repaint::default();
         let mut checker = Checker::<PathBuf, bool>::default();
         let (release, held) = mpsc::channel::<()>();
         let held = Arc::new(Mutex::new(held));
         let stuck = |n: usize| PathBuf::from(format!("/Volumes/dead/{n}"));
         // 同時に確かめる数だけ、戻ってこない物で埋める。
         for n in 0..CHECKS {
-            checker.ask(&ctx, stuck(n));
+            checker.ask(&repaint, stuck(n));
         }
         let mut finished = Vec::new();
         let mut poll = |checker: &mut Checker<PathBuf, bool>| {
@@ -569,14 +579,14 @@ mod tests {
                 }
                 Some(true)
             };
-            let done = checker.poll(&ctx, 0, || check);
+            let done = checker.poll(&repaint, 0, || check);
             finished.extend(done.into_iter().map(|(path, _)| path));
             finished.len()
         };
         poll(&mut checker);
         for n in 0..50 {
-            checker.ask(&ctx, stuck(CHECKS + n));
-            checker.ask(&ctx, PathBuf::from(format!("/work/{n}")));
+            checker.ask(&repaint, stuck(CHECKS + n));
+            checker.ask(&repaint, PathBuf::from(format!("/work/{n}")));
         }
         crate::test_wait::until("ほかのファイル", || poll(&mut checker) == 50);
         assert!(checker.gate.running() <= MAX_CHECK_THREADS);

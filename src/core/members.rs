@@ -3,7 +3,7 @@
 use super::{Agent, ArchivedAgent, Core, Effect, Shown, ViewedPlace};
 use crate::{
     avatar_id::Avatar,
-    channel::{self, Channel},
+    channel::{self, Channel, Member},
     persona::{self, Persona},
     runtime,
     scheduled::By,
@@ -1015,6 +1015,92 @@ impl Core {
             members.insert(position.min(members.len()), key);
             self.save_channel(channel);
         }
+    }
+
+    /// チャンネル（ID）の、アーカイブしたエージェントの数。
+    pub(crate) fn archived_agent_count(&self, channel: &str) -> usize {
+        self.archived_agents
+            .values()
+            .filter(|agent| !agent.departed && agent.channel == channel)
+            .count()
+    }
+
+    /// `terminal_places` の、チャンネルが無いときに使うエージェントを選べるもの。
+    pub(crate) fn terminal_places_for(
+        &self,
+        channel: Option<usize>,
+        agent: usize,
+    ) -> (String, Vec<crate::terminal::Place>, Vec<usize>) {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        match channel {
+            Some(index) => {
+                let channel = &self.channels[index];
+                let folder = self.channel_workspace(channel).unwrap_or(home.clone());
+                let mut places = vec![crate::terminal::Place {
+                    tag: None,
+                    label: self
+                        .l
+                        .t("terminal_in_channel")
+                        .replace("{name}", &channel.name),
+                    cwd: folder.clone(),
+                }];
+                let members: Vec<usize> = channel
+                    .members
+                    .iter()
+                    .filter_map(|key| self.agent_index(key))
+                    .filter(|&agent| !self.agents[agent].archived)
+                    .collect();
+                for &agent in &members {
+                    // チャンネルの作業フォルダと同じフォルダ（worktree を持たないマスターなど）は並べない。
+                    if let Some(workspace) = &self.agents[agent].workspace
+                        && workspace != &folder
+                    {
+                        let name = format!("@{}", self.agents[agent].name);
+                        places.push(crate::terminal::Place {
+                            label: self.l.t("terminal_in_agent").replace("{name}", &name),
+                            tag: Some(name),
+                            cwd: workspace.clone(),
+                        });
+                    }
+                }
+                (channel.id.clone(), places, members)
+            }
+            None => {
+                let place = crate::terminal::Place {
+                    tag: None,
+                    label: self.l.t("terminal_new"),
+                    cwd: self.agents[agent].workspace.clone().unwrap_or(home),
+                };
+                (self.agents[agent].key.clone(), vec![place], vec![agent])
+            }
+        }
+    }
+
+    /// ブラウザのタブの持ち主（チャンネルのメンバーのエージェントと、人）。チャンネルが無ければ `agent` だけ。
+    /// Mac のブラウザのタブと、スマホの画面のブラウザの映しで同じものを使います。
+    pub(crate) fn browser_owners_for(
+        &self,
+        channel: Option<usize>,
+        agent: usize,
+    ) -> Vec<(String, Member)> {
+        let Some(index) = channel else {
+            let agent = &self.agents[agent];
+            return vec![(agent.key.clone(), Member::Agent(agent.key.clone()))];
+        };
+        let channel = &self.channels[index];
+        let mut owners: Vec<(String, Member)> = channel
+            .members
+            .iter()
+            .filter(|key| {
+                self.agent_index(key)
+                    .is_some_and(|agent| !self.agents[agent].archived)
+            })
+            .map(|key| (key.clone(), Member::Agent(key.clone())))
+            .collect();
+        owners.push((format!("channel:{}", channel.id), Member::User));
+        owners
     }
 }
 

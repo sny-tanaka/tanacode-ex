@@ -10,45 +10,8 @@
 //!   そのまま行の ID になって保存されます。どの画面から引用しても同じ行は同じ ID で、見ただけの行は保存の形が変わりません。
 
 use super::*;
-pub(super) use crate::core::{of_delivery, place, quotable};
+pub(super) use crate::core::{People, Rows, for_phone, of_delivery, place, quotable};
 use crate::part::Fit;
-use crate::store::EntryMarks;
-
-/// スマホの画面に渡す行の名前: ID か、まだ無ければその候補。
-pub(super) fn row_name(mark: &store::EntryMark) -> Option<&str> {
-    mark.id.as_deref().or(mark.candidate.as_deref())
-}
-
-/// 引用した行を、スマホの画面に渡す形（箱と札で同じ）。`text` は読み上げの 1 行（前の版の画面は、これを札に出す）。
-/// `part` は引用した所で、スマホは中を見ずに、送るときにそのまま返す。一部だけの引用なら、`tag`（「一部」）と `cited`（その所の
-/// 書き出し）を分けて渡す。`head` は、この 2 つを知らない前の版の画面のための、つないだ形。
-pub(super) fn for_phone(
-    l: &L10n,
-    (id, part): (&str, Option<Part>),
-    view: &quote::QuoteView,
-) -> serde_json::Value {
-    serde_json::json!({
-        "id": id,
-        "part": part.map(Part::to_value),
-        "text": truncate_chars(&view.boxed_label(l), 200),
-        "who": view.name,
-        "clock": view.clock,
-        "head": truncate_chars(&view.tagged_head(), 200),
-        "tag": view.tag,
-        "cited": view.tag.as_ref().map(|_| truncate_chars(&view.head, 200)),
-        "code": view.icon == Some(Icon::Code),
-        // 会話に残っていない（押しても飛ばない）。
-        "gone": view.clock.is_none(),
-    })
-}
-
-/// 会話の行と、その印と時刻。
-#[derive(Clone, Copy)]
-pub(super) struct Rows<'a> {
-    pub items: &'a [ChatItem],
-    pub marks: &'a EntryMarks,
-    pub times: &'a [u64],
-}
 
 impl Rows<'_> {
     /// 字を選んだ行の名前（`agent` はエージェントの画面の番号）。
@@ -62,48 +25,6 @@ impl Rows<'_> {
         let plain = matches!(item, ChatItem::User(_));
         picked.part(&self.owner(agent, at), quotable(item)?, plain)
     }
-
-    /// 引用した行の、出す中身。会話に残っていなければ、そのことだけを出します（消した投稿とは言わない）。
-    pub(super) fn quote_view(
-        &self,
-        l: &L10n,
-        people: &People,
-        (id, part): (&str, Option<Part>),
-        now: u64,
-    ) -> quote::QuoteView {
-        let found = place(self.marks, id)
-            .and_then(|at| Some((at, self.items.get(at)?)))
-            .and_then(|(at, item)| Some((at, item, quotable(item)?)));
-        let Some((at, item, text)) = found else {
-            return quote::QuoteView {
-                author: Member::User,
-                name: String::new(),
-                icon: None,
-                tag: None,
-                head: l.t("quote_entry_gone"),
-                clock: None,
-            };
-        };
-        let mine = matches!(item, ChatItem::User(_));
-        let (author, name) = if mine { &people.user } else { &people.agent };
-        // 時刻の分からない古い行は、時刻を空にする（飛べることは変わらない）。
-        let clock = self.times.get(at).filter(|at| **at > 0);
-        quote::QuoteView {
-            author: author.clone(),
-            name: name.clone(),
-            icon: text.trim_start().starts_with("```").then_some(Icon::Code),
-            tag: None,
-            head: body_preview(text),
-            clock: Some(clock.map_or_else(String::new, |at| post_clock(*at, now))),
-        }
-        .cite(l, &crate::part::cited(text, mine, part))
-    }
-}
-
-/// 1 対 1 の会話の 2 人と、その名前（`@coder`）。
-pub(super) struct People {
-    pub user: (Member, String),
-    pub agent: (Member, String),
 }
 
 /// 会話を描くときに、引用の出し方に使う物。
@@ -184,32 +105,6 @@ pub(super) fn row_actions(
 }
 
 impl Agent {
-    /// スマホに出す行（終わりから `count` 件に入りうる物）のうち、引用できて ID の無い行に、候補を振ります。候補は保存せず、
-    /// 会話をメモリから外すと消えます。
-    pub(super) fn offer_rows(&mut self, count: usize) {
-        let shown = self.items.iter().enumerate().rev();
-        // 考えと補足と、文の無い依頼（ファイルだけ）は、スマホの件数に数えない。
-        let uncounted = |item: &ChatItem| {
-            is_aside_like(item) || matches!(item, ChatItem::User(text) if text.is_empty())
-        };
-        let counted = shown.filter(|(_, item)| !uncounted(item)).take(count);
-        for (at, _) in counted.filter(|(_, item)| quotable(item).is_some()) {
-            let mark = self.item_marks.entry(at).or_default();
-            if row_name(mark).is_none() {
-                mark.candidate = Some(store::new_id());
-            }
-        }
-    }
-
-    /// スマホの画面が `row`（`row_name`）と呼ぶ行の位置と文。
-    pub(super) fn named_row(&self, row: &str) -> Option<(usize, &str)> {
-        let (at, _) = self
-            .item_marks
-            .iter()
-            .find(|(_, mark)| row_name(mark) == Some(row))?;
-        Some((*at, quotable(self.items.get(*at)?)?))
-    }
-
     /// 右クリックのメニュー（引用して返信・本文をコピー）。開いたときの行の ID に結ぶので、開いている間に並びが動いても
     /// 別の行には効かず、その行（今の位置は `at`）が会話から無くなれば閉じます。引用を選んだら、その行の位置を返します。
     pub(super) fn row_menu(
@@ -248,37 +143,9 @@ impl Agent {
         }
         quoted
     }
-
-    pub(super) fn rows(&self) -> Rows<'_> {
-        Rows {
-            items: &self.items,
-            marks: &self.item_marks,
-            times: &self.item_times,
-        }
-    }
 }
 
 impl TanacodeApp {
-    /// 1 対 1 の会話の 2 人。
-    pub(super) fn people(&self, index: usize) -> People {
-        let agent = Member::Agent(self.core.agents[index].key.clone());
-        People {
-            user: (Member::User, self.core.member_name(&Member::User)),
-            agent: (agent.clone(), self.core.member_name(&agent)),
-        }
-    }
-
-    /// 入力欄の札に出す中身。
-    pub(super) fn entry_quote_view(&self, index: usize, quote: &PostQuote) -> quote::QuoteView {
-        let people = self.people(index);
-        self.core.agents[index].rows().quote_view(
-            &self.core.l,
-            &people,
-            (&quote.post, quote.part),
-            store::now_secs(),
-        )
-    }
-
     /// 会話の行を引用します（行の中の字を選んでいれば、その所だけ）。行に ID が無ければ、ここで振って保存します。書いた文と
     /// 添付は残し、引用だけを入れ替えます。
     pub(super) fn quote_entry(&mut self, ui: &Ui, index: usize, at: usize) {
@@ -335,7 +202,7 @@ impl TanacodeApp {
             post: row.to_owned(),
             part,
         };
-        let view = self.entry_quote_view(index, &quote);
+        let view = self.core.entry_quote_view(index, &quote);
         let quote = for_phone(&self.core.l, (row, part), &view);
         // `fit` は、全体の引用になったのが、選んだとおりか、当てられなかったからか（前の版の画面は読み飛ばす）。
         serde_json::json!({ "state": "quoted", "quote": quote, "fit": fit.name() })

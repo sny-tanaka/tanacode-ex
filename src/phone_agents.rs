@@ -119,9 +119,9 @@ impl TanacodeApp {
             .agents
             .iter()
             .map(|(key, name)| {
-                let (avatar, fallback) = self.avatar_of(&Member::Agent(key.clone()));
+                let (avatar, fallback) = self.core.avatar_of(&Member::Agent(key.clone()));
                 faces.entry(avatar.id()).or_insert_with(|| {
-                    json!(avatar::data_url(
+                    json!(crate::face_image::avatar_url(
                         &avatar,
                         fallback,
                         self.core.avatars_dir.as_deref()

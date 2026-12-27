@@ -55,7 +55,7 @@ fn harness(app: TanacodeApp) -> Harness<'static, TanacodeApp> {
         .with_context_setup(theme::apply)
         .build_ui_state(
             |ui, app: &mut TanacodeApp| {
-                app.tick(ui.ctx(), ui.input(|input| input.time));
+                app.tick(ui.input(|input| input.time));
                 app.draw(ui);
                 app.toasts_area(ui.ctx());
             },
@@ -607,7 +607,7 @@ fn 英語の画面では_スタンプとメモの履歴を英語で出す() {
         assert!(!has_japanese(&app.last_error), "{}", app.last_error);
     }
     let l = app.core.l.clone();
-    for stamp in app.stamps() {
+    for stamp in app.core.stamps() {
         let (label, meaning) = (stamp.label(&l), stamp.shown_meaning(&l));
         assert!(
             !has_japanese(&label) && !label.starts_with("stamp_"),
@@ -684,7 +684,7 @@ fn エージェントが_0_件でも_ログインと設定の全部のページ�
 fn スマホにも_スタンプの名前と意味を画面の言語で渡す() {
     let (app, _dir) = app(false);
     let faces: serde_json::Value =
-        serde_json::from_str(&app.phone_faces(&Default::default())).unwrap();
+        serde_json::from_str(&app.core.phone_faces(&Default::default())).unwrap();
     let stamps = faces["stamps"].as_array().unwrap();
     assert_eq!(stamps.len(), stamp::BUILTIN.len());
     for (stamp, (name, _)) in stamps.iter().zip(stamp::BUILTIN) {

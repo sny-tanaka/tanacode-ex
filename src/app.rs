@@ -8790,7 +8790,8 @@ impl TanacodeApp {
             }
             _ => {}
         }
-        if spacer_seen {
+        // 読み込みを待つ間は頼まない（頼むたびに描き直すので、待つ間ずっと描き続けてしまう）。
+        if spacer_seen && !public.widening(&channel.id) {
             self.request(Command::Channels(ChannelsCommand::WidenAbove {
                 channel: channel.id.clone(),
             }));

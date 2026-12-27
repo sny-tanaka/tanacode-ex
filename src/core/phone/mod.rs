@@ -32,6 +32,7 @@ use super::{
     aside_title, for_phone, is_aside_like, permission_plain, permission_title_key, quotable,
     remote_card_id, row_name, sent_files_notice, this_run,
 };
+use crate::core::ListsEffect;
 use crate::{
     channel::Member,
     l10n::L10n,
@@ -182,8 +183,9 @@ impl Core {
                 None => return,
             },
         };
-        self.post_files.get_mut().refresh();
-        self.effects.push(Effect::FilesChanged { folder, change });
+        self.post_files.lock().refresh();
+        self.effects
+            .push(Effect::Lists(ListsEffect::FilesChanged { folder, change }));
     }
 
     /// スマホがつながっている間、一覧と会話を出します。

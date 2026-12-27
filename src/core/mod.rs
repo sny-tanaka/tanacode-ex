@@ -13,6 +13,7 @@ mod asks;
 mod attached;
 mod channels;
 mod clock;
+mod commands;
 mod config;
 mod conversations;
 mod definitions;
@@ -28,6 +29,7 @@ mod online;
 mod phone;
 mod plugins;
 mod posts;
+pub(crate) mod public;
 mod publish;
 mod queue;
 mod quit;
@@ -68,6 +70,10 @@ pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
 pub(crate) use attached::{card_line, info_line, shown_in};
 pub(crate) use channels::ChannelDraft;
 pub(crate) use clock::{Clock, SYNC_TICK};
+pub(crate) use commands::{
+    ChannelsCommand, ChannelsEffect, Command, InputCommand, InputEffect, ListsCommand, ListsEffect,
+    SettingsCommand, SettingsEffect, TalkEffect,
+};
 #[cfg(test)]
 pub(crate) use config::RestartReply;
 pub(crate) use config::os_locales;
@@ -107,9 +113,11 @@ pub(crate) use plugins::{
 pub(crate) use posts::{
     AddedPost, PostChangeError, PostImages, PrefixEdit, ThreadSummary, WorkEndRow,
 };
-pub(crate) use publish::{BODY_PREVIEW_CHARS, Followers, NewPost, body_preview, one_line};
+pub(crate) use publish::{
+    BODY_PREVIEW_CHARS, Followers, NewPost, PLACE_THREAD_CHARS, body_preview, one_line,
+};
 #[cfg(test)]
-pub(crate) use publish::{PLACE_THREAD_CHARS, PREVIEWS_MADE, post_in_history};
+pub(crate) use publish::{PREVIEWS_MADE, post_in_history};
 pub(crate) use queue::wait_icon;
 #[cfg(test)]
 pub(crate) use quit::CLEANUP_EXIT_WAIT;
@@ -136,7 +144,7 @@ pub(crate) use timers::background_news_text;
 pub(crate) use timers::{
     IdleFacts, IdleStep, WALL_CLOCK_CHECK, fit_notice, idle_deadline, idle_step,
 };
-pub(crate) use viewing::{OpenConversations, Screen, Shown, ViewedPlace, Viewing};
+pub(crate) use viewing::{OpenConversations, ReadBottom, Screen, Shown, ViewedPlace, Viewing};
 pub(crate) use window::{KeptPosts, WantError, Widening, head_hidden};
 #[cfg(test)]
 pub(crate) use worktrees::{CleanupOutcome, InUseCheck, PrepareEvent};
@@ -153,6 +161,7 @@ use crate::{
     saved::Saved,
     scheduled::{Message, Origin, Scheduled, ScheduledPost},
     settings::Settings,
+    shared::{Kept, Tracked},
     status::{Presence, UserStatus},
     store::StoredTemplate,
     thread_name::ThreadNames,
@@ -169,27 +178,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Mac の画面とスマホのどちらからでも頼める操作。
-#[derive(Debug)]
-pub(crate) enum Command {
-    /// エージェント定義を保存する（同じ ID なら置き換える）。
-    SaveTemplate(Box<StoredTemplate>),
-    DeleteTemplate {
-        id: String,
-    },
-    /// 予約したメッセージを、時刻を待たずに送る。
-    SendScheduled {
-        id: String,
-    },
-    /// 予約した投稿を、時刻を待たずに投稿する。
-    SendScheduledPost {
-        id: String,
-    },
-}
-
 /// 画面だけができることの依頼。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
+    /// 一覧と受信箱、エディタ、ターミナル、ブラウザ。
+    Lists(ListsEffect),
+    /// チャンネルとスレッド。
+    Channels(ChannelsEffect),
+    /// 会話を読む側。
+    Talk(TalkEffect),
+    /// 入力欄から送る側。
+    Input(InputEffect),
+    /// 設定とダイアログ。
+    Settings(SettingsEffect),
     /// 失敗をトーストで知らせる。
     Failure(Failure),
     /// 失敗を、文にしてトーストで知らせる。
@@ -206,18 +207,6 @@ pub(crate) enum Effect {
         body: String,
         target: NoticeTarget,
     },
-    /// 投稿を削除したので、その投稿の編集をやめ、入力欄の引用から引用した所を落とす。
-    PostDeleted(String),
-    /// 予約が変わったので、予約から作った文を捨てる。
-    ScheduleChanged(ScheduleChange),
-    /// エージェントが接続（ID）を追加したので、設定の画面で開く。
-    ConnectionAdded(String),
-    /// 接続（ID）を削除したので、その接続を変更する欄を閉じる。
-    ConnectionRemoved(String),
-    /// エージェント定義（ID）を削除したので、その定義を変更する欄を閉じる。
-    TemplateDeleted(String),
-    /// コンテキストの大きさの設定が変わったので、設定の画面の欄を合わせる。
-    ContextWindowChanged,
     /// 画面の言葉が変わったので、前の言葉で作った物を捨てる。
     LanguageChanged,
     /// 見ていたエージェントかチャンネルをアーカイブしたので、チャンネル（ID）を出す。`unread` は、移ったときの最初の未読の投稿。
@@ -233,10 +222,6 @@ pub(crate) enum Effect {
         cause: ArchiveCause,
         text: String,
     },
-    /// エージェントが内蔵ブラウザの操作を頼んだので、選んでいるエージェントならブラウザのタブを出す。
-    BrowserAsked { agent: String },
-    /// エージェントの MCP の接続が終わった。`wait` の番号で待っていた入力欄の文があれば、送り直す。
-    McpConnected { agent: String, wait: Option<u64> },
     /// 最後のチャンネルをアーカイブしたので、最初の案内を出す。
     ChannelsGone,
     /// チャンネル（ID）をアーカイブしたことを、「元に戻す」付きのトーストで知らせる。`position` は、一覧の中の元の位置。
@@ -258,13 +243,6 @@ pub(crate) enum Effect {
     StampReplaced(String),
     /// 最初のチャンネル（ID）ができたので開く。
     ChannelOpened(String),
-    /// 判定に使うモデルを決めたので、選びかけの接続を捨てる。
-    JudgeModelChosen,
-    /// スマホが作業フォルダ `folder` のファイルを変えたので、エディタとエクスプローラーに反映する。
-    FilesChanged {
-        folder: Option<PathBuf>,
-        change: crate::remote_contents::Change,
-    },
     /// スマホに出す図を描いて返事をする（描き終わるまでは、まだと返す。スマホが聞き直す）。
     PhoneDiagram {
         source: String,
@@ -272,10 +250,6 @@ pub(crate) enum Effect {
     },
     /// ユーザーの名前を変えたので、名前を決める案内を閉じる。
     UserRenamed,
-    /// 投稿（ID）のカードに答えたので、書きかけの回答を捨てる。
-    CardAnswered(String),
-    /// スマホが開いているチャンネル（ID）の、前の投稿を読み足せなかった。
-    WidenFailed { channel: String, reason: String },
     /// Mac で取り込んだ会話のエージェントを開く。
     AgentSelected(String),
     /// 既定のブラウザで URL を開く。
@@ -332,11 +306,11 @@ pub(crate) struct Core {
     pub db: Option<Db>,
     /// データ領域（消したチャンネルの画像とアバターのファイルを消すのに使う）。無ければファイルは消さない。
     pub data_dir: Option<PathBuf>,
-    pub settings: Settings,
+    pub settings: Kept<Settings>,
     /// 既定のモデル（既定の接続は `settings.provider`）。
     pub model: String,
     /// エージェント定義（どのチャンネルでも使える）。
-    pub templates: Vec<StoredTemplate>,
+    pub templates: Kept<Vec<StoredTemplate>>,
     /// エージェントのメモ（データベースと同じファイルを別の接続で開いたもの）。
     pub memo: MemoStore,
     /// ワークフローの実行の保存先。
@@ -371,11 +345,11 @@ pub(crate) struct Core {
     usage_resume_bases: HashMap<String, (u64, u64)>,
     usage_resume_seq: u64,
     /// 開いている（アーカイブしていない）チャンネル。
-    pub channels: Vec<Channel>,
+    pub channels: Tracked<Channel>,
     /// 後で見る投稿（`crate::saved`。受信箱の「後で」に並べ、時刻が来たら知らせる）。
-    pub saved: Saved,
+    pub saved: Kept<Saved>,
     /// 人がスレッドに付けた名前（`crate::thread_name`。場所の名前・スレッドの見出し・スレッドの行・⌘K に出す）。
-    pub thread_names: ThreadNames,
+    pub thread_names: Kept<ThreadNames>,
     /// メモリに持っていない投稿を読む接続。作成・復元したチャンネルにも付ける（`Channel::archive`）。
     pub post_archive: PostArchive,
     /// チャンネルごとの、最後に保存した（か DB から読んだ）ときの投稿の並びの番号（`channel_counts::Posts::rev`）。違えば
@@ -449,12 +423,15 @@ pub(crate) struct Core {
     /// 画面が動いていない間も進む時計。
     pub clock: Clock,
     pub l: L10n,
-    pub agents: Vec<Agent>,
+    pub agents: Tracked<Agent>,
     pub next_agent_id: u64,
     /// アーカイブした（チャンネルから抜けた）エージェント。過去の投稿の名前と、名前の重なりに使います。
-    pub archived_agents: HashMap<String, ArchivedAgent>,
+    pub archived_agents: Kept<HashMap<String, ArchivedAgent>>,
     /// 作業ごとの、元になった人の依頼の記録。
     pub works: crate::work_words::Works,
+    /// 最後に会話が必要だった（開いていた・動いていた）時刻（エージェントの `id` ごと）。読んだばかりの会話は無く、次の
+    /// 見回りから数え始める（`release_conversations`）。毎回書くので、`Agent` には入れない（全員を比べ直すことになる）。
+    pub conversations_needed: HashMap<u64, f64>,
     /// DB から読めなかった会話（エージェントの鍵と、わけ）。見回り（`release_conversations`）とスマホの写しは読み直さず、
     /// スマホには読めなかったことを返す。開き直す（`select_agent`）と読み直す。
     pub failed_reads: HashMap<String, String>,
@@ -505,13 +482,13 @@ pub(crate) struct Core {
     /// エージェントごとのウォークスルー。
     pub walkthroughs: crate::walkthrough::Walkthroughs,
     /// 会話と投稿の訳文。描きながら頼むので、読むだけの所からも変えられるようにする。
-    pub translations: std::cell::RefCell<crate::translate::Translations>,
+    pub translations: crate::shared::Shared<crate::translate::Translations>,
     /// 読めなかったプラグインと、CLI への依頼。
     pub plugins: plugins::Plugins,
     /// 投稿の本文と、付いたファイルのパスが実在するかの覚え。描きながら頼むので、読むだけの所からも変えられるようにする。
-    pub post_files: std::cell::RefCell<crate::post_files::Store>,
+    pub post_files: crate::shared::Shared<crate::post_files::Store>,
     /// 保存先のファイルの、画面に出す中身（名前ごと。初めて出すときに調べる）。
-    pub attached_shown: std::cell::RefCell<HashMap<String, crate::post_file::Shown>>,
+    pub attached_shown: crate::shared::Shared<HashMap<String, crate::post_file::Shown>>,
     /// 停止を押して、終わるのを待っているバックグラウンドのコマンドの ID。
     pub task_stopping: HashSet<String>,
     /// スマホの待ち受け（API サーバー）とのやり取り。
@@ -618,8 +595,8 @@ impl Core {
             db,
             data_dir,
             model: settings.model.clone().unwrap_or_default(),
-            settings,
-            templates,
+            settings: Kept::new(settings),
+            templates: Kept::new(templates),
             memo,
             workflows,
             presence: Presence::default(),
@@ -633,9 +610,9 @@ impl Core {
             wakeup_revision: u64::MAX,
             usage_resume_bases: HashMap::new(),
             usage_resume_seq: 0,
-            channels,
-            saved,
-            thread_names,
+            channels: channels.into(),
+            saved: Kept::new(saved),
+            thread_names: Kept::new(thread_names),
             post_archive,
             saved_posts,
             unflushed: HashSet::new(),
@@ -672,9 +649,10 @@ impl Core {
             clock: Clock::default(),
             l,
             next_agent_id: agents.len() as u64 + 1,
-            agents,
-            archived_agents,
+            agents: agents.into(),
+            archived_agents: Kept::new(archived_agents),
             works: Default::default(),
+            conversations_needed: HashMap::new(),
             failed_reads: HashMap::new(),
             stalled_inboxes: HashMap::new(),
             queue_ends: VecDeque::new(),
@@ -701,7 +679,7 @@ impl Core {
             walkthroughs: Default::default(),
             plugins: Default::default(),
             // 使うかは画面の言葉で決まる（`load_translations`）。
-            translations: std::cell::RefCell::new(crate::translate::Translations::new(false)),
+            translations: crate::shared::Shared::new(crate::translate::Translations::new(false)),
             post_files: Default::default(),
             attached_shown: Default::default(),
             task_stopping: HashSet::new(),
@@ -738,24 +716,6 @@ impl Core {
             } else {
                 crate::app_update::relaunch_after_exit
             },
-        }
-    }
-
-    /// 操作を行います。失敗は [`Effect`] でも知らせます。
-    pub(crate) fn run(&mut self, command: Command) -> Result<(), Failure> {
-        match command {
-            Command::SaveTemplate(template) => self.save_template(*template),
-            Command::DeleteTemplate { id } => self.delete_template(&id),
-            Command::SendScheduled { id } => {
-                self.scheduled.send_now(&id);
-                self.schedule_checked = 0;
-                Ok(())
-            }
-            Command::SendScheduledPost { id } => {
-                self.scheduled.send_post_now(&id);
-                self.schedule_checked = 0;
-                Ok(())
-            }
         }
     }
 

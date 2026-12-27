@@ -4,6 +4,7 @@
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
 use crate::core::flow::workflow_groups;
+use crate::core::public::Public;
 use crate::core::tasks::TASK_TICK;
 use crate::core::tasks::flow_state;
 use crate::core::usage::{
@@ -23,6 +24,10 @@ use crate::core::{
     ArchiveKind, Archived, Called, ChannelDraft, ExportDialog, Hold, InviteChoice, PersonaImport,
     StampDraft, agent_settings, elicitation_problem, failure_reason, import_folder, localized_text,
     template_avatar,
+};
+use crate::core::{
+    ChannelsCommand, ChannelsEffect, InputCommand, InputEffect, ListsCommand, ListsEffect,
+    ReadBottom, SettingsCommand, SettingsEffect, TalkEffect,
 };
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
@@ -975,6 +980,11 @@ struct AddAgents {
 pub(crate) struct TanacodeApp {
     /// 画面から切り離したデータと処理。最初に手放し、非同期の実行環境（`Core::rt`）をほかのフィールドより先に止める。
     core: Core,
+    /// コアが公開した状態。コアを直接読む所を、場所ごとにこちらへ替えていく（`crate::core::public`）。
+    public: Arc<Public>,
+    /// 描いている途中か（公開した状態が、コアより 1 フレーム古くてよい間）。
+    #[cfg(all(test, debug_assertions))]
+    drawing: bool,
     /// 裏から画面を起こす起こし方の札（`crate::wake`）。画面を捨てたら外れます。
     _wake_installed: crate::wake::Installed,
     /// 会話の列に前に出した相手（`drop_selection_on_switch`）。
@@ -1031,8 +1041,11 @@ pub(crate) struct TanacodeApp {
     last_error: String,
     agent_views: AgentViews,
     /// 入力や送信の対象で、エクスプローラーが見るセッション。チャンネルを出している間はそのチャンネルマスター。
-    active: usize,
+    /// エージェントの ID で持つ（`None` は、まだ選んでいない。最初のエージェントを指す）。
+    active: Option<String>,
     view: OpenView,
+    /// 投稿の一覧が、前の描画で一番下まで表示されていたか（コアが既読を進める判定に使う）。
+    read_bottom: ReadBottom,
     /// 右ペインに開いているスレッド（中央のチャンネルの、根の投稿の ID）。
     open_thread: Option<String>,
     /// チャンネルを見ている間、右の作業台にフォルダを映すメンバー（チャンネルの ID ごと。アプリを閉じるまで）。
@@ -1306,7 +1319,7 @@ pub(crate) struct TanacodeApp {
     /// 映しているタブの、前のフレームで引いた位置（タブの表を使っている最中で引けないときに使う）。
     browser_pick_at: Option<usize>,
     /// 描いている間だけ、`active` の代わりに入力や送信の対象にするセッション。
-    focus: Option<usize>,
+    focus: Option<String>,
     explorer: Explorer,
     editor: Editor,
     /// タイトルバーのアイコン（初めて描くときに読み込みます）。
@@ -1635,12 +1648,16 @@ impl TanacodeApp {
             browsers: browsers.clone(),
             background,
         });
+        let public = Arc::new(Public::of(&core));
         let mut app = Self {
             _wake_installed: wake_installed,
             shown_place: ShownPlace::default(),
             row_heights: virtual_rows::Registry::default(),
             row_heights_epoch: 0,
             core,
+            public,
+            #[cfg(all(test, debug_assertions))]
+            drawing: false,
             toasts: {
                 let mut toasts = Toasts::default();
                 if let Some(problem) = status {
@@ -1663,7 +1680,8 @@ impl TanacodeApp {
             composing_in: None,
             escape: composer::EscapeOwner::Focused(None),
             agent_views: AgentViews::default(),
-            active: 0,
+            active: None,
+            read_bottom: ReadBottom::default(),
             view: OpenView::Channel(None),
             open_thread: None,
             member_folders: HashMap::new(),
@@ -1861,7 +1879,7 @@ impl TanacodeApp {
         app.remote_form.port = app.core.settings.remote_port.to_string();
         app.apply_remote();
         app.core.post_files =
-            std::cell::RefCell::new(crate::post_files::Store::new(repaint_of(ctx)));
+            crate::shared::Shared::new(crate::post_files::Store::new(repaint_of(ctx)));
         app.core.load_translations(is_ja);
         if !app.core.channels.is_empty() {
             // 最後に動きのあったチャンネルを開く。
@@ -1876,7 +1894,55 @@ impl TanacodeApp {
 
     /// いま入力や送信の対象にしている会話。ふだんは選んでいる会話で、中央のチャンネルを描く間はそのチャンネル。
     fn current(&self) -> usize {
-        self.focus.unwrap_or(self.active)
+        self.position(self.focus.as_ref().or(self.active.as_ref()))
+    }
+
+    /// 選んでいるエージェント（`active`）の位置。描いている間の対象（`focus`）は見ません。
+    fn active_index(&self) -> usize {
+        self.position(self.active.as_ref())
+    }
+
+    fn position(&self, agent: Option<&String>) -> usize {
+        agent
+            .and_then(|key| self.core.agent_index(key))
+            .unwrap_or_default()
+    }
+
+    /// エージェント（位置）を選びます。
+    fn select(&mut self, index: usize) {
+        self.active = self.agent_key(index);
+    }
+
+    fn agent_key(&self, index: usize) -> Option<String> {
+        Some(self.core.agents.get(index)?.key.clone())
+    }
+
+    /// いま入力や送信の対象にしているエージェントの ID（`current` と同じ相手）。1 人もいなければ `None`。
+    fn current_agent(&self) -> Option<&str> {
+        let chosen = self.focus.as_ref().or(self.active.as_ref());
+        chosen
+            .or_else(|| Some(&self.core.agents.first()?.key))
+            .map(String::as_str)
+    }
+
+    /// 中央に出しているエージェントの ID。
+    fn open_agent(&self) -> Option<&str> {
+        match &self.view {
+            OpenView::Agent(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// 中央に出しているチャンネルの ID。まだ選んでいなければ、一覧の最初のチャンネル。
+    ///
+    /// 作ったばかりのチャンネルなど、公開した状態にまだ無い ID も返します。読む側は「まだ無い」と扱い、ほかのチャンネルに
+    /// 替えません。
+    fn open_channel(&self) -> Option<&str> {
+        match &self.view {
+            OpenView::Channel(Some(id)) => Some(id),
+            OpenView::Channel(None) => Some(&self.core.channels.first()?.id),
+            _ => None,
+        }
     }
 
     /// エージェント（位置）の、画面だけの状態。
@@ -1919,7 +1985,8 @@ impl TanacodeApp {
 
     /// `index` の会話を対象にして描きます。
     fn with_focus<R>(&mut self, index: usize, draw: impl FnOnce(&mut Self) -> R) -> R {
-        let saved = self.focus.replace(index);
+        let key = self.agent_key(index);
+        let saved = std::mem::replace(&mut self.focus, key);
         let result = draw(self);
         self.focus = saved;
         result
@@ -2008,7 +2075,7 @@ impl TanacodeApp {
     /// 追加フォルダを選んで足します（入力欄の下のフォルダのボタン）。
     fn add_folder(&mut self) {
         if self.agent().workspace.is_none() {
-            self.notify_error(self.core.l.t("added_folder_no_workspace"));
+            self.notify_error(self.public.l.t("added_folder_no_workspace"));
             return;
         }
         self.pick(picker::Purpose::AddedFolder {
@@ -2031,7 +2098,7 @@ impl TanacodeApp {
             Ok(_) => true,
             Err(error) => {
                 self.notify_warning(
-                    self.core
+                    self.public
                         .l
                         .t("file_open_failed")
                         .replace("{path}", &path.to_string_lossy())
@@ -2067,7 +2134,7 @@ impl TanacodeApp {
             }
             OutsideAction::AddFolder(path) => {
                 let Some(workspace) = self.core.agents[index].workspace.clone() else {
-                    self.notify_error(self.core.l.t("added_folder_no_workspace"));
+                    self.notify_error(self.public.l.t("added_folder_no_workspace"));
                     return;
                 };
                 let added = self.add_folder_path(index, &workspace, &path);
@@ -2180,7 +2247,7 @@ impl TanacodeApp {
 
     /// `notify_failure` と同じく知らせ、エージェントなどへの返事に入れる 1 行の文も返します。
     fn report_failure(&mut self, key: &str, error: impl std::fmt::Display) -> String {
-        let text = self.core.l.t(key);
+        let text = self.public.l.t(key);
         let detail = error.to_string();
         let line = failure_line(&text, &detail);
         #[cfg(test)]
@@ -2193,8 +2260,38 @@ impl TanacodeApp {
 
     /// コアに操作を頼み、結果を `settle` します。
     fn command(&mut self, command: Command) -> Result<(), String> {
-        let result = self.core.run(command);
+        let mut shown = self.shown_now();
+        let result = self.on_core(|core| core.run(command, &mut shown));
         self.settle(result)
+    }
+
+    /// コアに操作を頼みます。結果は、次のフレームの公開した状態か [`Effect`] で届きます。
+    ///
+    /// 今は同じスレッドですぐに行いますが、コアが別のスレッドになっても同じ書き方で動くよう、結果をその場で読みません。
+    fn request(&mut self, command: Command) {
+        let mut shown = self.shown_now();
+        // 失敗は `Effect` で届く。
+        let _ = self.core.run(command, &mut shown);
+        self.ctx.request_repaint();
+    }
+
+    /// 公開した状態。描く処理は始めに 1 回だけ取り、描き終わるまで同じ物を読みます。
+    fn snapshot(&self) -> Arc<Public> {
+        #[cfg(all(test, debug_assertions))]
+        self.check_public();
+        Arc::clone(&self.public)
+    }
+
+    /// フレームの外で、公開していない変更があるまま読んでいないかを確かめます（古い内容を確かめるテストにしないため）。
+    #[cfg(all(test, debug_assertions))]
+    fn check_public(&self) {
+        if !self.drawing {
+            assert_eq!(
+                self.public.differs(&self.core),
+                None,
+                "公開する前に読みました（コアを直接変えたら update_public を呼ぶ）"
+            );
+        }
     }
 
     /// 画面の今の様子（作業を始めるときに渡す）。
@@ -2203,15 +2300,8 @@ impl TanacodeApp {
             now,
             place: self.viewed_place(),
             screen: self.shown_place(),
-            conversation: match self.view() {
-                View::Agent(index) => Some(self.core.agents[index].key.clone()),
-                _ => None,
-            },
-            selected: self
-                .core
-                .agents
-                .get(self.current())
-                .map(|agent| agent.key.clone()),
+            conversation: self.open_agent().map(str::to_owned),
+            selected: self.current_agent().map(str::to_owned),
         }
     }
 
@@ -2221,15 +2311,12 @@ impl TanacodeApp {
 
     /// 画面が使っている会話（メモリから外さない）。
     fn open_conversations(&self) -> OpenConversations {
-        let key = |index: usize| Some(self.core.agents.get(index)?.key.clone());
         let exporting = self.exporting.as_ref();
-        let used = exporting.and_then(|dialog| key(dialog.agent));
-        let center = match self.view() {
-            View::Agent(index) => key(index),
-            _ => None,
-        };
+        let used = exporting.and_then(|dialog| self.agent_key(dialog.agent));
+        let active = self.agent_key(self.active_index());
+        let center = self.open_agent().map(str::to_owned);
         OpenConversations {
-            shown: key(self.active).into_iter().chain(center).collect(),
+            shown: active.into_iter().chain(center).collect(),
             used: used.into_iter().collect(),
         }
     }
@@ -2528,31 +2615,20 @@ impl TanacodeApp {
 
     /// コアの処理が画面に頼んだことを、頼まれた順に行います。
     fn show_effects(&mut self) {
+        // `Effect` で移る先を公開した状態から探せるよう、必ず先に公開する。
+        self.update_public();
         for effect in self.core.take_effects() {
             match effect {
+                Effect::Lists(effect) => self.show_lists_effect(effect),
+                Effect::Channels(effect) => self.show_channels_effect(effect),
+                Effect::Talk(effect) => self.show_talk_effect(effect),
+                Effect::Input(effect) => self.show_input_effect(effect),
+                Effect::Settings(effect) => self.show_settings_effect(effect),
                 Effect::Failure(Failure { key, detail }) => self.notify_failure(key, detail),
                 Effect::Error(text) => self.notify_error(text),
                 Effect::Warning(text) => self.notify_warning(text),
                 Effect::Success(text) => self.notify_ok(text),
                 Effect::Info(text) => self.toasts.info(text),
-                Effect::ConnectionAdded(id) => self.show_added_connection(&id),
-                Effect::ConnectionRemoved(id) => {
-                    let form = self.connection_form.as_ref();
-                    if form.and_then(|form| form.editing.as_ref()) == Some(&id) {
-                        self.connection_form = None;
-                    }
-                }
-                Effect::TemplateDeleted(id) => {
-                    let profile = self.agent_profile.as_ref();
-                    if profile.is_some_and(|profile| profile.template == id) {
-                        self.agent_profile = None;
-                    }
-                }
-                Effect::ContextWindowChanged => {
-                    let window = self.core.settings.context_window;
-                    self.context_window_input =
-                        window.map(|size| size.to_string()).unwrap_or_default();
-                }
                 Effect::ChannelShown { channel, unread } => {
                     if let Some(index) = self.core.channel_index(&channel) {
                         self.enter_channel(index, true, unread);
@@ -2571,13 +2647,6 @@ impl TanacodeApp {
                     self.toasts
                         .undoable(icon, text, UndoAction::ArchivedAgent { key, position });
                 }
-                Effect::BrowserAsked { agent } => {
-                    // 右の枠は、選んでいるセッションのもの。
-                    if self.core.agent_index(&agent) == Some(self.current()) {
-                        self.tab = WorkbenchTab::Browser;
-                    }
-                }
-                Effect::McpConnected { agent, wait } => self.mcp_connected(&agent, wait),
                 Effect::ChannelsGone => {
                     self.leave_thread();
                     self.set_view(View::Channel(0));
@@ -2623,20 +2692,10 @@ impl TanacodeApp {
                         self.select_channel(index);
                     }
                 }
-                Effect::JudgeModelChosen => self.judge_connection_pending = None,
-                Effect::FilesChanged { folder, change } => self.files_changed(folder, &change),
                 Effect::PhoneDiagram { source, answer } => {
                     answer.send(self.diagram_for_phone(&source));
                 }
                 Effect::UserRenamed => self.profile_step.close(),
-                Effect::CardAnswered(post) => {
-                    self.card_forms.borrow_mut().remove(&post);
-                }
-                Effect::WidenFailed { channel, reason } => {
-                    if let Some(index) = self.core.channel_index(&channel) {
-                        self.widen_failed(index, reason);
-                    }
-                }
                 Effect::AgentSelected(key) => {
                     if let Some(index) = self.core.agent_index(&key) {
                         self.enter_agent(index);
@@ -2661,12 +2720,6 @@ impl TanacodeApp {
                     body,
                     target,
                 } => self.show_os_notice(subtitle, body, target),
-                Effect::PostDeleted(post) => self.forget_deleted_post(&post),
-                Effect::ScheduleChanged(ScheduleChange::None) => {}
-                Effect::ScheduleChanged(ScheduleChange::All) => self.schedule_texts.clear(),
-                Effect::ScheduleChanged(ScheduleChange::Ids(ids)) => {
-                    self.schedule_texts.retain(|id, _| !ids.contains(id));
-                }
             }
         }
     }
@@ -2769,6 +2822,11 @@ impl TanacodeApp {
         self.on_core(|core| core.begin_update_wait(now, after));
     }
 
+    /// コアの今の状態を公開します。
+    fn update_public(&mut self) {
+        self.core.update_public(&mut self.public);
+    }
+
     /// コアの処理を行い、画面に頼んだことを続けて行います。
     fn on_core<R>(&mut self, work: impl FnOnce(&mut Core) -> R) -> R {
         let result = work(&mut self.core);
@@ -2805,7 +2863,7 @@ impl TanacodeApp {
     /// コアの処理が画面に頼んだことを行い、失敗は返事に入れる 1 行の文にします。
     fn settle(&mut self, result: Result<(), Failure>) -> Result<(), String> {
         self.show_effects();
-        result.map_err(|failure| failure_line(&self.core.l.t(failure.key), &failure.detail))
+        result.map_err(|failure| failure_line(&self.public.l.t(failure.key), &failure.detail))
     }
 
     /// 失敗ではないが、知っておいてほしいことを知らせます（閉じるまで残す）。
@@ -2816,8 +2874,8 @@ impl TanacodeApp {
     /// トーストを描き、「元に戻す」と、消えたときの本当の操作を行います。
     fn toasts_area(&mut self, ctx: &egui::Context) {
         let labels = ToastLabels {
-            undo: self.core.l.t("undo"),
-            close: self.core.l.t("toast_dismiss"),
+            undo: self.public.l.t("undo"),
+            close: self.public.l.t("toast_dismiss"),
         };
         for event in self.toasts.show(ctx, &labels) {
             match event {
@@ -2842,7 +2900,7 @@ impl TanacodeApp {
                     .core
                     .delete_in_progress(crate::archive_retention::Kind::Agent, &key)
                 {
-                    self.notify_warning(self.core.l.t("archive_restore_deleting"));
+                    self.notify_warning(self.public.l.t("archive_restore_deleting"));
                     return;
                 }
                 // アーカイブの窓で先に戻していたら、何もしない。
@@ -2854,7 +2912,7 @@ impl TanacodeApp {
                     return;
                 }
                 if !self.restore_agent(&key) {
-                    self.notify_error(self.core.l.t("undo_failed"));
+                    self.notify_error(self.public.l.t("undo_failed"));
                     return;
                 }
                 // チャンネルのメンバーの中の、元の位置に戻す。
@@ -2871,11 +2929,11 @@ impl TanacodeApp {
                 match self.try_restore_channel(&id) {
                     Ok(()) => {}
                     Err(RestoreRefusal::Deleting) => {
-                        self.notify_warning(self.core.l.t("archive_restore_deleting"));
+                        self.notify_warning(self.public.l.t("archive_restore_deleting"));
                         return;
                     }
                     Err(RestoreRefusal::Unavailable) => {
-                        self.notify_error(self.core.l.t("undo_failed"));
+                        self.notify_error(self.public.l.t("undo_failed"));
                         return;
                     }
                 }
@@ -2908,7 +2966,7 @@ impl TanacodeApp {
                 if let Err(key) =
                     self.on_core(|core| core.undo_master_swap(&channel, &previous, &replaced_by))
                 {
-                    self.notify_warning(self.core.l.t(key));
+                    self.notify_warning(self.public.l.t(key));
                 }
             }
             UndoAction::RemovedCredentialLink { link, position } => {
@@ -2979,7 +3037,7 @@ impl TanacodeApp {
     /// 画像をデータ領域に取り込みます。取り込めなければ、理由を知らせて `None` を返します。
     fn import_avatar_image(&mut self, source: &Path) -> Option<Avatar> {
         let Some(dir) = self.core.avatars_dir.clone() else {
-            self.notify_error(self.core.l.t("avatar_failed"));
+            self.notify_error(self.public.l.t("avatar_failed"));
             return None;
         };
         match avatar::import(source, &dir) {
@@ -3055,7 +3113,7 @@ impl TanacodeApp {
                 self.core.agents[index].created_at
             });
         let time = post_clock(joined, store::now_secs());
-        conversation::event_row(ui, &event.row(&self.core.l, Some(time)));
+        conversation::event_row(ui, &event.row(&self.public.l, Some(time)));
     }
 
     /// チャンネルの終わりの出来事: いま作業しているメンバー（作業を始めた）と、アーカイブしたこと。
@@ -3078,12 +3136,12 @@ impl TanacodeApp {
         {
             let name = format!("@{}", agent.name);
             let event = conversation::ChannelEvent::Started { name: &name };
-            conversation::event_row(ui, &event.row(&self.core.l, None));
+            conversation::event_row(ui, &event.row(&self.public.l, None));
         }
         if channel.archived {
             conversation::event_row(
                 ui,
-                &conversation::ChannelEvent::Archived.row(&self.core.l, None),
+                &conversation::ChannelEvent::Archived.row(&self.public.l, None),
             );
         }
     }
@@ -3174,7 +3232,7 @@ impl TanacodeApp {
         if work.is_empty() {
             return;
         }
-        let l = &self.core.l;
+        let l = &self.public.l;
         let mut stop = None;
         let rows = ui.vertical(|ui| {
             // 停止のボタンが縦に接しないよう、行の間を空ける。
@@ -3262,7 +3320,7 @@ impl TanacodeApp {
         let workspace = self
             .core
             .agents
-            .get(self.active)
+            .get(self.active_index())
             .and_then(|agent| agent.workspace.clone())
             .or_else(|| settings_workspace(&self.core.settings));
         let draft = ChannelDraft {
@@ -3271,7 +3329,7 @@ impl TanacodeApp {
             ..ChannelDraft::default()
         };
         if let Err(problem) = self.create_channel_with(&draft) {
-            self.notify_error(self.core.l.t(problem));
+            self.notify_error(self.public.l.t(problem));
         }
     }
 
@@ -3344,7 +3402,7 @@ impl TanacodeApp {
             return;
         }
         let text = self
-            .core
+            .public
             .l
             .t("channel_folder_missing")
             .replace("{channel}", &channel.name);
@@ -3455,7 +3513,9 @@ impl TanacodeApp {
     }
 
     fn try_store_template(&mut self, template: StoredTemplate) -> Result<(), String> {
-        self.command(Command::SaveTemplate(Box::new(template)))
+        self.command(Command::Settings(SettingsCommand::SaveTemplate(Box::new(
+            template,
+        ))))
     }
 
     /// テンプレを消します。作ったエージェントはそのまま残ります。
@@ -3464,7 +3524,9 @@ impl TanacodeApp {
     }
 
     fn try_delete_template(&mut self, id: &str) -> Result<(), String> {
-        self.command(Command::DeleteTemplate { id: id.to_owned() })
+        self.command(Command::Settings(SettingsCommand::DeleteTemplate {
+            id: id.to_owned(),
+        }))
     }
 
     /// アーカイブしたチャンネルを一覧に戻します。開いているチャンネルと名前が重なれば、番号を付けます。
@@ -3474,7 +3536,7 @@ impl TanacodeApp {
         match self.try_restore_channel(id) {
             Ok(()) => true,
             Err(RestoreRefusal::Deleting) => {
-                self.notify_warning(self.core.l.t("archive_restore_deleting"));
+                self.notify_warning(self.public.l.t("archive_restore_deleting"));
                 false
             }
             Err(RestoreRefusal::Unavailable) => false,
@@ -3497,7 +3559,7 @@ impl TanacodeApp {
                 if self.openable_or_warn(&path) {
                     self.open_file_link(&path, line);
                 } else {
-                    self.core.post_files.get_mut().refresh();
+                    self.core.post_files.lock().refresh();
                 }
             }
             PostAction::NameThread(root) => self.start_naming_thread(root),
@@ -3520,7 +3582,7 @@ impl TanacodeApp {
             PostAction::SaveEdit { post, text } => {
                 let text = text.trim().to_owned();
                 if text.is_empty() {
-                    self.notify_error(self.core.l.t("edit_empty"));
+                    self.notify_error(self.public.l.t("edit_empty"));
                     return;
                 }
                 match self.on_core(|core| core.edit_own_post(index, &post, text)) {
@@ -3545,7 +3607,7 @@ impl TanacodeApp {
                 let channel = self.core.channels[index].id.clone();
                 if on {
                     self.core.saved.save(&post, &channel, store::now_secs());
-                    self.notify_ok(self.core.l.t("saved_added"));
+                    self.notify_ok(self.public.l.t("saved_added"));
                 } else {
                     self.core.saved.remove(&post);
                 }
@@ -3558,7 +3620,7 @@ impl TanacodeApp {
                     Some(at) => {
                         self.core.saved.remind(&post, &channel, at, now);
                         let text = self
-                            .core
+                            .public
                             .l
                             .t("saved_remind_set")
                             .replace("{time}", &post_clock(at, now));
@@ -3632,7 +3694,7 @@ impl TanacodeApp {
         }
         let index = index.min(images.len() - 1);
         let count = images.len();
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         // 何枚目かは、下の操作の間に出す。
         let title = l.t("image_viewer_title");
         let close_label = l.t("close");
@@ -3772,7 +3834,7 @@ impl TanacodeApp {
         let Some(agent) = self.core.agents.get(dialog.agent) else {
             return;
         };
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         let entries = self
             .core
             .entries_with_notes(agent.items.iter().map(entry).collect());
@@ -3880,7 +3942,7 @@ impl TanacodeApp {
     /// 区別せずに）選んで、作業フォルダの `.claude/settings.local.json` に書く（Claude Code と同じ。次の依頼から効く）。
     fn output_style_command(&mut self, index: usize, name: &str) {
         let Some(workspace) = self.core.agents[index].workspace.clone() else {
-            self.notify_error(self.core.l.t("channel_folder_choose"));
+            self.notify_error(self.public.l.t("channel_folder_choose"));
             return;
         };
         let roots = crate::skills::Roots::of(&workspace, &self.core.agents[index].added_folders);
@@ -3894,7 +3956,7 @@ impl TanacodeApp {
                 .chain(styles.iter().map(|style| style.name.clone()))
                 .collect();
             (
-                self.core
+                self.public
                     .l
                     .t("output_style_list")
                     .replace("{current}", &current)
@@ -3910,7 +3972,7 @@ impl TanacodeApp {
             };
             match chosen {
                 None => (
-                    self.core
+                    self.public
                         .l
                         .t("output_style_unknown")
                         .replace("{name}", name),
@@ -3918,14 +3980,18 @@ impl TanacodeApp {
                 ),
                 Some(chosen) => match crate::output_styles::save_choice(&workspace, &chosen) {
                     Ok(()) => {
-                        let mut text = self.core.l.t("output_style_set").replace("{name}", &chosen);
+                        let mut text = self
+                            .public
+                            .l
+                            .t("output_style_set")
+                            .replace("{name}", &chosen);
                         // 管理者の設定の `outputStyle` がいちばん先、次にプラグインが決めたスタイル（`force-for-plugin`）が、
                         // 選んだ物より先に効く（`output_styles::active` と同じ順）。
                         if let Some(managed) = crate::output_styles::managed_name(&roots) {
                             text.push(' ');
                             text.push_str(
                                 &self
-                                    .core
+                                    .public
                                     .l
                                     .t("output_style_managed")
                                     .replace("{name}", &managed),
@@ -3936,7 +4002,7 @@ impl TanacodeApp {
                             text.push(' ');
                             text.push_str(
                                 &self
-                                    .core
+                                    .public
                                     .l
                                     .t("output_style_forced")
                                     .replace("{name}", &forced.name),
@@ -3945,7 +4011,7 @@ impl TanacodeApp {
                         (text, NoticeKind::Info)
                     }
                     Err(error) => (
-                        self.core
+                        self.public
                             .l
                             .t("output_style_save_failed")
                             .replace("{reason}", &error),
@@ -3989,11 +4055,11 @@ impl TanacodeApp {
             .find(&post)
             .map(|post| truncate_chars(first_line(&post.text), 60))
             .unwrap_or_default();
-        let title = self.core.l.t("delete_post_title");
+        let title = self.public.l.t("delete_post_title");
         let message = format!("「{preview}」");
-        let note = self.core.l.t("delete_post_note");
-        let close_label = self.core.l.t("close");
-        let confirm_label = self.core.l.t("delete_post_confirm");
+        let note = self.public.l.t("delete_post_note");
+        let close_label = self.public.l.t("close");
+        let confirm_label = self.public.l.t("delete_post_confirm");
         let choice = Confirm {
             id_salt: "delete_post",
             icon: Icon::Trash,
@@ -4029,7 +4095,7 @@ impl TanacodeApp {
     /// （呼んだ側が送る先を外す）。
     fn want_post(&mut self, channel: usize, id: &str) -> Result<bool, ()> {
         self.core.want_post(channel, id).map_err(|error| {
-            let detail = self.core.l.t("posts_unreadable");
+            let detail = self.public.l.t("posts_unreadable");
             match error {
                 WantError::Unreadable => self.notify_failure("post_read_failed", detail),
                 WantError::NotSent => self.widen_failed(channel, detail),
@@ -4174,7 +4240,7 @@ impl TanacodeApp {
     /// 範囲より前の空いた場所が見えたので、範囲を広げます（`Core::widen_for_spacer`）。
     fn widen_for_spacer(&mut self, index: usize) {
         if !self.core.widen_for_spacer(index) {
-            self.widen_failed(index, self.core.l.t("posts_unreadable"));
+            self.widen_failed(index, self.public.l.t("posts_unreadable"));
         }
     }
 
@@ -4223,7 +4289,7 @@ impl TanacodeApp {
                 Done::Build(job, read) => self.window_built(&job, read),
                 Done::Summarize(job, read) => {
                     if let Some(error) = self.core.summarized(&job, read) {
-                        let detail = error.detail(|key| self.core.l.t(key));
+                        let detail = error.detail(|key| self.public.l.t(key));
                         self.notify_failure("post_read_failed", detail);
                     }
                 }
@@ -4234,7 +4300,7 @@ impl TanacodeApp {
                 }
                 Done::Prefetch(job, read) => {
                     if let Some(error) = self.core.bodies_read(&job, read) {
-                        let detail = error.detail(|key| self.core.l.t(key));
+                        let detail = error.detail(|key| self.public.l.t(key));
                         self.notify_failure("post_read_failed", detail);
                     }
                 }
@@ -4272,10 +4338,10 @@ impl TanacodeApp {
         };
         match widening {
             Widening::Unchanged => {}
-            Widening::NotSent => self.widen_failed(index, self.core.l.t("posts_unreadable")),
+            Widening::NotSent => self.widen_failed(index, self.public.l.t("posts_unreadable")),
             // 読めなければ知らせ、送る先と、開こうとしたスレッドを外す（範囲の外のまま残さない）。
             Widening::Unreadable(error) => {
-                let detail = error.detail(|key| self.core.l.t(key));
+                let detail = error.detail(|key| self.public.l.t(key));
                 self.widen_failed(index, detail);
             }
             Widening::Widened { next } => {
@@ -4286,7 +4352,7 @@ impl TanacodeApp {
                 }
                 self.window_changed(index);
                 if !next {
-                    self.widen_failed(index, self.core.l.t("posts_unreadable"));
+                    self.widen_failed(index, self.public.l.t("posts_unreadable"));
                 }
                 // 根が範囲より前だったスレッドの未読の線は、広げたあとに決める。
                 if let (View::Channel(view), Some(root)) =
@@ -4561,7 +4627,7 @@ impl TanacodeApp {
     /// `select_agent` の画面側。
     fn enter_agent(&mut self, index: usize) {
         self.set_view(View::Agent(index));
-        self.active = index;
+        self.select(index);
         self.leave_thread();
         // 場所を変えたその場で下書きをしまう（同じ描画の中で、違う場所の欄に文が入らないように）。
         self.sync_drafts();
@@ -4584,7 +4650,11 @@ impl TanacodeApp {
         let agent = &self.core.agents[self.core.agent_index(key)?];
         (!agent.archived).then(|| markdown::MentionLink {
             agent: agent.key.clone(),
-            tip: self.core.l.t("mention_open").replace("{name}", &agent.name),
+            tip: self
+                .public
+                .l
+                .t("mention_open")
+                .replace("{name}", &agent.name),
         })
     }
 
@@ -4661,8 +4731,8 @@ impl TanacodeApp {
             &self.core.post_files,
             self.post_place(channel, &post.author),
             crate::post_files::Notes {
-                channel: self.core.l.t("post_file_instead"),
-                added: self.core.l.t("post_file_added"),
+                channel: self.public.l.t("post_file_instead"),
+                added: self.public.l.t("post_file_added"),
             },
         )
     }
@@ -4889,7 +4959,7 @@ impl TanacodeApp {
         };
         let Some(place) = places.get(next).cloned() else {
             self.last_await = None;
-            self.toasts.info(self.core.l.t("shortcut_no_question"));
+            self.toasts.info(self.public.l.t("shortcut_no_question"));
             return;
         };
         let rest = places[next + 1..].to_vec();
@@ -5092,7 +5162,7 @@ impl TanacodeApp {
         if let Some(master) = self.core.agent_index(&self.core.channels[index].master) {
             // 作業台（文脈・エクスプローラー）はマスターの会話を見る。
             self.read_conversation(master);
-            self.active = master;
+            self.select(master);
         }
         self.nudge_channel_folder(index);
         self.sync_drafts();
@@ -5301,7 +5371,7 @@ impl TanacodeApp {
         }
         let now = store::now_secs();
         if at <= now {
-            self.notify_error(self.core.l.t("schedule_past"));
+            self.notify_error(self.public.l.t("schedule_past"));
             return;
         }
         let Some(placed) = self.place_attachments("scheduled", &images) else {
@@ -5323,7 +5393,7 @@ impl TanacodeApp {
                 self.clear_attachments(&key);
                 self.sent_draft(&key);
                 let text = self
-                    .core
+                    .public
                     .l
                     .t("schedule_post_added")
                     .replace("{time}", &post_clock(at, now));
@@ -5331,7 +5401,7 @@ impl TanacodeApp {
             }
             Err(_) => {
                 self.core.take_back(&placed);
-                self.notify_error(self.core.l.t("schedule_past"));
+                self.notify_error(self.public.l.t("schedule_past"));
             }
         }
     }
@@ -5418,7 +5488,7 @@ impl TanacodeApp {
         };
         let reason = self.reason_of(index, &post, target);
         let header = self
-            .core
+            .public
             .l
             .t(match &reason {
                 DeliveryReason::Unmentioned { .. } => "unmentioned_header",
@@ -5489,11 +5559,8 @@ impl TanacodeApp {
 
     /// 中央に出しているチャンネルとスレッド（フォーカスに関わらない）。
     fn shown_place(&self) -> Option<ViewedPlace> {
-        let View::Channel(index) = self.view() else {
-            return None;
-        };
         Some(ViewedPlace {
-            channel: self.core.channels.get(index)?.id.clone(),
+            channel: self.open_channel()?.to_owned(),
             thread: self.open_thread.clone(),
         })
     }
@@ -5507,7 +5574,7 @@ impl TanacodeApp {
         label: &str,
         entries: &[crate::card::LogEntry],
     ) {
-        let l = &self.core.l;
+        let l = &self.public.l;
         let now = store::now_secs();
         // メンバーがいなくなっていたら、記録したときの名前（カードの `label`）を出す。
         let name = self
@@ -5548,7 +5615,7 @@ impl TanacodeApp {
             .card
             .as_ref()
             .filter(|card| !matches!(card.kind, crate::card::CardKind::Unknown(_)))?;
-        let l = &self.core.l;
+        let l = &self.public.l;
         if let crate::card::CardKind::MasterLog { member, entries } = &card.kind {
             self.master_log_view(ui, post, member, &card.label, entries);
             return None;
@@ -5627,7 +5694,7 @@ impl TanacodeApp {
         }
         let current = self.current();
         // コードへのレビューコメントを添える。
-        let shown = crate::review::compose(&text, &comments, &self.core.l.t("review_prompt"));
+        let shown = crate::review::compose(&text, &comments, &self.public.l.t("review_prompt"));
         let typed = Typed {
             parts: self.split_input(&attached, &shown, &comments),
             quote: self.quotes.get(&attached).cloned(),
@@ -5647,7 +5714,8 @@ impl TanacodeApp {
             Sent::Queued(hold) => {
                 self.clear_sent(current);
                 if hold == Hold::Worktree {
-                    self.toasts.info(self.core.l.t("worktree_preparing_queued"));
+                    self.toasts
+                        .info(self.public.l.t("worktree_preparing_queued"));
                 }
             }
             Sent::Connecting(number) => {
@@ -5699,7 +5767,7 @@ impl TanacodeApp {
         // （チップの中身が「/」で始まってもコマンドにしない）。組み込みのコマンドではチップを残す。
         let expanded = self.core.expand_command(current, &body);
         if let Some(key) = self.core.command_refusal(current, expanded.as_ref()) {
-            self.notify_error(self.core.l.t(key));
+            self.notify_error(self.public.l.t(key));
             return Sent::Refused;
         }
         let mut invoked_skill = None;
@@ -5719,7 +5787,12 @@ impl TanacodeApp {
             }
             // 設定の `skillOverrides: off` のスキルは使えない。送らずに知らせる（入力欄は残す）。
             Some(crate::commands::Expansion::Unavailable(name)) => {
-                self.notify_error(self.core.l.t("skill_unavailable").replace("{name}", &name));
+                self.notify_error(
+                    self.public
+                        .l
+                        .t("skill_unavailable")
+                        .replace("{name}", &name),
+                );
                 return Sent::Refused;
             }
             // MCP の prompt は依頼と一緒に渡し、Runtime が `prompts/get` で取った文を依頼の文にする。モデルに渡す文は、
@@ -5744,7 +5817,7 @@ impl TanacodeApp {
                         Ok(invoked) => crate::mcp::PromptCall::Known(invoked),
                         Err(crate::mcp::ResolveError::Missing { command, missing }) => {
                             self.notify_error(
-                                self.core
+                                self.public
                                     .l
                                     .t("mcp_prompt_missing")
                                     .replace("{command}", &command)
@@ -5767,11 +5840,11 @@ impl TanacodeApp {
                                 } else {
                                     "mcp_prompt_connecting"
                                 };
-                                self.toasts.info(self.core.l.t(key));
+                                self.toasts.info(self.public.l.t(key));
                                 return Sent::Connecting(number);
                             }
                             self.notify_error(
-                                self.core
+                                self.public
                                     .l
                                     .t("mcp_prompt_not_found")
                                     .replace("{command}", &command),
@@ -5788,7 +5861,7 @@ impl TanacodeApp {
         // 打った文だけを見て、貼り付けのチップの中身は拾わない）。
         let mentioned_resources = self.typed_resource_mentions(current, &body);
         let prompt =
-            crate::review::compose(&model_text, &comments, &self.core.l.t("review_prompt"));
+            crate::review::compose(&model_text, &comments, &self.public.l.t("review_prompt"));
         let Some(mut outgoing) = self.on_core(|core| core.outgoing(shown, prompt, items)) else {
             return Sent::Refused;
         };
@@ -5860,7 +5933,7 @@ impl TanacodeApp {
                 self.core.agents[current].invoked_skill = None;
                 self.core.agents[current].invoked_prompt = None;
                 self.core.agents[current].sent_skill = None;
-                self.notify_error(self.core.l.t(key));
+                self.notify_error(self.public.l.t(key));
                 Sent::Refused
             }
         }
@@ -5895,55 +5968,55 @@ impl TanacodeApp {
     /// エディタのタブ。ウォークスルーの吹き出しと帯、「ここを聞く」もここで扱います。
     fn editor_tab(&mut self, ui: &mut Ui, now: f64) {
         let texts = EditorTexts {
-            empty: self.core.l.t("editor_empty"),
+            empty: self.public.l.t("editor_empty"),
             find: self
                 .workbench_folder()
                 .is_some()
-                .then(|| self.core.l.t("editor_find")),
-            binary: self.core.l.t("editor_binary"),
-            too_large: self.core.l.t("editor_too_large"),
-            close: self.core.l.t("close"),
-            save: self.core.l.t("editor_save"),
-            dont_save: self.core.l.t("editor_dont_save"),
-            cancel: self.core.l.t("editor_cancel"),
-            close_unsaved: self.core.l.t("editor_close_unsaved"),
-            unsaved_title: self.core.l.t("unsaved_title"),
-            conflict: self.core.l.t("editor_conflict"),
-            reload_from_disk: self.core.l.t("editor_reload_from_disk"),
-            overwrite: self.core.l.t("editor_overwrite"),
-            save_failed: self.core.l.t("editor_save_failed"),
-            comment_tip: self.core.l.t("review_add"),
-            comment_title: self.core.l.t("review_title"),
-            comment_placeholder: self.core.l.t("review_placeholder"),
-            comment_add: self.core.l.t("review_add_button"),
-            ask: self.core.l.t("walkthrough_ask_here"),
-            preview: self.core.l.t("editor_preview"),
-            split: self.core.l.t("editor_split"),
-            source: self.core.l.t("editor_source"),
-            svg_invalid: self.core.l.t("editor_svg_invalid"),
-            tab_unsaved: self.core.l.t("editor_tab_unsaved"),
-            tab_branch_added: self.core.l.t("explorer_branch_added"),
-            tab_branch_modified: self.core.l.t("explorer_branch_modified"),
+                .then(|| self.public.l.t("editor_find")),
+            binary: self.public.l.t("editor_binary"),
+            too_large: self.public.l.t("editor_too_large"),
+            close: self.public.l.t("close"),
+            save: self.public.l.t("editor_save"),
+            dont_save: self.public.l.t("editor_dont_save"),
+            cancel: self.public.l.t("editor_cancel"),
+            close_unsaved: self.public.l.t("editor_close_unsaved"),
+            unsaved_title: self.public.l.t("unsaved_title"),
+            conflict: self.public.l.t("editor_conflict"),
+            reload_from_disk: self.public.l.t("editor_reload_from_disk"),
+            overwrite: self.public.l.t("editor_overwrite"),
+            save_failed: self.public.l.t("editor_save_failed"),
+            comment_tip: self.public.l.t("review_add"),
+            comment_title: self.public.l.t("review_title"),
+            comment_placeholder: self.public.l.t("review_placeholder"),
+            comment_add: self.public.l.t("review_add_button"),
+            ask: self.public.l.t("walkthrough_ask_here"),
+            preview: self.public.l.t("editor_preview"),
+            split: self.public.l.t("editor_split"),
+            source: self.public.l.t("editor_source"),
+            svg_invalid: self.public.l.t("editor_svg_invalid"),
+            tab_unsaved: self.public.l.t("editor_tab_unsaved"),
+            tab_branch_added: self.public.l.t("explorer_branch_added"),
+            tab_branch_modified: self.public.l.t("explorer_branch_modified"),
             image: crate::image_view::ImageTexts {
-                fit: self.core.l.t("editor_image_fit"),
-                actual: self.core.l.t("editor_image_actual"),
-                zoom_in: self.core.l.t("editor_image_zoom_in"),
-                zoom_out: self.core.l.t("editor_image_zoom_out"),
-                loading: self.core.l.t("editor_image_loading"),
-                too_large: self.core.l.t("editor_image_too_large"),
-                invalid: self.core.l.t("editor_image_invalid"),
-                crashed: self.core.l.t("editor_image_crashed"),
-                too_large_bytes: self.core.l.t("editor_image_too_large_bytes"),
-                too_large_pixels: self.core.l.t("editor_image_too_large_pixels"),
+                fit: self.public.l.t("editor_image_fit"),
+                actual: self.public.l.t("editor_image_actual"),
+                zoom_in: self.public.l.t("editor_image_zoom_in"),
+                zoom_out: self.public.l.t("editor_image_zoom_out"),
+                loading: self.public.l.t("editor_image_loading"),
+                too_large: self.public.l.t("editor_image_too_large"),
+                invalid: self.public.l.t("editor_image_invalid"),
+                crashed: self.public.l.t("editor_image_crashed"),
+                too_large_bytes: self.public.l.t("editor_image_too_large_bytes"),
+                too_large_pixels: self.public.l.t("editor_image_too_large_pixels"),
             },
             pdf: crate::pdf_view::PdfTexts {
-                loading: self.core.l.t("editor_pdf_loading"),
-                too_large: self.core.l.t("editor_pdf_too_large"),
-                too_large_bytes: self.core.l.t("editor_pdf_too_large_bytes"),
-                failed: self.core.l.t("editor_pdf_failed"),
-                not_ready: self.core.l.t("editor_pdf_not_ready"),
-                viewer_closed: self.core.l.t("editor_pdf_viewer_closed"),
-                crashed: self.core.l.t("editor_pdf_crashed"),
+                loading: self.public.l.t("editor_pdf_loading"),
+                too_large: self.public.l.t("editor_pdf_too_large"),
+                too_large_bytes: self.public.l.t("editor_pdf_too_large_bytes"),
+                failed: self.public.l.t("editor_pdf_failed"),
+                not_ready: self.public.l.t("editor_pdf_not_ready"),
+                viewer_closed: self.public.l.t("editor_pdf_viewer_closed"),
+                crashed: self.public.l.t("editor_pdf_crashed"),
             },
             diagram: self.diagram_texts(),
         };
@@ -5956,18 +6029,18 @@ impl TanacodeApp {
             && let Some(step) = walk.shown_step()
         {
             if self.editor.active_path() == Some(root.join(&step.path).as_path()) {
-                let walk_texts = crate::walkthrough_view::Texts::new(&|key| self.core.l.t(key));
-                let l = self.core.l.clone();
+                let walk_texts = crate::walkthrough_view::Texts::new(&|key| self.public.l.t(key));
+                let l = self.public.l.clone();
                 let patch = |ui: &mut Ui, patch: &crate::diff::Patch| patch_view(ui, &l, patch);
                 action = self.walk_view.callout(ui, root, &walk, &walk_texts, &patch);
             } else {
                 let text = self
-                    .core
+                    .public
                     .l
                     .t("walkthrough_band")
                     .replace("{location}", &step.location());
                 open_shown =
-                    crate::walkthrough_view::band(ui, &text, &self.core.l.t("walkthrough_open"));
+                    crate::walkthrough_view::band(ui, &text, &self.public.l.t("walkthrough_open"));
             }
         }
         let workspace = self.workbench_folder();
@@ -6029,8 +6102,8 @@ impl TanacodeApp {
                     let asked = crate::walkthrough::step_question(
                         &walk,
                         &question,
-                        &self.core.l.t("walkthrough_step_question"),
-                        &self.core.l.t("walkthrough_aside_question"),
+                        &self.public.l.t("walkthrough_step_question"),
+                        &self.public.l.t("walkthrough_aside_question"),
                     );
                     self.send_prompt(&asked, now);
                 }
@@ -6042,7 +6115,7 @@ impl TanacodeApp {
                 &ask.location,
                 &ask.quote,
                 &ask.text,
-                &self.core.l.t("walkthrough_range_question"),
+                &self.public.l.t("walkthrough_range_question"),
             );
             self.with_focus(owner, |app| app.send_prompt(&asked, now));
         }
@@ -6051,13 +6124,13 @@ impl TanacodeApp {
     /// 図を描けなかったときの文。
     fn diagram_texts(&self) -> crate::diagram::DiagramTexts {
         crate::diagram::DiagramTexts {
-            failed: self.core.l.t("editor_diagram_failed"),
-            not_ready: self.core.l.t("editor_diagram_not_ready"),
-            timed_out: self.core.l.t("editor_diagram_timed_out"),
-            viewer_closed: self.core.l.t("editor_diagram_viewer_closed"),
-            too_large: self.core.l.t("editor_diagram_too_large"),
-            image_failed: self.core.l.t("editor_diagram_image_failed"),
-            unreadable: self.core.l.t("editor_diagram_unreadable"),
+            failed: self.public.l.t("editor_diagram_failed"),
+            not_ready: self.public.l.t("editor_diagram_not_ready"),
+            timed_out: self.public.l.t("editor_diagram_timed_out"),
+            viewer_closed: self.public.l.t("editor_diagram_viewer_closed"),
+            too_large: self.public.l.t("editor_diagram_too_large"),
+            image_failed: self.public.l.t("editor_diagram_image_failed"),
+            unreadable: self.public.l.t("editor_diagram_unreadable"),
         }
     }
 
@@ -6161,7 +6234,7 @@ impl TanacodeApp {
             return;
         };
         let comments = comments.clone();
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         let rows: Vec<composer::TrayRow<()>> = comments
             .iter()
             .map(|comment| composer::TrayRow {
@@ -6202,7 +6275,7 @@ impl TanacodeApp {
                     let comment = list.remove(index);
                     self.toasts.undoable(
                         Icon::Trash,
-                        self.core.l.t("review_comment_removed"),
+                        self.public.l.t("review_comment_removed"),
                         UndoAction::RemovedReviewComment {
                             agent: key.clone(),
                             comment,
@@ -6231,7 +6304,7 @@ impl TanacodeApp {
         if self.agent().busy || !self.agent().inbox.is_empty() {
             let key = ComposerKey::Agent(self.core.agents[current].key.clone());
             self.append_input(&key, &prompt, asked.parts().inserted());
-            self.toasts.info(self.core.l.t("prompt_moved_to_input"));
+            self.toasts.info(self.public.l.t("prompt_moved_to_input"));
             return;
         }
         match self.start_run(
@@ -6243,14 +6316,14 @@ impl TanacodeApp {
             now,
         ) {
             Ok(()) => self.core.agents[current].latest += 1,
-            Err(key) => self.notify_error(self.core.l.t(key)),
+            Err(key) => self.notify_error(self.public.l.t(key)),
         }
     }
 
     /// 最適化圧縮のボタン。続きに要ることをメモに書かせ、会話を消してメモから再開します。
     fn compact_now(&mut self, now: f64) {
         if let Err(key) = self.start_compact(self.current(), now) {
-            self.notify_error(self.core.l.t(key));
+            self.notify_error(self.public.l.t(key));
         }
     }
 
@@ -6281,7 +6354,7 @@ impl TanacodeApp {
         if unchanged && self.current() != index {
             let name = self.core.agents[index].name.clone();
             self.toasts.info(
-                self.core
+                self.public
                     .l
                     .t("mcp_prompt_not_resent")
                     .replace("{agent}", &name),
@@ -6327,6 +6400,7 @@ impl TanacodeApp {
         let screen = Screen {
             shown: self.shown_at(now),
             focused,
+            bottom: self.read_bottom.clone(),
             open: self.open_conversations(),
             close: close.then(|| self.editor.unsaved()),
         };
@@ -6563,11 +6637,11 @@ impl TanacodeApp {
             }
             Status::Latest | Status::Failed => {
                 let (icon, tip) = if status == Status::Latest {
-                    (Icon::CheckCircle, self.core.l.t("update_latest"))
+                    (Icon::CheckCircle, self.public.l.t("update_latest"))
                 } else {
-                    (Icon::AlertCircle, self.core.l.t("update_check_failed"))
+                    (Icon::AlertCircle, self.public.l.t("update_check_failed"))
                 };
-                let label = format!("{tip}\n{}", self.core.l.t("update_check_now"));
+                let label = format!("{tip}\n{}", self.public.l.t("update_check_now"));
                 if icon_button(ui, icon, ButtonStyle::Small, &label, true).clicked()
                     && let Some(updater) = &self.core.updater
                 {
@@ -6576,7 +6650,7 @@ impl TanacodeApp {
             }
             Status::Downloading(version) => {
                 status_ui::spinner(ui, SpinnerSize::Small).tip(
-                    self.core
+                    self.public
                         .l
                         .t("update_downloading")
                         .replace("{version}", &version),
@@ -6584,12 +6658,12 @@ impl TanacodeApp {
             }
             Status::Ready(version) => {
                 let label = self
-                    .core
+                    .public
                     .l
                     .t("update_restart")
                     .replace("{version}", &version);
                 let response = text_button(ui, Icon::Download, &label, ButtonTone::Primary)
-                    .tip(self.core.l.t("update_restart_hint"));
+                    .tip(self.public.l.t("update_restart_hint"));
                 if response.clicked() {
                     self.begin_update(ui.input(|input| input.time));
                 }
@@ -6705,7 +6779,7 @@ impl TanacodeApp {
                 // 成功と失敗の知らせはトーストに出し、ここは今の状態（待機）だけにする。
                 status_ui::dot(ui, Dot::Idle);
                 ui.label(
-                    RichText::new(self.core.l.t("ready"))
+                    RichText::new(self.public.l.t("ready"))
                         .size(size)
                         .color(theme::TEXT_SECONDARY),
                 );
@@ -6715,7 +6789,7 @@ impl TanacodeApp {
                 if waiting > 0 {
                     status_ui::dot(ui, Dot::Waiting);
                     let text = self
-                        .core
+                        .public
                         .l
                         .t("status_waiting")
                         .replace("{n}", &waiting.to_string());
@@ -6724,7 +6798,7 @@ impl TanacodeApp {
                 if working > 0 {
                     status_ui::spinner(ui, SpinnerSize::Small);
                     let text = self
-                        .core
+                        .public
                         .l
                         .t("status_working")
                         .replace("{n}", &working.to_string());
@@ -6741,7 +6815,7 @@ impl TanacodeApp {
                     status_ui::dot(ui, Dot::Waiting);
                 }
                 ui.label(
-                    RichText::new(self.core.l.t(key))
+                    RichText::new(self.public.l.t(key))
                         .size(size)
                         .color(theme::WARN),
                 );
@@ -6754,7 +6828,7 @@ impl TanacodeApp {
                     "agent_running"
                 };
                 ui.label(
-                    RichText::new(self.core.l.t(key))
+                    RichText::new(self.public.l.t(key))
                         .size(size)
                         .color(theme::TEXT_SECONDARY),
                 );
@@ -6775,7 +6849,7 @@ impl TanacodeApp {
                 if let Some(branch) = &lookup.branch {
                     ui.add_space(tokens::SP_8);
                     let response = status_item(ui, Icon::Branch, branch, theme::TEXT_SECONDARY)
-                        .tip(self.core.l.t("status_open_scm"));
+                        .tip(self.public.l.t("status_open_scm"));
                     if response.clicked() {
                         *open_scm = true;
                     }
@@ -6796,7 +6870,7 @@ impl TanacodeApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = tokens::SP_16;
                 if let Some(stats) = &self.system_stats {
-                    system_stat_view(ui, stats, &self.core.l, size);
+                    system_stat_view(ui, stats, &self.public.l, size);
                 }
                 if let Some(lines) = self.editor.active_line_count() {
                     ui.label(
@@ -6805,7 +6879,7 @@ impl TanacodeApp {
                             .color(theme::TEXT_SECONDARY),
                     );
                     ui.label(
-                        RichText::new(self.core.l.tn("lines", lines))
+                        RichText::new(self.public.l.tn("lines", lines))
                             .size(size)
                             .color(theme::TEXT_SECONDARY),
                     );
@@ -6832,7 +6906,7 @@ impl TanacodeApp {
                 if let Some((profile, _)) = &connection
                     && let Some((found, version)) = self.core.claude_version.mark(profile.kind)
                 {
-                    claude_version_mark(ui, found, version, &self.core.l, size);
+                    claude_version_mark(ui, found, version, &self.public.l, size);
                 }
                 // 表示の倍率は保存されるので、100% でない間は出しておき、押すと戻せるようにする。
                 let zoom = zoom_percent(ui.ctx());
@@ -6844,7 +6918,7 @@ impl TanacodeApp {
                         theme::TEXT_SECONDARY,
                     )
                     .tip_keys(
-                        &self.core.l.t("status_zoom_reset"),
+                        &self.public.l.t("status_zoom_reset"),
                         &crate::shortcuts::label(crate::shortcuts::Shortcut::ZoomReset),
                     )
                     .clicked()
@@ -6869,9 +6943,9 @@ impl TanacodeApp {
     fn agents_column(&mut self, ui: &mut Ui, now: f64) {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         ui.add_space(tokens::SP_12);
-        let label = self.core.l.t("new_channel");
+        let label = self.public.l.t("new_channel");
         // 既存の会話を開く入口は、ほとんど使わないので、新規チャンネルの横のアイコンだけの小さいボタンにする。
-        let import_label = self.core.l.t("import_open");
+        let import_label = self.public.l.t("import_open");
         let (clicked, import) = ui
             .horizontal(|ui| {
                 ui.add_space(tokens::SP_8);
@@ -6892,20 +6966,20 @@ impl TanacodeApp {
         }
         ui.add_space(tokens::SP_16);
         let mut action = None;
-        let waiting = self.core.l.t("agent_waiting");
+        let waiting = self.public.l.t("agent_waiting");
         // 利用枠からの再開を待っているエージェントには、時計と再開の時刻を出す。
         let resumes = self.usage_resume_times();
         let clock_now = store::now_secs();
-        let archive = self.core.l.t("archive");
-        let rename = self.core.l.t("rename");
-        let edit_profile = self.core.l.t("edit_profile");
-        let edit_agent = self.core.l.t("agent_edit");
-        let remove_agent_menu = self.core.l.t("agent_remove_menu");
-        let master_note = self.core.l.t("menu_note_master");
-        let busy_note = self.core.l.t("menu_note_busy");
-        let make_master = self.core.l.t("master_swap");
-        let edit_channel = self.core.l.t("channel_edit");
-        let save_template = self.core.l.t("save_as_template");
+        let archive = self.public.l.t("archive");
+        let rename = self.public.l.t("rename");
+        let edit_profile = self.public.l.t("edit_profile");
+        let edit_agent = self.public.l.t("agent_edit");
+        let remove_agent_menu = self.public.l.t("agent_remove_menu");
+        let master_note = self.public.l.t("menu_note_master");
+        let busy_note = self.public.l.t("menu_note_busy");
+        let make_master = self.public.l.t("master_swap");
+        let edit_channel = self.public.l.t("channel_edit");
+        let save_template = self.public.l.t("save_as_template");
         // 自分（名前・アイコン・スタンプ）は、チャンネルの一覧と離して左下に固定する。
         // 一覧と同じ地の色にして、左の列の一部だけが黒く見えないようにする。
         // 高さは、中身から先に決める（前のフレームの高さに頼ると、カードが増えたときに自分の行が窓の下へはみ出す）。
@@ -6937,11 +7011,11 @@ impl TanacodeApp {
                 // 自分の行は Slack のように、押すとステータスを選ぶメニューを開く。アイコンにはステータスの丸を出す。
                 let status = self.core.presence.status();
                 let clock = store::now_secs();
-                let sub = status_line(&self.core.l, status, self.core.presence.until(), clock);
+                let sub = status_line(&self.public.l, status, self.core.presence.until(), clock);
                 let lgtm = self.core.stamps().remove(0);
                 let settings_label = format!(
                     "{} ({})",
-                    self.core.l.t("settings"),
+                    self.public.l.t("settings"),
                     crate::shortcuts::label(crate::shortcuts::Shortcut::OpenSettings)
                 );
                 ui.horizontal(|ui| {
@@ -6963,7 +7037,7 @@ impl TanacodeApp {
                                 .response
                         })
                         .inner;
-                    match status_menu(&response, &self.core.l, status, clock) {
+                    match status_menu(&response, &self.public.l, status, clock) {
                         Some(StatusChoice::Set(status, until)) => {
                             action = Some(ListAction::SetStatus(status, until));
                         }
@@ -6972,20 +7046,20 @@ impl TanacodeApp {
                         }
                         None => {}
                     }
-                    let stamps = self.core.l.t("stamps");
+                    let stamps = self.public.l.t("stamps");
                     let response = corner_button(
                         ui,
                         &stamps,
                         self.stamp_window.is_some(),
                         &|ui: &Ui, rect: Rect| self.paint_stamp(ui, rect.shrink(2.0), &lgtm),
                     )
-                    .tip(self.core.l.t("stamps_hint"));
+                    .tip(self.public.l.t("stamps_hint"));
                     if response.clicked() {
                         action = Some(ListAction::Stamps);
                     }
                     let response = corner_button(
                         ui,
-                        &self.core.l.t("settings"),
+                        &self.public.l.t("settings"),
                         self.settings_page.is_some(),
                         &|ui: &Ui, rect: Rect| {
                             // アプリの設定は Gear（エージェントの設定は Settings のつまみ）。
@@ -7004,17 +7078,17 @@ impl TanacodeApp {
                 });
             });
         let archived_channels = self.core.archived_channel_count();
-        let channels_title = self.core.l.t("channels");
-        let inbox_title = self.core.l.t("inbox");
-        let threads_title = self.core.l.t("threads");
-        let drafts_title = self.core.l.t("drafts");
+        let channels_title = self.public.l.t("channels");
+        let inbox_title = self.public.l.t("inbox");
+        let threads_title = self.public.l.t("threads");
+        let drafts_title = self.public.l.t("drafts");
         // 入・切の両方の意味を書く（`toggle_button` の決まり）。
-        let unread_only_label = self.core.l.t(if self.unread_only {
+        let unread_only_label = self.public.l.t(if self.unread_only {
             "unread_only_on"
         } else {
             "unread_only_off"
         });
-        let new_channel_label = self.core.l.t("list_channel_add");
+        let new_channel_label = self.public.l.t("list_channel_add");
         // ⌘1 で頼まれていれば、選んでいる行にフォーカスを移す。
         let focus_row = self.focus_pane == Some(FocusPane::List);
         let mut row_focused = false;
@@ -7033,7 +7107,7 @@ impl TanacodeApp {
                     &|key: &str| self.core.agent_live(key),
                     agent_awaits,
                 );
-                let inbox_note = inbox_speak(&self.core.l, inbox);
+                let inbox_note = inbox_speak(&self.public.l, inbox);
                 let (count, tone) = if inbox.awaits > 0 {
                     (inbox.awaits, list::CountTone::Warn)
                 } else {
@@ -7069,7 +7143,7 @@ impl TanacodeApp {
                         mentions: sum.mentions + unread.mentions,
                         new_posts: sum.new_posts || unread.new_posts,
                     });
-                let threads_note = unread_speak(&self.core.l, threads_unread);
+                let threads_note = unread_speak(&self.public.l, threads_unread);
                 let row = list::ListRow::new(list::RowKind::Single, &threads_title)
                     .lead(list::Lead::Icon(Icon::Thread))
                     .speak_note(threads_note.as_deref())
@@ -7092,7 +7166,7 @@ impl TanacodeApp {
                 // 下書きの行（スレッドのすぐ下）。書きかけのある場所の数を、枠だけの数の印で出す（未読ではないので
                 // 太字にせず、青い数にもしない）。
                 let drafts = self.draft_places().len();
-                let drafts_note = (drafts > 0).then(|| self.core.l.tn("drafts_speak", drafts));
+                let drafts_note = (drafts > 0).then(|| self.public.l.tn("drafts_speak", drafts));
                 let row = list::ListRow::new(list::RowKind::Single, &drafts_title)
                     .lead(list::Lead::Icon(Icon::Edit))
                     .speak_note(drafts_note.as_deref())
@@ -7154,8 +7228,8 @@ impl TanacodeApp {
                     // （Edit・`TEXT_SECONDARY`）を出す。未読のメンションの数があれば、数とその左の鉛筆の両方を出す。
                     let draft = self.channel_has_draft(index);
                     let note = list::speak_join([
-                        unread_speak(&self.core.l, unread),
-                        draft.then(|| self.core.l.t("draft_speak")),
+                        unread_speak(&self.public.l, unread),
+                        draft.then(|| self.public.l.t("draft_speak")),
                     ]);
                     let mark = match (draft, unread.mentions) {
                         (true, 0) => list::Mark::Icon(Icon::Edit, theme::TEXT_SECONDARY),
@@ -7216,7 +7290,7 @@ impl TanacodeApp {
                         }
                         .unwrap_or_default();
                         let clock = resumes.get(&agent.key).map(|at| post_clock(*at, clock_now));
-                        let label = activity_label(state, &self.core.l).unwrap_or_default();
+                        let label = activity_label(state, &self.public.l).unwrap_or_default();
                         // 人を待つもの（確認・ブラウザ）は WARN の言葉、作業中は流れる言葉、裏の作業待ちは
                         // 動かない言葉（長く続くので描き直しを増やさない）。
                         // worktree を用意している間は、その様子を行に残す（終わるまで指示を待たせているため）。
@@ -7224,7 +7298,7 @@ impl TanacodeApp {
                             .core
                             .preparing_notes
                             .get(&agent.key)
-                            .map(|preparing| preparing.text(&self.core.l));
+                            .map(|preparing| preparing.text(&self.public.l));
                         let sub = match state {
                             _ if let Some(note) = &preparing => list::Sub::Note(note, &detail),
                             list::Activity::Stopping
@@ -7281,7 +7355,7 @@ impl TanacodeApp {
                         if remote {
                             row.response
                                 .clone()
-                                .on_hover_text(self.core.l.t("remote_connected_tip"));
+                                .on_hover_text(self.public.l.t("remote_connected_tip"));
                         }
                         if selected && focus_row {
                             focus_list_row(&row.response);
@@ -7311,7 +7385,7 @@ impl TanacodeApp {
                                 let row = MenuRow::new(Icon::Crown, &make_master);
                                 let note = match check {
                                     Ok(()) => None,
-                                    Err(block) => Some(self.core.l.t(block.menu_note_key())),
+                                    Err(block) => Some(self.public.l.t(block.menu_note_key())),
                                 };
                                 let row = match &note {
                                     Some(note) => row.disabled(note),
@@ -7349,7 +7423,7 @@ impl TanacodeApp {
                         let kind = ArchiveKind::Agents(channel.id.clone());
                         if archived_row(
                             ui,
-                            &self.core.l.t("archived_agents"),
+                            &self.public.l.t("archived_agents"),
                             archived_agents,
                             self.archive_window_is(&kind),
                             AGENT_INDENT,
@@ -7361,7 +7435,7 @@ impl TanacodeApp {
                 if channels_open
                     && archived_row(
                         ui,
-                        &self.core.l.t("archived_channels"),
+                        &self.public.l.t("archived_channels"),
                         archived_channels,
                         self.archive_window_is(&ArchiveKind::Channels),
                         0.0,
@@ -7441,7 +7515,7 @@ impl TanacodeApp {
     /// あるスレッドを、最後の返信が新しい順に並べます。見えている行だけを描き、その行の投稿が窓より前にあれば、
     /// チャンネルごとにまとめて 1 度だけ読んで覚えます。押すとそのスレッドを開き、右クリックで名前を付けます。
     fn threads_view(&mut self, ui: &mut Ui) {
-        let title = self.core.l.t("threads");
+        let title = self.public.l.t("threads");
         egui::Panel::top("threads_header")
             .exact_size(HEADER_HEIGHT)
             .frame(header_frame())
@@ -7491,8 +7565,8 @@ impl TanacodeApp {
             .show(ui, |ui| {
                 if rows.is_empty() {
                     let (empty, body) = (
-                        self.core.l.t("threads_empty"),
-                        self.core.l.t("threads_empty_body"),
+                        self.public.l.t("threads_empty"),
+                        self.public.l.t("threads_empty_body"),
                     );
                     status_ui::EmptyState::new(Icon::Thread, &empty)
                         .body(&body)
@@ -7554,7 +7628,7 @@ impl TanacodeApp {
         row: &crate::thread_list::ThreadRow,
         now: u64,
     ) -> Option<PostAction> {
-        let l = &self.core.l;
+        let l = &self.public.l;
         let index = self.core.channel_index(&row.channel)?;
         let channel = &self.core.channels[index];
         let counts = channel.counts();
@@ -7642,10 +7716,10 @@ impl TanacodeApp {
     /// 本文の頭（主）→ その下に「書いた人 · #チャンネル（› スレッド）」（補助）→ 右に時刻。未読は本文を太字にし、押すと
     /// その場所を開きます。
     fn inbox_view(&mut self, ui: &mut Ui) {
-        let title = self.core.l.t("inbox");
-        let unread_label = self.core.l.t("inbox_unread");
-        let all_label = self.core.l.t("inbox_all");
-        let saved_label = self.core.l.t("inbox_saved");
+        let title = self.public.l.t("inbox");
+        let unread_label = self.public.l.t("inbox_unread");
+        let all_label = self.public.l.t("inbox_all");
+        let saved_label = self.public.l.t("inbox_saved");
         let mut filter = self.inbox_filter;
         egui::Panel::top("inbox_header")
             .exact_size(HEADER_HEIGHT)
@@ -7718,7 +7792,7 @@ impl TanacodeApp {
                             ("inbox_empty", "inbox_empty_body")
                         }
                     };
-                    let (empty, body) = (self.core.l.t(empty), self.core.l.t(body));
+                    let (empty, body) = (self.public.l.t(empty), self.public.l.t(body));
                     status_ui::EmptyState::new(Icon::At, &empty)
                         .body(&body)
                         .show(ui);
@@ -7767,7 +7841,7 @@ impl TanacodeApp {
     /// 読み上げも本文が先で、種類・未読・書いた人と場所を添えます。押されたら真。
     fn inbox_row(&self, ui: &mut Ui, id: egui::Id, item: &crate::inbox::Item, now: u64) -> bool {
         use crate::inbox::{Kind, Place};
-        let l = &self.core.l;
+        let l = &self.public.l;
         let (icon, color, kind) = match item.kind {
             Kind::Await => (Icon::Warning, theme::WARN, "inbox_kind_await"),
             Kind::Mention => (Icon::At, theme::MENTION, "inbox_kind_mention"),
@@ -7867,40 +7941,26 @@ impl TanacodeApp {
     /// 言葉）→ 右に投稿の時刻。乗せると「済みにする（済みなら戻す）」「外す」。押すとその投稿を開きます。消えた投稿と、
     /// アーカイブしたチャンネルの投稿は出しません（印は残し、戻したらまた出す）。
     fn saved_view(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         let now = store::now_secs();
+        let saved = public.lists.saved.ordered();
         // 毎フレームの道なので、窓より前の投稿はチャンネルごとにまとめて 1 度だけ読んで覚える（覚えた物はもう読まない）。
-        for channel in self
-            .core
-            .channels
-            .iter()
-            .filter(|channel| channel.posts.first() > 0)
-        {
-            let wanted = self
-                .core
-                .saved
-                .ordered()
-                .into_iter()
-                .filter(|item| item.channel == channel.id && channel.find(&item.post).is_none())
-                .map(|item| item.post.as_str())
-                .collect::<Vec<_>>();
-            channel.archive.prefetch(&channel.id, wanted);
+        for channel in public.channels.iter() {
+            let here = saved.iter().filter(|item| item.channel == channel.id);
+            channel.prefetch_far(here.map(|item| item.post.as_str()));
         }
-        let rows: Vec<SavedRow> = self
-            .core
-            .saved
-            .ordered()
+        let rows: Vec<SavedRow> = saved
             .into_iter()
             .filter_map(|item| {
-                let index = self
-                    .core
-                    .channel_index(&item.channel)
-                    .filter(|&index| !self.core.channels[index].archived)?;
-                let post = self.core.channels[index]
+                let channel = public
+                    .channel(&item.channel)
+                    .filter(|channel| !channel.archived)?;
+                let post = channel
                     .find_any(&item.post)
                     .filter(|post| !post.deleted())?;
                 Some(SavedRow {
                     post: item.post.clone(),
-                    index,
+                    channel: Arc::clone(channel),
                     root: post.parent.clone(),
                     from: post.author.clone(),
                     text: post.text.clone(),
@@ -7915,10 +7975,7 @@ impl TanacodeApp {
             .frame(Frame::new().fill(theme::BG_PANEL))
             .show(ui, |ui| {
                 if rows.is_empty() {
-                    let (empty, body) = (
-                        self.core.l.t("saved_empty"),
-                        self.core.l.t("saved_empty_body"),
-                    );
+                    let (empty, body) = (public.l.t("saved_empty"), public.l.t("saved_empty_body"));
                     status_ui::EmptyState::new(Icon::Bookmark, &empty)
                         .body(&body)
                         .show(ui);
@@ -7933,7 +7990,7 @@ impl TanacodeApp {
                         rows.len(),
                         |ui, range| {
                             for index in range {
-                                let response = self.saved_row(ui, &rows[index], now);
+                                let response = self.saved_row(ui, &public, &rows[index], now);
                                 if response.clicked() || response.action.is_some() {
                                     picked = Some((index, response.action));
                                 }
@@ -7948,27 +8005,21 @@ impl TanacodeApp {
         match action {
             None => {
                 let place = crate::inbox::Place::Post {
-                    channel: self.core.channels[row.index].id.clone(),
+                    channel: row.channel.id.clone(),
                     root: row.root.clone(),
                     post: row.post.clone(),
                 };
                 self.open_place(&place);
             }
             // 1 つ目: 済みにする（済みなら戻す）。
-            Some(0) if row.done => {
-                let channel = self.core.channels[row.index].id.clone();
-                self.core.saved.save(&row.post, &channel, now);
-                self.save_saved();
-            }
-            Some(0) => {
-                self.core.saved.done(&row.post, now);
-                self.save_saved();
-            }
+            Some(0) => self.request(Command::Lists(ListsCommand::SetSavedDone {
+                post: row.post.clone(),
+                done: !row.done,
+            })),
             // 2 つ目: 外す。
-            Some(_) => {
-                self.core.saved.remove(&row.post);
-                self.save_saved();
-            }
+            Some(_) => self.request(Command::Lists(ListsCommand::RemoveSaved {
+                post: row.post.clone(),
+            })),
         }
     }
 
@@ -7977,7 +8028,7 @@ impl TanacodeApp {
     /// スレッド」）と書きかけの 1 行目（文が無ければ添えた画像とチップの数）。押すとその場所を開き、乗せると
     /// 「下書きを捨てる」。
     fn drafts_view(&mut self, ui: &mut Ui) {
-        let title = self.core.l.t("drafts");
+        let title = self.public.l.t("drafts");
         egui::Panel::top("drafts_header")
             .exact_size(HEADER_HEIGHT)
             .frame(header_frame())
@@ -7996,8 +8047,8 @@ impl TanacodeApp {
             .show(ui, |ui| {
                 if places.is_empty() {
                     let (empty, body) = (
-                        self.core.l.t("drafts_empty"),
-                        self.core.l.t("drafts_empty_body"),
+                        self.public.l.t("drafts_empty"),
+                        self.public.l.t("drafts_empty_body"),
                     );
                     status_ui::EmptyState::new(Icon::Edit, &empty)
                         .body(&body)
@@ -8047,7 +8098,7 @@ impl TanacodeApp {
 
     /// 下書きの一覧の 1 行（`drafts_view`）。
     fn draft_row(&self, ui: &mut Ui, index: usize, key: &ComposerKey) -> list::RowResponse {
-        let l = &self.core.l;
+        let l = &self.public.l;
         let (icon, root) = match key {
             ComposerKey::Thread(root) => (Icon::Thread, Some(root.as_str())),
             _ => (Icon::Hash, None),
@@ -8098,8 +8149,14 @@ impl TanacodeApp {
     }
 
     /// 「後で」の 1 行（`saved_view`）。
-    fn saved_row(&self, ui: &mut Ui, row: &SavedRow, now: u64) -> list::RowResponse {
-        let l = &self.core.l;
+    fn saved_row(
+        &self,
+        ui: &mut Ui,
+        public: &Public,
+        row: &SavedRow,
+        now: u64,
+    ) -> list::RowResponse {
+        let l = &public.l;
         let (icon, color) = match (row.done, row.remind) {
             (true, _) => (Icon::Check, theme::OK),
             (false, Some(_)) => (Icon::Bell, theme::BLUE),
@@ -8107,10 +8164,10 @@ impl TanacodeApp {
         };
         let source = l
             .t("inbox_item_title")
-            .replace("{who}", &self.core.member_name(&row.from))
+            .replace("{who}", &public.member_name(&row.from))
             .replace(
                 "{place}",
-                &self.core.place_of(row.index, row.root.as_deref()),
+                &public.place_of(&row.channel, row.root.as_deref()),
             );
         // 文が無ければ（画像だけなど）、主の字を空にせず、種類の名前を出す（読み上げの補足では繰り返さない）。
         let line = body_preview(&row.text);
@@ -8174,7 +8231,7 @@ impl TanacodeApp {
 
     /// セッションの会話・確認のカード・入力欄を縦に並べます。`salt` は同じ画面に 2 つ出すときの区別。
     fn chat(&mut self, ui: &mut Ui, now: f64, salt: &str, header: impl FnOnce(&mut Self, &mut Ui)) {
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         egui::Panel::top(("chat_header", salt))
             .exact_size(HEADER_HEIGHT)
             .frame(header_frame())
@@ -8288,11 +8345,11 @@ impl TanacodeApp {
         let busy = agent.busy;
         let title = format!("@{}", agent.name);
         let topic = agent.title.clone();
-        let archive = self.core.l.t("archive");
-        let rename = self.core.l.t("rename");
-        let done = self.core.l.t("rename_done");
-        let compact_label = self.core.l.t("optimized_compact");
-        let export_label = self.core.l.t("export_title");
+        let archive = self.public.l.t("archive");
+        let rename = self.public.l.t("rename");
+        let done = self.public.l.t("rename_done");
+        let compact_label = self.public.l.t("optimized_compact");
+        let export_label = self.public.l.t("export_title");
         let can_export = !agent.items.is_empty();
         let mut export = false;
         let can_compact = !busy && !agent.history.is_empty();
@@ -8311,21 +8368,21 @@ impl TanacodeApp {
             } else {
                 "agent_go_online"
             };
-            (self.core.l.t(key), !busy && !connecting)
+            (self.public.l.t(key), !busy && !connecting)
         });
         let mut toggle_live = false;
         let (tokens, window) = self.context_usage();
         let percent = (tokens * 100).checked_div(window).unwrap_or(0);
         let context_text = format!("{}%", percent.min(999));
         let mut context_hint = self
-            .core
+            .public
             .l
             .t("context_usage")
             .replace("{tokens}", &short_tokens(tokens))
             .replace("{window}", &short_tokens(window));
         if let Some(cache) = agent.cache_usage {
             context_hint.push('\n');
-            context_hint.push_str(&cache_hint(&self.core.l, cache));
+            context_hint.push_str(&cache_hint(&self.public.l, cache));
         }
         let auto = self.core.settings.auto_compact;
         let mut compact = false;
@@ -8336,7 +8393,7 @@ impl TanacodeApp {
         let mut renaming = self.renaming.take().filter(|(index, _)| *index == current);
         let mut focus_renaming = std::mem::take(&mut self.focus_renaming);
         let mut cancel_rename = false;
-        let more = self.core.l.t("more_actions");
+        let more = self.public.l.t("more_actions");
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = tokens::SP_8;
             fx::agent_mark(ui, busy);
@@ -8464,7 +8521,7 @@ impl TanacodeApp {
             if online {
                 self.core.go_offline(current);
             } else if let Err(key) = self.go_online(current) {
-                self.notify_error(self.core.l.t(key));
+                self.notify_error(self.public.l.t(key));
             }
         }
         if show_context {
@@ -8503,15 +8560,15 @@ impl TanacodeApp {
             .iter()
             .map(|member| format!("@{}", self.core.member_name(member)))
             .collect();
-        let members_label = self.core.l.tn("members_count", people.len());
-        let archive = self.core.l.t("archive");
+        let members_label = self.public.l.tn("members_count", people.len());
+        let archive = self.public.l.t("archive");
         // 空のチャンネルの「エージェントを追加」と見分けられるよう、読み上げにはチャンネルの名前を入れる。
         let invite = self
-            .core
+            .public
             .l
             .t("add_agents_title")
             .replace("{name}", &channel.name);
-        let invite_short = self.core.l.t("invite_short");
+        let invite_short = self.public.l.t("invite_short");
         let mut archive_clicked = false;
         let mut invite_clicked = false;
         let mut members_clicked = false;
@@ -8519,9 +8576,9 @@ impl TanacodeApp {
         let scheduled = self.core.channel_scheduled_posts(index, None);
         // 読み上げとツールチップには数も入れる（「予約した投稿 2」）。
         let scheduled_label = match scheduled.len() {
-            0 => self.core.l.t("schedule_posts_title"),
+            0 => self.public.l.t("schedule_posts_title"),
             count => self
-                .core
+                .public
                 .l
                 .t("schedule_posts_count")
                 .replace("{n}", &count.to_string()),
@@ -8626,7 +8683,7 @@ impl TanacodeApp {
         if let Some(response) = &scheduled_button {
             overlay::popover(response, overlay::POPOVER_MAX_WIDTH, |ui| {
                 if scheduled.is_empty() {
-                    let title = self.core.l.t("schedule_posts_empty");
+                    let title = self.public.l.t("schedule_posts_empty");
                     status_ui::EmptyState::new(Icon::Schedule, &title)
                         .place(status_ui::EmptyPlace::Section)
                         .show(ui);
@@ -8677,7 +8734,7 @@ impl TanacodeApp {
             picked: &|post| self.picked_in(PostColumn::Channel, post).is_some(),
             quote: &quote,
             flash,
-            l: &self.core.l,
+            l: &self.public.l,
             stamps: &all_stamps,
             paint_stamp: &paint_stamp,
             avatar: &avatar,
@@ -8710,7 +8767,7 @@ impl TanacodeApp {
         let mut user_scroll = false;
         let mut top_row: Option<TopRow> = None;
         let mut pin_seen = false;
-        let line_label = self.core.l.t("unread_line");
+        let line_label = self.public.l.t("unread_line");
         let scroll_line = UnreadLine::pending(&self.top_line, &self.core.channels[index].id);
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BG_PANEL))
@@ -8723,9 +8780,7 @@ impl TanacodeApp {
                 // 見えている所が落ち着いているか: 前のフレームもこのチャンネルを描き、このフレームで一番下・「ここ
                 // から未読」の線・送る先へ動かさない（開いたばかりのフレームは、まだ動かす前の位置にいる）。
                 view_settled = self
-                    .core
-                    .viewing
-                    .bottom
+                    .read_bottom
                     .top
                     .as_ref()
                     .is_some_and(|(id, _)| *id == channel.id)
@@ -8779,14 +8834,14 @@ impl TanacodeApp {
                             ui.spacing_mut().item_spacing = Vec2::ZERO;
                             // 窓が空かではなく、チャンネル全体に投稿が無いか。
                             if channel.posts.total() == 0 {
-                                let title = self.core.l.t("channel_empty_title");
+                                let title = self.public.l.t("channel_empty_title");
                                 // メンション以外にも反応するチャンネルでは、メンションの無い投稿もマスターに届く。
-                                let body = self.core.l.t(if channel.master_hears_all {
+                                let body = self.public.l.t(if channel.master_hears_all {
                                     "channel_empty_heard"
                                 } else {
                                     "channel_empty"
                                 });
-                                let add = self.core.l.t("invite");
+                                let add = self.public.l.t("invite");
                                 open_add |= status_ui::EmptyState::new(Icon::Chat, &title)
                                     .body(&body)
                                     .action(Icon::Add, &add, ButtonTone::Normal)
@@ -8849,9 +8904,7 @@ impl TanacodeApp {
                                 // ばかりのフレームは、まだ一番下へ動かす前の位置なので見ない）。
                                 let dragging = ui.input(|input| input.pointer.primary_down());
                                 let above = self
-                                    .core
-                                    .viewing
-                                    .bottom
+                                    .read_bottom
                                     .top
                                     .as_ref()
                                     .is_some_and(|(id, bottom)| *id == channel.id && !*bottom);
@@ -8868,7 +8921,7 @@ impl TanacodeApp {
                                 }
                                 if self.core.window.widening(&channel.id) {
                                     // 窓より前を読んでいる間は、窓の頭に読み込み中の行を出す。
-                                    status_ui::loading(ui, &self.core.l.t("posts_loading"));
+                                    status_ui::loading(ui, &self.public.l.t("posts_loading"));
                                 }
                             }
                             let counts = channel.counts();
@@ -8942,7 +8995,7 @@ impl TanacodeApp {
                                         conversation::day_divider(
                                             ui,
                                             &conversation::date_label(
-                                                &self.core.l,
+                                                &self.public.l,
                                                 post.created_at,
                                                 view.now,
                                             ),
@@ -9035,7 +9088,7 @@ impl TanacodeApp {
                 let count = channel_latest_count(channel);
                 arrived = latest.arrived(ui, &output);
                 let shown = latest.show(ui, &output, count, |n| {
-                    jump_to_latest_label(&self.core.l, n)
+                    jump_to_latest_label(&self.public.l, n)
                 });
                 // 合わせる投稿をまだ描けていない（窓を広げて待っている）間は、一番下に見えても一番下としない
                 // （既読を進めない。戻る先へ合わせる前の、仮の位置なので）。
@@ -9045,9 +9098,7 @@ impl TanacodeApp {
         if let Some((id, bottom)) = &top_bottom {
             // 読み足して広がったチャンネルで、一番下に戻った: 遠い所を捨てられるか見る（戻ったフレームだけ）。
             let was_bottom = self
-                .core
-                .viewing
-                .bottom
+                .read_bottom
                 .top
                 .as_ref()
                 .is_some_and(|(was, at)| was == id && *at);
@@ -9059,7 +9110,7 @@ impl TanacodeApp {
             {
                 self.core.trim_wanted.insert(id.clone());
             }
-            self.core.viewing.bottom.top = top_bottom;
+            self.read_bottom.top = top_bottom;
         }
         let channel_id = self.core.channels[index].id.clone();
         if let Some(spacer) = spacer_height {
@@ -9094,9 +9145,7 @@ impl TanacodeApp {
         match top_row {
             Some(mut top) if self.pin.is_none() && view_settled => {
                 top.bottom = self
-                    .core
-                    .viewing
-                    .bottom
+                    .read_bottom
                     .top
                     .as_ref()
                     .is_some_and(|(id, bottom)| *id == channel_id && *bottom);
@@ -9150,18 +9199,20 @@ impl TanacodeApp {
     /// スレッドのタブ: 見出し、根の投稿と返信、返信の入力欄。
     fn thread_view(&mut self, ui: &mut Ui, index: usize, root: &str, now: f64) {
         let drop_area = ui.max_rect();
-        let close = self.core.l.t("close_thread");
+        let close = self.public.l.t("close_thread");
         // 名前が付いていれば、題は名前（無ければ「スレッド」）。
         let named = self.core.thread_names.get(root).map(str::to_owned);
-        let title = named.clone().unwrap_or_else(|| self.core.l.t("tab_thread"));
+        let title = named
+            .clone()
+            .unwrap_or_else(|| self.public.l.t("tab_thread"));
         let note = format!("#{}", self.core.channels[index].name);
         let edit = self
-            .core
+            .public
             .l
             .t(conversation::thread_name_key(named.is_some()));
-        let hint = self.core.l.t("thread_name_hint");
-        let done = self.core.l.t("rename_done");
-        let cancel = self.core.l.t("thread_name_cancel");
+        let hint = self.public.l.t("thread_name_hint");
+        let done = self.public.l.t("rename_done");
+        let cancel = self.public.l.t("thread_name_cancel");
         // 名前を付けている最中なら、題の所を欄にする（スレッドから離れる道は `leave_thread` が打ちかけを捨てる。
         // ここでも根を比べ、打った名前をほかのスレッドに付けない）。
         let mut naming = self
@@ -9210,7 +9261,7 @@ impl TanacodeApp {
                             );
                             if let Some(chosen) = conversation::thread_name_menu(
                                 &area,
-                                &self.core.l,
+                                &self.public.l,
                                 root,
                                 named.is_some(),
                             ) {
@@ -9274,7 +9325,7 @@ impl TanacodeApp {
             picked: &|post| self.picked_in(PostColumn::Thread, post).is_some(),
             quote: &quote,
             flash,
-            l: &self.core.l,
+            l: &self.public.l,
             stamps: &all_stamps,
             paint_stamp: &paint_stamp,
             avatar: &avatar,
@@ -9297,7 +9348,7 @@ impl TanacodeApp {
         let mut arrived = true;
         let mut root_scrolled = false;
         let mut rows_settled = true;
-        let line_label = self.core.l.t("unread_line");
+        let line_label = self.public.l.t("unread_line");
         let scroll_line = UnreadLine::pending(&self.thread_line, root);
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BG_PANEL))
@@ -9348,10 +9399,13 @@ impl TanacodeApp {
                                 let loading = channel.find(root).is_none()
                                     && self.pending_thread_line.as_deref() == Some(root);
                                 if loading {
-                                    status_ui::loading(ui, &self.core.l.t("posts_loading"));
+                                    status_ui::loading(ui, &self.public.l.t("posts_loading"));
                                 } else {
                                     let count = channel.reply_count(root);
-                                    conversation::replies_divider(ui, &self.core.l.replies(count));
+                                    conversation::replies_divider(
+                                        ui,
+                                        &self.public.l.replies(count),
+                                    );
                                 }
                                 // 返信は、見えている所の行だけを描く（チャンネルと同じ `virtual_rows`）。
                                 let mut rows = VirtualRows::begin(
@@ -9389,7 +9443,7 @@ impl TanacodeApp {
                                             conversation::day_divider(
                                                 ui,
                                                 &conversation::date_label(
-                                                    &self.core.l,
+                                                    &self.public.l,
                                                     post.created_at,
                                                     view.now,
                                                 ),
@@ -9439,7 +9493,7 @@ impl TanacodeApp {
                     });
                 arrived = latest.arrived(ui, &output);
                 let shown = latest.show(ui, &output, latest_count(channel.replies(root)), |n| {
-                    jump_to_latest_label(&self.core.l, n)
+                    jump_to_latest_label(&self.public.l, n)
                 });
                 // 根が窓より前で読み込み中の間は、返信を描いていないので、下まで読んだことにしない（スレッドの印を
                 // 進めない。広げたあとに未読の線を引く）。
@@ -9448,7 +9502,7 @@ impl TanacodeApp {
                 thread_bottom = Some((root.to_owned(), shown.at_bottom && !loading));
             });
         if thread_bottom.is_some() {
-            self.core.viewing.bottom.thread = thread_bottom;
+            self.read_bottom.thread = thread_bottom;
         }
         // 測り終えるまでは送り直す（`channel_view` と同じ）。
         if post_scrolled && rows_settled && arrived {
@@ -9486,7 +9540,7 @@ impl TanacodeApp {
         (drop_area, column): (Rect, f32),
         now: f64,
     ) {
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         ui.spacing_mut().item_spacing.y = 0.0;
         let (place, key) = match thread {
             Some(root) => (
@@ -9645,7 +9699,7 @@ impl TanacodeApp {
         place: bool,
     ) {
         use crate::scheduled::State;
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         let now = store::now_secs();
         let rows: Vec<composer::TrayRow<ScheduleButton>> = posts
             .iter()
@@ -9687,7 +9741,7 @@ impl TanacodeApp {
         match action {
             Some(composer::TrayAction::Button(row, ScheduleButton::SendNow)) => {
                 let id = posts[row].id.clone();
-                let _ = self.command(Command::SendScheduledPost { id });
+                let _ = self.command(Command::Channels(ChannelsCommand::SendScheduledPost { id }));
             }
             Some(composer::TrayAction::Schedule(row, _, at)) => {
                 if self
@@ -9759,7 +9813,7 @@ impl TanacodeApp {
         if agents.is_empty() {
             return;
         }
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         egui::Panel::bottom(("thread_cards", root))
             .resizable(false)
             .show_separator_line(false)
@@ -9806,7 +9860,7 @@ impl TanacodeApp {
                                 {
                                     // チャンネルを開いたまま、右の枠をこのエージェントのブラウザにする。
                                     self.read_conversation(i);
-                                    self.active = i;
+                                    self.select(i);
                                     self.tab = WorkbenchTab::Browser;
                                 }
                             }
@@ -9869,7 +9923,7 @@ impl TanacodeApp {
         for resource in resources {
             items.push(Suggestion {
                 label: format!("@{}", resource.mention()),
-                detail: mcp_resource_detail(resource, &self.core.l),
+                detail: mcp_resource_detail(resource, &self.public.l),
                 member: None,
                 icon: Some(Icon::Mcp),
             });
@@ -9884,7 +9938,7 @@ impl TanacodeApp {
             } else {
                 overlay::SuggestionKind::Files
             },
-            title: self.core.l.t(if mixed {
+            title: self.public.l.t(if mixed {
                 "suggest_files_and_mcp"
             } else {
                 "suggest_files"
@@ -9949,7 +10003,7 @@ impl TanacodeApp {
         let names = found.iter().map(|command| command.name.clone()).collect();
         Some(SuggestionList {
             kind: overlay::SuggestionKind::Commands,
-            title: self.core.l.t("suggest_commands"),
+            title: self.public.l.t("suggest_commands"),
             items,
             action: SuggestionAction::Command { names },
         })
@@ -9970,7 +10024,7 @@ impl TanacodeApp {
     /// エージェントの入力欄の上に積むもの（ComposerTray）: 答えを待つカード → 予約 → 行へのコメント → やること →
     /// タスク → 順番待ちの依頼 → フォルダのチップ。
     fn agent_tray(&mut self, ui: &mut Ui, column: f32) {
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         let id = self.agent().id;
         let mut choose_workspace = false;
         let input_id = agent_input_id(ui, id);
@@ -10025,7 +10079,7 @@ impl TanacodeApp {
 
     /// エージェントの入力欄（Composer のエージェントの型）。
     fn composer(&mut self, ui: &mut Ui, now: f64) {
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         let busy = self.agent().busy;
         let key = ComposerKey::Agent(self.agent().key.clone());
         let input_id = agent_input_id(ui, self.agent().id);
@@ -10153,7 +10207,7 @@ impl TanacodeApp {
                         .size(tokens::TextRole::Heading.size())
                         .color(theme::TEXT_HEADING),
                 );
-                if icon_text_button(ui, Icon::User, &self.core.l.t("edit_profile")).clicked() {
+                if icon_text_button(ui, Icon::User, &self.public.l.t("edit_profile")).clicked() {
                     edit_profile = true;
                 }
             });
@@ -10163,11 +10217,11 @@ impl TanacodeApp {
         }
         // 人格（作るときに決めたもの）。
         ui.add_space(tokens::SP_8);
-        ui.label(secondary(self.core.l.t("agent_persona")));
+        ui.label(secondary(self.public.l.t("agent_persona")));
         let persona = self.core.agents[index]
             .persona
             .clone()
-            .unwrap_or_else(|| self.core.l.t("agent_persona_none"));
+            .unwrap_or_else(|| self.public.l.t("agent_persona_none"));
         ui.prose(RichText::new(persona).color(theme::TEXT_PRIMARY));
         // 接続・モデル・エフォート・コンテキストの大きさは、ここでは見せるだけにし、
         // エージェントの追加と同じ編集のダイアログで直す（接続とモデルを別の選択肢で選ぶ）。
@@ -10175,11 +10229,11 @@ impl TanacodeApp {
         let using = self.core.agent_connection(index);
         let chosen = self.core.agents[index].connection.is_some();
         let connection_text = match &using {
-            None => self.core.l.t("no_connection"),
-            Some((_, model)) if model.is_empty() => self.core.l.t("no_model"),
+            None => self.public.l.t("no_connection"),
+            Some((_, model)) if model.is_empty() => self.public.l.t("no_model"),
             Some((profile, model)) if chosen => format!("{} · {model}", profile.name),
             Some((profile, model)) => self
-                .core
+                .public
                 .l
                 .t("model_default_named")
                 .replace("{model}", &format!("{} · {model}", profile.name)),
@@ -10197,60 +10251,60 @@ impl TanacodeApp {
         };
         let context_text = match self.core.agents[index].context_size {
             Some(size) => short_tokens(size),
-            None => self.core.l.t("context_size_auto_with").replace(
+            None => self.public.l.t("context_size_auto_with").replace(
                 "{size}",
                 &short_tokens(self.core.auto_context_window(index)),
             ),
         };
         for (label, value) in [
-            (self.core.l.t("agent_connection"), connection_text),
-            (self.core.l.t("effort"), effort_text),
-            (self.core.l.t("agent_context_size"), context_text),
+            (self.public.l.t("agent_connection"), connection_text),
+            (self.public.l.t("effort"), effort_text),
+            (self.public.l.t("agent_context_size"), context_text),
         ] {
             ui.label(secondary(label));
             ui.add(Prose::new(RichText::new(value).color(theme::TEXT_PRIMARY)));
             // 値と次の題を、題とその値より離す（どれがひと組かが分かるように）。
             ui.add_space(tokens::SP_8);
         }
-        if icon_text_button(ui, Icon::Edit, &self.core.l.t("agent_edit")).clicked() {
+        if icon_text_button(ui, Icon::Edit, &self.public.l.t("agent_edit")).clicked() {
             self.open_agent_edit(index);
         }
         if self.core.settings.connections.is_empty() {
             ui.horizontal(|ui| {
-                note(ui, self.core.l.t("missing_connection"));
-                if icon_text_button(ui, Icon::Gear, &self.core.l.t("settings_open")).clicked() {
+                note(ui, self.public.l.t("missing_connection"));
+                if icon_text_button(ui, Icon::Gear, &self.public.l.t("settings_open")).clicked() {
                     self.open_settings(SettingsPage::Connections);
                 }
             });
         }
         // 各社の側で動くツールの入れ切り。
         ui.add_space(tokens::SP_8);
-        ui.label(secondary(self.core.l.t("agent_builtins")));
+        ui.label(secondary(self.public.l.t("agent_builtins")));
         let mut builtins = self.core.agents[index].builtins;
         check(
             ui,
             &mut builtins.web_search,
-            self.core.l.t("agent_builtin_web_search"),
+            self.public.l.t("agent_builtin_web_search"),
         );
         check(
             ui,
             &mut builtins.image_generation,
-            self.core.l.t("agent_builtin_image_generation"),
+            self.public.l.t("agent_builtin_image_generation"),
         );
-        note(ui, self.core.l.t("agent_builtins_help"));
+        note(ui, self.public.l.t("agent_builtins_help"));
         if builtins != self.core.agents[index].builtins {
             self.core.agents[index].builtins = builtins;
             self.save_agent(index);
         }
         // 作業フォルダとブランチ。
         ui.add_space(tokens::SP_8);
-        ui.label(secondary(self.core.l.t("agent_workspace")));
+        ui.label(secondary(self.public.l.t("agent_workspace")));
         // 読むだけのパスの欄。まだ決めていなければ、横に「フォルダを選ぶ…」。
         let workspace = self.core.agents[index]
             .workspace
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned());
-        let none = self.core.l.t("agent_workspace_none");
+        let none = self.public.l.t("agent_workspace_none");
         if workspace.is_some() {
             ui.horizontal(|ui| {
                 ui.set_width(width);
@@ -10259,7 +10313,7 @@ impl TanacodeApp {
                         ui,
                         ButtonStyle::Boxed,
                         self.core.agents[index].workspace.as_deref(),
-                        &reveal_texts(&self.core.l),
+                        &reveal_texts(&self.public.l),
                     );
                     let width = ui.available_width();
                     widgets::path_field(ui, workspace.as_deref(), &none, width);
@@ -10267,7 +10321,7 @@ impl TanacodeApp {
             });
         } else if folder_row(
             ui,
-            &self.core.l,
+            &self.public.l,
             None,
             "choose_folder",
             !self.core.agents[index].busy,
@@ -10275,15 +10329,15 @@ impl TanacodeApp {
             self.select_workspace();
         }
         ui.add_space(tokens::SP_8);
-        ui.label(secondary(self.core.l.t("agent_branch")));
+        ui.label(secondary(self.public.l.t("agent_branch")));
         let branch = self.core.agents[index]
             .branch
             .clone()
-            .unwrap_or_else(|| self.core.l.t("agent_branch_none"));
+            .unwrap_or_else(|| self.public.l.t("agent_branch_none"));
         ui.prose(RichText::new(branch).color(theme::TEXT_PRIMARY));
         // 追加フォルダ。
         ui.add_space(tokens::SP_8);
-        ui.label(secondary(self.core.l.t("added_folders")));
+        ui.label(secondary(self.public.l.t("added_folders")));
         let mut remove = None;
         for (position, folder) in self.core.agents[index].added_folders.iter().enumerate() {
             ui.horizontal(|ui| {
@@ -10293,7 +10347,7 @@ impl TanacodeApp {
                         ui,
                         Icon::Close,
                         ButtonStyle::Small,
-                        &self.core.l.t("added_folder_remove"),
+                        &self.public.l.t("added_folder_remove"),
                         true,
                     )
                     .clicked()
@@ -10314,7 +10368,7 @@ impl TanacodeApp {
         if let Some(position) = remove {
             self.remove_folder(position);
         }
-        if icon_text_button(ui, Icon::Add, &self.core.l.t("added_folder_add")).clicked() {
+        if icon_text_button(ui, Icon::Add, &self.public.l.t("added_folder_add")).clicked() {
             self.add_folder();
         }
         self.remembered_permissions(ui, index);
@@ -10334,7 +10388,7 @@ impl TanacodeApp {
             return;
         }
         ui.add_space(tokens::SP_8);
-        ui.label(RichText::new(self.core.l.t("session_allowed")).color(theme::TEXT_SECONDARY));
+        ui.label(RichText::new(self.public.l.t("session_allowed")).color(theme::TEXT_SECONDARY));
         let width = ui.available_width();
         for item in &items {
             let (icon, text) = match item {
@@ -10342,26 +10396,28 @@ impl TanacodeApp {
                 Remembered::McpTool((server, tool)) => (Icon::Mcp, format!("{server} · {tool}")),
                 // サーバーとサイトは、確認のカードと同じく、効く範囲を書く。
                 Remembered::McpResources(server) => {
-                    let all = self.core.l.t("session_allowed_resources");
+                    let all = self.public.l.t("session_allowed_resources");
                     (Icon::Mcp, all.replace("{server}", server))
                 }
                 Remembered::WebHost(host) => {
-                    let all = self.core.l.t("session_allowed_pages");
+                    let all = self.public.l.t("session_allowed_pages");
                     (Icon::Globe, all.replace("{host}", host))
                 }
                 Remembered::Skill(name) => (Icon::Unlock, format!("/{name}")),
                 Remembered::CommandKind(kind) => {
-                    let all = self.core.l.t("session_allowed_kind");
+                    let all = self.public.l.t("session_allowed_kind");
                     (Icon::Terminal, all.replace("{kind}", kind))
                 }
                 Remembered::File(path) => (Icon::File, path.clone()),
                 Remembered::Delegate(name) | Remembered::Workflow(name) => {
                     (Icon::Users, name.clone())
                 }
-                Remembered::Terminal => (Icon::Terminal, self.core.l.t("always_allow_terminal")),
-                Remembered::PostComment => (Icon::Chat, self.core.l.t("always_allow_post_comment")),
+                Remembered::Terminal => (Icon::Terminal, self.public.l.t("always_allow_terminal")),
+                Remembered::PostComment => {
+                    (Icon::Chat, self.public.l.t("always_allow_post_comment"))
+                }
                 Remembered::Site(origin) => {
-                    let all = self.core.l.t("session_allowed_pages");
+                    let all = self.public.l.t("session_allowed_pages");
                     (Icon::Globe, all.replace("{host}", origin))
                 }
                 Remembered::Setting(tool) => (Icon::Gear, tool.clone()),
@@ -10371,7 +10427,7 @@ impl TanacodeApp {
             ui.horizontal(|ui| {
                 ui.set_width(width);
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    let label = self.core.l.t("session_allowed_remove");
+                    let label = self.public.l.t("session_allowed_remove");
                     if icon_button(ui, Icon::Close, ButtonStyle::Small, &label, true).clicked() {
                         permissions.forget(item);
                     }
@@ -10429,13 +10485,13 @@ impl TanacodeApp {
                 self.pastes.remove(&composer_key);
                 self.inserted_text.remove(&composer_key);
                 let text = self
-                    .core
+                    .public
                     .l
                     .t("schedule_added")
                     .replace("{time}", &post_clock(at, now));
                 self.notify_ok(text);
             }
-            Err(_) => self.notify_error(self.core.l.t("schedule_past")),
+            Err(_) => self.notify_error(self.public.l.t("schedule_past")),
         }
     }
 
@@ -10479,7 +10535,7 @@ impl TanacodeApp {
         if messages.is_empty() {
             return;
         }
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         let now = store::now_secs();
         // 裏のコマンドの知らせは型で持つので、画面の言葉で組んで出す（行は 1 行目、乗せたら全部）。組んだ文は、その予約が
         // 変わるまで取っておく。
@@ -10536,7 +10592,7 @@ impl TanacodeApp {
         match action {
             Some(composer::TrayAction::Button(index, ScheduleButton::SendNow)) => {
                 let id = messages[index].id.clone();
-                let _ = self.command(Command::SendScheduled { id });
+                let _ = self.command(Command::Input(InputCommand::SendScheduled { id }));
                 self.agent_mut().latest += 1;
             }
             Some(composer::TrayAction::Schedule(index, _, at)) => {
@@ -10583,9 +10639,9 @@ impl TanacodeApp {
         if !agent.resume_offer || agent.busy || agent.archived {
             return;
         }
-        let text = self.core.l.t("interrupted_offer");
-        let keep = self.core.l.t("interrupted_offer_dismiss");
-        let resume = self.core.l.t("interrupted_offer_resume");
+        let text = self.public.l.t("interrupted_offer");
+        let keep = self.public.l.t("interrupted_offer_dismiss");
+        let resume = self.public.l.t("interrupted_offer_resume");
         // 狭い幅でも 1 行に収まるよう、短い見出しだけにする（くわしい事情は会話の知らせにある）。
         let clicked = status_ui::Banner::new(status_ui::BannerMark::Caution, &text)
             .edge(status_ui::BannerEdge::Top)
@@ -10612,9 +10668,9 @@ impl TanacodeApp {
             return;
         }
         let key = agent.key.clone();
-        let text = self.core.l.t("compact_reset_offer");
-        let retry = self.core.l.t("compact_retry");
-        let reset = self.core.l.t("compact_reset_open");
+        let text = self.public.l.t("compact_reset_offer");
+        let retry = self.public.l.t("compact_retry");
+        let reset = self.public.l.t("compact_reset_open");
         let clicked = status_ui::Banner::new(status_ui::BannerMark::Caution, &text)
             .edge(status_ui::BannerEdge::Top)
             .show(
@@ -10641,15 +10697,15 @@ impl TanacodeApp {
             return;
         }
         self.reset_drawn = true;
-        let title = self.core.l.t("compact_reset_title");
+        let title = self.public.l.t("compact_reset_title");
         let message = self
-            .core
+            .public
             .l
             .t("compact_reset_message")
             .replace("{name}", &self.agent().name);
-        let detail = self.core.l.t("compact_reset_detail");
-        let close_label = self.core.l.t("close");
-        let confirm_label = self.core.l.t("compact_reset_submit");
+        let detail = self.public.l.t("compact_reset_detail");
+        let close_label = self.public.l.t("close");
+        let confirm_label = self.public.l.t("compact_reset_submit");
         let choice = Confirm {
             id_salt: "compact_reset",
             icon: Icon::Trash,
@@ -10671,7 +10727,7 @@ impl TanacodeApp {
             if let Err(key) =
                 self.start_compaction(index, Request::Reset, "compact_reset_requested", now)
             {
-                self.notify_error(self.core.l.t(key));
+                self.notify_error(self.public.l.t(key));
             }
         }
     }
@@ -10699,7 +10755,7 @@ impl TanacodeApp {
                 let tip = match &quote {
                     Some(quote) => {
                         let view = self.core.entry_quote_view(self.current(), quote);
-                        format!("{}\n{text}", view.boxed_label(&self.core.l))
+                        format!("{}\n{text}", view.boxed_label(&self.public.l))
                     }
                     None => text.clone(),
                 };
@@ -10721,7 +10777,7 @@ impl TanacodeApp {
         if queued.is_empty() {
             return;
         }
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         let rows: Vec<composer::TrayRow<QueuedButton>> = queued
             .iter()
             .map(|row| composer::TrayRow {
@@ -11285,7 +11341,7 @@ impl TanacodeApp {
                         list::panel_header(
                             ui,
                             Icon::Settings,
-                            &self.core.l.t("tab_agent_settings"),
+                            &self.public.l.t("tab_agent_settings"),
                             Some(&owner),
                             |_| {},
                         );
@@ -11364,7 +11420,7 @@ impl TanacodeApp {
     /// 「エージェント」のまとまりに分け、まとまりの頭に持ち主の印（# ・フォルダ・顔）を出して、
     /// 乗せると誰のものかを出す。チャンネルを見ているときのエージェントは、チャンネルマスター。
     fn activity_bar(&mut self, ui: &mut Ui) {
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         // 隣の列との線は、列のパネル（egui の区切り線）が 1 本ずつ引く。ここで重ねて引かない。
         ui.spacing_mut().item_spacing.y = 0.0;
         // ボタンになるのは、エディタのほかのタブ。低いウィンドウでは詰めて、下の項目を切らない。
@@ -11642,7 +11698,7 @@ impl TanacodeApp {
         list::panel_header(
             ui,
             Icon::Parent,
-            &self.core.l.t("tab_tasks"),
+            &self.public.l.t("tab_tasks"),
             Some(&owner),
             |_| {},
         );
@@ -11651,7 +11707,7 @@ impl TanacodeApp {
         if tasks::running_count(&tasks) > 0 {
             ui.ctx().request_repaint_after(TASK_TICK);
         }
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         let agent = self.agent();
         let background = &self.core.background;
         // 開いたカードの中身だけを読む（コマンドは出力の終わりの数行、ワークフローはエージェントの一覧）。
@@ -11702,7 +11758,7 @@ impl TanacodeApp {
         let Some((_, _, progress)) = &self.todo_cache else {
             return;
         };
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         let mut chosen = None;
         for list in progress {
             let open = self.todo_open.contains(&list.list);
@@ -11741,7 +11797,7 @@ impl TanacodeApp {
             return;
         }
         ui.ctx().request_repaint_after(TASK_TICK);
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         let rows: Vec<composer::TrayRow<TaskButton>> = running
             .iter()
             .map(|task| composer::TrayRow {
@@ -11796,21 +11852,21 @@ impl TanacodeApp {
 
     fn search_texts(&self) -> crate::search_view::Texts {
         crate::search_view::Texts {
-            placeholder: self.core.l.t("search_placeholder"),
-            case_sensitive: self.core.l.t("search_case_sensitive"),
-            regex: self.core.l.t("search_regex"),
-            now_on: self.core.l.t("toggle_now_on"),
-            now_off: self.core.l.t("toggle_now_off"),
-            searching: self.core.l.t("search_searching"),
-            summary: self.core.l.t("search_summary"),
-            summary_truncated: self.core.l.t("search_summary_truncated"),
-            invalid_regex: self.core.l.t("search_invalid_regex"),
-            quick_open_placeholder: self.core.l.t("quick_open_placeholder"),
-            quick_open_empty: self.core.l.t("quick_open_empty"),
-            clear: self.core.l.t("search_clear"),
-            no_workspace: self.core.l.t("workspace_none_title"),
-            no_results: self.core.l.t("quick_open_empty"),
-            failed: self.core.l.t("search_failed"),
+            placeholder: self.public.l.t("search_placeholder"),
+            case_sensitive: self.public.l.t("search_case_sensitive"),
+            regex: self.public.l.t("search_regex"),
+            now_on: self.public.l.t("toggle_now_on"),
+            now_off: self.public.l.t("toggle_now_off"),
+            searching: self.public.l.t("search_searching"),
+            summary: self.public.l.t("search_summary"),
+            summary_truncated: self.public.l.t("search_summary_truncated"),
+            invalid_regex: self.public.l.t("search_invalid_regex"),
+            quick_open_placeholder: self.public.l.t("quick_open_placeholder"),
+            quick_open_empty: self.public.l.t("quick_open_empty"),
+            clear: self.public.l.t("search_clear"),
+            no_workspace: self.public.l.t("workspace_none_title"),
+            no_results: self.public.l.t("quick_open_empty"),
+            failed: self.public.l.t("search_failed"),
         }
     }
 
@@ -11819,15 +11875,15 @@ impl TanacodeApp {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let owner = self.workspace_name();
         let (as_list, as_tree) = (
-            self.core.l.t("scm_view_list"),
-            self.core.l.t("scm_view_tree"),
+            self.public.l.t("scm_view_list"),
+            self.public.l.t("scm_view_tree"),
         );
         let current = self.core.settings.scm_layout.unwrap_or_default();
         let mut layout = current;
         list::panel_header(
             ui,
             Icon::Branch,
-            &self.core.l.t("tab_scm"),
+            &self.public.l.t("tab_scm"),
             owner.as_deref(),
             |ui| {
                 // 変更の見せ方（一覧 ListView／ツリー TreeView）。アイコンだけの Segmented。
@@ -11867,18 +11923,18 @@ impl TanacodeApp {
             .filter(|walk| !walk.open && !walk.steps.is_empty())
         {
             let text = self
-                .core
+                .public
                 .l
                 .t("walkthrough_closed")
                 .replace("{title}", &walk.title)
                 .replace("{total}", &walk.steps.len().to_string());
-            if crate::walkthrough_view::band(ui, &text, &self.core.l.t("walkthrough_open")) {
+            if crate::walkthrough_view::band(ui, &text, &self.public.l.t("walkthrough_open")) {
                 self.core.walkthroughs.go(&key, walk.current);
                 self.open_shown_step(&key);
             }
         }
         let root = self.workbench_folder();
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         let tr = |key: &str| l.t(key);
         let patch = |ui: &mut Ui, patch: &crate::diff::Patch| patch_view(ui, &l, patch);
         if let Some(path) = self.scm.show(ui, root.as_deref(), &tr, &patch, layout)
@@ -11893,14 +11949,16 @@ impl TanacodeApp {
     fn search_tab(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let owner = self.workspace_name();
-        let (files_label, posts_label) =
-            (self.core.l.t("search_files"), self.core.l.t("search_posts"));
+        let (files_label, posts_label) = (
+            self.public.l.t("search_files"),
+            self.public.l.t("search_posts"),
+        );
         let mut mode = self.search_mode;
         let posts = mode == crate::post_search::SearchMode::Posts;
         list::panel_header(
             ui,
             Icon::Search,
-            &self.core.l.t("tab_search"),
+            &self.public.l.t("tab_search"),
             // 投稿を探すときは、作業フォルダでなくチャンネルを見るので、持ち主の名前は出さない。
             owner.as_deref().filter(|_| !posts),
             |ui| {
@@ -11959,7 +12017,7 @@ impl TanacodeApp {
     fn post_search_body(&mut self, ui: &mut Ui, search: &mut crate::post_search::PostSearch) {
         use crate::post_search::{AuthorFilter, ChannelFilter, MAX_HITS};
         let now = ui.input(|input| input.time);
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         let open: Vec<(String, String)> = self
             .core
             .channels
@@ -12250,8 +12308,8 @@ impl TanacodeApp {
     fn quick_switch_entries(&self) -> Vec<crate::quick_switch::Entry> {
         use crate::quick_switch::{Entry, Target};
         let mut entries: Vec<Entry> = [
-            (Target::Inbox, self.core.l.t("inbox")),
-            (Target::Threads, self.core.l.t("threads")),
+            (Target::Inbox, self.public.l.t("inbox")),
+            (Target::Threads, self.public.l.t("threads")),
         ]
         .into_iter()
         .map(|(target, name)| Entry {
@@ -12272,7 +12330,7 @@ impl TanacodeApp {
                 target: Target::Channel(channel.id.clone()),
                 name: format!("#{}", channel.name),
                 detail: if mentions > 0 {
-                    self.core.l.tn("unread_mentions_speak", mentions)
+                    self.public.l.tn("unread_mentions_speak", mentions)
                 } else {
                     String::new()
                 },
@@ -12301,11 +12359,11 @@ impl TanacodeApp {
             }
         }
         // エージェント定義。押すと、直す窓を開く。
-        for template in &self.core.templates {
+        for template in self.core.templates.iter() {
             entries.push(Entry {
                 target: Target::Template(template.id.clone()),
                 name: format!("@{}", template.name),
-                detail: self.core.l.t("templates"),
+                detail: self.public.l.t("templates"),
                 channel: None,
             });
         }
@@ -12344,9 +12402,9 @@ impl TanacodeApp {
         }
         let entries = self.quick_switch_entries();
         let texts = crate::quick_switch::Texts {
-            placeholder: self.core.l.t("quick_switch_placeholder"),
-            empty: self.core.l.t("quick_switch_empty"),
-            clear: self.core.l.t("search_clear"),
+            placeholder: self.public.l.t("quick_switch_placeholder"),
+            empty: self.public.l.t("quick_switch_empty"),
+            clear: self.public.l.t("search_clear"),
         };
         // 窓の状態を借りている間も顔を描けるよう、いったん取り出して描き、戻す。
         let mut window = std::mem::take(&mut self.quick_switch);
@@ -12420,7 +12478,7 @@ impl TanacodeApp {
                 let channel = self.core.channels[index].id.clone();
                 self.go_to(&channel, root);
             }
-            None => self.toasts.info(self.core.l.t("next_unread_none")),
+            None => self.toasts.info(self.public.l.t("next_unread_none")),
         }
     }
 
@@ -12528,11 +12586,11 @@ impl TanacodeApp {
             Action::Created(path) => {
                 self.editor.open(root, &path);
                 self.tab = WorkbenchTab::Editor;
-                self.core.post_files.get_mut().refresh();
+                self.core.post_files.lock().refresh();
             }
             Action::Renamed(from, to) => {
                 self.editor.renamed(root, &from, &to);
-                self.core.post_files.get_mut().refresh();
+                self.core.post_files.lock().refresh();
             }
             Action::Trash(path) => self.trash_confirm = Some(path),
         }
@@ -12542,7 +12600,7 @@ impl TanacodeApp {
     fn trashed(&mut self, path: &Path) {
         self.editor.removed(path);
         self.explorer.trashed(path);
-        self.core.post_files.get_mut().refresh();
+        self.core.post_files.lock().refresh();
     }
 
     fn trash_dialog(&mut self, ui: &mut Ui) {
@@ -12558,9 +12616,9 @@ impl TanacodeApp {
         } else {
             "explorer_trash_confirm"
         };
-        let title = self.core.l.t("explorer_trash");
-        let message = self.core.l.t(key).replace("{name}", &name);
-        let close_label = self.core.l.t("close");
+        let title = self.public.l.t("explorer_trash");
+        let message = self.public.l.t(key).replace("{name}", &name);
+        let close_label = self.public.l.t("close");
         let choice = Confirm {
             id_salt: "trash_confirm",
             icon: Icon::Trash,
@@ -12583,7 +12641,7 @@ impl TanacodeApp {
                 Ok(()) => self.trashed(&path),
                 Err(error) => {
                     let text = self
-                        .core
+                        .public
                         .l
                         .t("explorer_trash_failed")
                         .replace("{error}", &error.to_string());
@@ -12595,12 +12653,12 @@ impl TanacodeApp {
 
     fn quit_dialog(&mut self, ui: &mut Ui) {
         let count = self.editor.unsaved_count();
-        let title = self.core.l.t("unsaved_title");
-        let message = self.core.l.tn("quit_unsaved", count);
-        let close_label = self.core.l.t("close");
+        let title = self.public.l.t("unsaved_title");
+        let message = self.public.l.tn("quit_unsaved", count);
+        let close_label = self.public.l.t("close");
         // 保存しないで閉じるは左下に控えめで、すべて保存して終了は右下（macOS の保存の確認と同じ並び）。
-        let dont_save = self.core.l.t("quit_dont_save");
-        let save_all = self.core.l.t("quit_save_all");
+        let dont_save = self.public.l.t("quit_dont_save");
+        let save_all = self.public.l.t("quit_save_all");
         let choice = Confirm {
             id_salt: "quit_unsaved",
             icon: Icon::Warning,
@@ -12652,7 +12710,7 @@ impl TanacodeApp {
         let (mark, text, note) = if wait.overdue(now) {
             (
                 status_ui::BannerMark::Caution,
-                self.core
+                self.public
                     .l
                     .t(wait.after.texts().overdue)
                     .replace("{minutes}", &wait.minutes(now).to_string()),
@@ -12661,15 +12719,15 @@ impl TanacodeApp {
         } else {
             (
                 status_ui::BannerMark::Await(wait_icon(wait.after)),
-                update_wait_text(&self.core.l, waiting),
-                self.core.l.t(wait.after.texts().note),
+                update_wait_text(&self.public.l, waiting),
+                self.public.l.t(wait.after.texts().note),
             )
         };
         let quitting = wait.after == crate::update_wait::AfterWait::Quit;
         let texts = wait.after.texts();
-        let cancel_label = self.core.l.t(texts.cancel);
-        let now_label = self.core.l.t(texts.stop_now);
-        let plain_label = self.core.l.t("update_wait_quit_plain");
+        let cancel_label = self.public.l.t(texts.cancel);
+        let now_label = self.public.l.t(texts.stop_now);
+        let plain_label = self.public.l.t("update_wait_quit_plain");
         let mut actions = vec![(
             UpdateWaitAction::Cancel,
             status_ui::BannerAction::new(Icon::Close, &cancel_label, ButtonTone::Normal),
@@ -12739,10 +12797,10 @@ impl TanacodeApp {
             self.core.busy_ended();
             return;
         }
-        let title = self.core.l.t("quit_busy_title");
-        let message = self.core.l.tn("quit_busy", count);
-        let close_label = self.core.l.t("close");
-        let quit_label = self.core.l.t("quit_busy_confirm");
+        let title = self.public.l.t("quit_busy_title");
+        let message = self.public.l.tn("quit_busy", count);
+        let close_label = self.public.l.t("close");
+        let quit_label = self.public.l.t("quit_busy_confirm");
         let choice = Confirm {
             id_salt: "quit_busy",
             icon: Icon::Warning,
@@ -12773,14 +12831,14 @@ impl TanacodeApp {
     fn terminal_tab(&mut self, ui: &mut Ui) {
         let (owner, places, members) = self.terminal_places(self.terminal_channel());
         let texts = crate::terminal_view::Texts {
-            new_terminal: self.core.l.t("terminal_new"),
-            add_tab: self.core.l.t("terminal_add_tab"),
-            close: self.core.l.t("close"),
-            empty: self.core.l.t("terminal_empty"),
-            exited: self.core.l.t("terminal_exited"),
-            link_tip: self.core.l.t("terminal_link_tip"),
-            send_selection: self.core.l.t("terminal_send_selection"),
-            bell: self.core.l.t("terminal_bell"),
+            new_terminal: self.public.l.t("terminal_new"),
+            add_tab: self.public.l.t("terminal_add_tab"),
+            close: self.public.l.t("close"),
+            empty: self.public.l.t("terminal_empty"),
+            exited: self.public.l.t("terminal_exited"),
+            link_tip: self.public.l.t("terminal_link_tip"),
+            send_selection: self.public.l.t("terminal_send_selection"),
+            bell: self.public.l.t("terminal_bell"),
         };
         self.terminal_tab_with(ui, owner, places, members, texts);
     }
@@ -12803,14 +12861,14 @@ impl TanacodeApp {
         texts: crate::terminal_view::Texts,
     ) {
         let job_texts = crate::terminal_view::JobTexts {
-            title: self.core.l.t("background_title"),
-            running: self.core.l.t("background_running"),
-            stopped: self.core.l.t("background_stopped"),
-            stop: self.core.l.t("background_stop"),
-            remove: self.core.l.t("background_remove"),
-            exit_code: self.core.l.t("background_exit_code"),
-            signal: self.core.l.t("background_signal"),
-            no_output: self.core.l.t("background_no_output"),
+            title: self.public.l.t("background_title"),
+            running: self.public.l.t("background_running"),
+            stopped: self.public.l.t("background_stopped"),
+            stop: self.public.l.t("background_stop"),
+            remove: self.public.l.t("background_remove"),
+            exit_code: self.public.l.t("background_exit_code"),
+            signal: self.public.l.t("background_signal"),
+            no_output: self.public.l.t("background_no_output"),
         };
         // 裏で動いているコマンドは、メンバーごとにまとめて並べる。
         for agent in members {
@@ -12856,7 +12914,7 @@ impl TanacodeApp {
                 self.tab = WorkbenchTab::Browser;
             }
             Some(crate::terminal_view::Action::Copied) => {
-                self.toasts.info(self.core.l.t("terminal_copied"));
+                self.toasts.info(self.public.l.t("terminal_copied"));
             }
             None => {}
         }
@@ -13031,7 +13089,7 @@ impl TanacodeApp {
             let active = keys.iter().position(|(key, target, _, _)| {
                 self.browser_pick.as_ref() == Some(&(key.clone(), target.clone()))
             });
-            let close = self.core.l.t("close");
+            let close = self.public.l.t("close");
             let response = list::tab_bar(
                 ui,
                 egui::Id::unique("browser_tabs"),
@@ -13074,7 +13132,7 @@ impl TanacodeApp {
                 ui,
                 Icon::ArrowLeft,
                 ButtonStyle::Boxed,
-                &self.core.l.t("browser_back"),
+                &self.public.l.t("browser_back"),
                 has_page,
             )
             .clicked()
@@ -13085,7 +13143,7 @@ impl TanacodeApp {
                 ui,
                 Icon::ArrowRight,
                 ButtonStyle::Boxed,
-                &self.core.l.t("browser_forward"),
+                &self.public.l.t("browser_forward"),
                 has_page,
             )
             .clicked()
@@ -13096,7 +13154,7 @@ impl TanacodeApp {
                 ui,
                 Icon::Reload,
                 ButtonStyle::Boxed,
-                &self.core.l.t("browser_reload"),
+                &self.public.l.t("browser_reload"),
                 has_page,
             )
             .clicked()
@@ -13141,7 +13199,7 @@ impl TanacodeApp {
                         ui,
                         Icon::Code,
                         ButtonStyle::Boxed,
-                        &self.core.l.t("browser_dev_tools"),
+                        &self.public.l.t("browser_dev_tools"),
                         tools.inspected.is_some(),
                     )
                     .clicked()
@@ -13153,7 +13211,7 @@ impl TanacodeApp {
                         ui,
                         Icon::ExternalLink,
                         ButtonStyle::Boxed,
-                        &self.core.l.t("browser_open_external"),
+                        &self.public.l.t("browser_open_external"),
                         tools.external.is_some(),
                     )
                     .clicked()
@@ -13165,18 +13223,18 @@ impl TanacodeApp {
                         && error_count_button(
                             ui,
                             tools.errors.len(),
-                            &errors_tip(&self.core.l, &tools.errors),
+                            &errors_tip(&self.public.l, &tools.errors),
                         )
                         .clicked()
                     {
                         tool_action = Some(BrowserToolAction::SendErrors);
                     }
                     let mut picking = tools.picking;
-                    let tip = self.core.l.t(pick_label_key(picking));
+                    let tip = self.public.l.t(pick_label_key(picking));
                     let tip = if picking {
                         tip
                     } else {
-                        format!("{tip}\n{}", self.core.l.t("browser_pick_tip"))
+                        format!("{tip}\n{}", self.public.l.t("browser_pick_tip"))
                     };
                     if ui
                         .add_enabled_ui(has_page, |ui| {
@@ -13194,7 +13252,7 @@ impl TanacodeApp {
                 ui.add_space(tokens::SP_4);
                 let response = TextField::new(&mut self.browser_address, FieldKind::Url)
                     .id(address_id)
-                    .hint(self.core.l.t("browser_address_hint"))
+                    .hint(self.public.l.t("browser_address_hint"))
                     .width(ui.available_width())
                     .show(ui);
                 if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
@@ -13232,7 +13290,7 @@ impl TanacodeApp {
         if dev_tools_failed {
             // 押した間にタブが閉じたなど、開発者ツールを開くブラウザが見つからなかった。
             eprintln!("開発者ツールを開けませんでした（タブのブラウザが見つかりません）");
-            self.notify_error(self.core.l.t("browser_dev_tools_failed"));
+            self.notify_error(self.public.l.t("browser_dev_tools_failed"));
         }
         if open {
             // 映しているのが持ち主の今のタブなら、今までどおり許してから開く。ほかのタブを映していれば、
@@ -13267,20 +13325,20 @@ impl TanacodeApp {
             let note = match note {
                 crate::browser::UserNote::Failed(message) => message,
                 crate::browser::UserNote::PopupTabLimit => self
-                    .core
+                    .public
                     .l
                     .t("browser_popup_tab_limit")
                     .replace("{max}", &crate::browser::MAX_TABS.to_string()),
                 crate::browser::UserNote::PopupLimit => self
-                    .core
+                    .public
                     .l
                     .t("browser_popup_limit")
                     .replace("{max}", &crate::browser::MAX_POPUPS.to_string()),
                 crate::browser::UserNote::PopupUnknownOpener => {
-                    self.core.l.t("browser_popup_unknown_opener")
+                    self.public.l.t("browser_popup_unknown_opener")
                 }
                 crate::browser::UserNote::PopupClosedWithOpener => {
-                    self.core.l.t("browser_popup_closed_with_opener")
+                    self.public.l.t("browser_popup_closed_with_opener")
                 }
             };
             ui.add_space(tokens::SP_2);
@@ -13296,20 +13354,20 @@ impl TanacodeApp {
         // 要素を選んでいる間は、案内の帯（Pointer `IDE`）で、ページをクリックすること・Esc でやめられることを示す
         // （tanacode の preview.hint.picking）。やめるのはツールバーのボタンか Esc なので、帯に操作は置かない。
         if self.core.browsers.picking() {
-            let text = self.core.l.t("browser_picking_hint");
+            let text = self.public.l.t("browser_picking_hint");
             status_ui::Banner::new(status_ui::BannerMark::Guide(Icon::Pointer), &text)
                 .show(ui, &[]);
         }
         if let Some(offer) = self.core.browsers.remember_offer(&agent) {
             // 1Password の提案は案内の帯（Key `IDE`）。決める「使う」をいちばん右に置く。
             let text = self
-                .core
+                .public
                 .l
                 .t("credential_offer")
                 .replace("{site}", &offer.site)
                 .replace("{title}", &offer.title);
-            let skip = self.core.l.t("credential_offer_skip");
-            let use_label = self.core.l.t("credential_offer_use");
+            let skip = self.public.l.t("credential_offer_skip");
+            let use_label = self.public.l.t("credential_offer_use");
             let answer = status_ui::Banner::new(status_ui::BannerMark::Guide(Icon::Key), &text)
                 .show(
                     ui,
@@ -13347,7 +13405,7 @@ impl TanacodeApp {
             .watched_target()
             .is_some_and(|target| self.core.remote_app.mirroring(&target))
         {
-            let text = self.core.l.t("browser_mirroring");
+            let text = self.public.l.t("browser_mirroring");
             status_ui::Banner::new(status_ui::BannerMark::Guide(Icon::Globe), &text).show(ui, &[]);
         }
         // 本物のブラウザのビュー（CEF）を、この枠にそのまま置く。押す・回す・打つは、ビューが直接受け取る。
@@ -13376,10 +13434,10 @@ impl TanacodeApp {
             return;
         }
         if watching {
-            status_ui::loading(ui, &self.core.l.t("browser_loading"));
+            status_ui::loading(ui, &self.public.l.t("browser_loading"));
         } else {
-            status_ui::EmptyState::new(Icon::Globe, &self.core.l.t("browser_empty_title"))
-                .body(&self.core.l.t("browser_empty"))
+            status_ui::EmptyState::new(Icon::Globe, &self.public.l.t("browser_empty_title"))
+                .body(&self.public.l.t("browser_empty"))
                 .place(status_ui::EmptyPlace::Center)
                 .show(ui);
         }
@@ -13398,11 +13456,11 @@ impl TanacodeApp {
     /// 「@名前 が操作中」の帯（tanacode の ClaudeBar）。動いているツールの名前を補足に添えます。
     /// 終わって帯を残している間は、下ろす時刻に描き直しを頼みます。
     fn browser_operating_bar(&self, ui: &mut Ui, name: &str, operating: crate::browser::Operating) {
-        let text = self.core.l.t("browser_operating").replace("{name}", name);
+        let text = self.public.l.t("browser_operating").replace("{name}", name);
         let tool = operating
             .tool
             .and_then(crate::browser::BrowserTool::label_key)
-            .map(|key| self.core.l.t(&key))
+            .map(|key| self.public.l.t(&key))
             .unwrap_or_default();
         status_ui::Banner::new(status_ui::BannerMark::Working, &text)
             .flowing()
@@ -13432,15 +13490,18 @@ impl TanacodeApp {
         use crate::browser_act::PageWidth;
         let current = PageWidth::of(viewport);
         let (icon, name) = match (current, viewport) {
-            (Some(width), _) => (page_width_icon(width), self.core.l.t(page_width_key(width))),
+            (Some(width), _) => (
+                page_width_icon(width),
+                self.public.l.t(page_width_key(width)),
+            ),
             (None, Some(viewport)) => (
                 custom_viewport_icon(&viewport),
-                viewport_label(&viewport, |key| self.core.l.t(key)),
+                viewport_label(&viewport, |key| self.public.l.t(key)),
             ),
             // `PageWidth::of(None)` は全幅なので、ここには来ない
-            (None, None) => (Icon::Monitor, self.core.l.t("browser_width_full")),
+            (None, None) => (Icon::Monitor, self.public.l.t("browser_width_full")),
         };
-        let tip = self.core.l.t("browser_width").replace("{width}", &name);
+        let tip = self.public.l.t("browser_width").replace("{width}", &name);
         PageWidthShown {
             current,
             icon,
@@ -13463,7 +13524,7 @@ impl TanacodeApp {
             overlay::menu_separator(ui);
         }
         for width in PageWidth::ALL {
-            let label = self.core.l.t(page_width_key(width));
+            let label = self.public.l.t(page_width_key(width));
             if MenuRow::new(page_width_icon(width), &label)
                 .checked(shown.current == Some(width))
                 .show(ui)
@@ -13491,19 +13552,19 @@ impl TanacodeApp {
             picking,
         } = tools;
         let tip = if errors.is_empty() {
-            self.core.l.t("browser_more")
+            self.public.l.t("browser_more")
         } else {
             format!(
                 "{}\n\n{}",
-                self.core.l.t("browser_more"),
-                errors_tip(&self.core.l, errors)
+                self.public.l.t("browser_more"),
+                errors_tip(&self.public.l, errors)
             )
         };
         let response = opener_button(ui, Icon::More, ButtonStyle::Boxed, &tip, enabled);
         if !errors.is_empty() {
             paint_corner_count(ui, response.rect, errors.len());
         }
-        let unavailable = self.core.l.t("browser_unavailable");
+        let unavailable = self.public.l.t("browser_unavailable");
         let mut action = None;
         overlay::menu(&response, |ui| {
             if let Some(width) = overlay::submenu(ui, MenuRow::new(shown.icon, &shown.tip), |ui| {
@@ -13513,7 +13574,7 @@ impl TanacodeApp {
             {
                 action = Some(BrowserToolAction::Width(width));
             }
-            let label = self.core.l.t(pick_label_key(*picking));
+            let label = self.public.l.t(pick_label_key(*picking));
             if MenuRow::new(Icon::Pointer, &label)
                 .checked(*picking)
                 .show(ui)
@@ -13522,12 +13583,12 @@ impl TanacodeApp {
                 action = Some(BrowserToolAction::Pick(!picking));
             }
             if !errors.is_empty() {
-                let label = self.core.l.tn("browser_errors_paste", errors.len());
+                let label = self.public.l.tn("browser_errors_paste", errors.len());
                 if MenuRow::new(Icon::Warning, &label).show(ui).clicked() {
                     action = Some(BrowserToolAction::SendErrors);
                 }
             }
-            let label = self.core.l.t("browser_open_external");
+            let label = self.public.l.t("browser_open_external");
             let mut row = MenuRow::new(Icon::ExternalLink, &label);
             if external.is_none() {
                 row = row.disabled(&unavailable);
@@ -13537,7 +13598,7 @@ impl TanacodeApp {
             {
                 action = Some(BrowserToolAction::External(external));
             }
-            let label = self.core.l.t("browser_dev_tools");
+            let label = self.public.l.t("browser_dev_tools");
             let mut row = MenuRow::new(Icon::Code, &label);
             if inspected.is_none() {
                 row = row.disabled(&unavailable);
@@ -13558,7 +13619,7 @@ impl TanacodeApp {
             return;
         }
         let text = self
-            .core
+            .public
             .l
             .t("browser_errors_for_chat")
             .replace("{url}", url)
@@ -13595,7 +13656,7 @@ impl TanacodeApp {
                 })]
             })
             .unwrap_or_default();
-        let text = describe_picked(&self.core.l, &picked.element);
+        let text = describe_picked(&self.public.l, &picked.element);
         self.insert_into_input(&text, images);
     }
 
@@ -13715,14 +13776,14 @@ impl TanacodeApp {
             .unwrap_or(1)
             .max(1);
         ui.spacing_mut().item_spacing = Vec2::ZERO;
-        let by_size = self.core.l.t("context_sort_size");
-        let by_order = self.core.l.t("context_sort_order");
+        let by_size = self.public.l.t("context_sort_size");
+        let by_order = self.public.l.t("context_sort_order");
         let mut sort = self.context_by_size;
         let owner = format!("@{}", self.agent().name);
         list::panel_header(
             ui,
             Icon::Context,
-            &self.core.l.t("tab_context"),
+            &self.public.l.t("tab_context"),
             Some(&owner),
             |ui| {
                 {
@@ -13750,7 +13811,7 @@ impl TanacodeApp {
         );
         self.context_by_size = sort;
         let total = self
-            .core
+            .public
             .l
             .t("context_total")
             .replace("{tokens}", &short_tokens(tokens))
@@ -13776,14 +13837,14 @@ impl TanacodeApp {
                 );
             });
         if items.is_empty() {
-            status_ui::EmptyState::new(Icon::Context, &self.core.l.t("context_empty")).show(ui);
+            status_ui::EmptyState::new(Icon::Context, &self.public.l.t("context_empty")).show(ui);
             return;
         }
         let kinds = [
-            self.core.l.t("context_kind_request"),
-            self.core.l.t("context_kind_reply"),
-            self.core.l.t("context_kind_call"),
-            self.core.l.t("context_kind_result"),
+            self.public.l.t("context_kind_request"),
+            self.public.l.t("context_kind_reply"),
+            self.public.l.t("context_kind_call"),
+            self.public.l.t("context_kind_result"),
         ];
         egui::ScrollArea::vertical()
             .id_salt("context_items")
@@ -13822,10 +13883,10 @@ impl TanacodeApp {
         list::panel_header(
             ui,
             Icon::Checklist,
-            &self.core.l.t("tab_memo"),
+            &self.public.l.t("tab_memo"),
             Some(&owner),
             |ui| {
-                let tip = show_closed_tip(&self.core.l, show_closed);
+                let tip = show_closed_tip(&self.public.l, show_closed);
                 let mut on = show_closed;
                 if toggle_button(ui, Icon::Archive, ToggleSize::Bar, &mut on, &tip).changed() {
                     self.memo_view.show_closed = on;
@@ -13846,15 +13907,15 @@ impl TanacodeApp {
                         if self.memo_view.lists.is_empty() {
                             status_ui::EmptyState::new(
                                 Icon::Checklist,
-                                &self.core.l.t("memo_empty_title"),
+                                &self.public.l.t("memo_empty_title"),
                             )
-                            .body(&self.core.l.t("memo_empty"))
+                            .body(&self.public.l.t("memo_empty"))
                             .show(ui);
                         }
                         for list in &self.memo_view.lists {
                             memo_list_view(
                                 ui,
-                                &self.core.l,
+                                &self.public.l,
                                 list,
                                 &self.memo_view.open,
                                 &mut toggle,
@@ -13876,7 +13937,7 @@ impl TanacodeApp {
                 if removed && result.is_ok() {
                     self.toasts.undoable(
                         Icon::Close,
-                        self.core.l.t("card_removed"),
+                        self.public.l.t("card_removed"),
                         UndoAction::RemovedCard(card),
                     );
                 }
@@ -13909,8 +13970,8 @@ impl TanacodeApp {
     fn overview_tab(&mut self, ui: &mut Ui) {
         use channel_memo::Section;
         let Some((channel, channel_name)) = self.overview_channel() else {
-            status_ui::EmptyState::new(Icon::Hash, &self.core.l.t("overview_no_channel_title"))
-                .body(&self.core.l.t("overview_no_channel"))
+            status_ui::EmptyState::new(Icon::Hash, &self.public.l.t("overview_no_channel_title"))
+                .body(&self.public.l.t("overview_no_channel"))
                 .show(ui);
             return;
         };
@@ -13942,10 +14003,10 @@ impl TanacodeApp {
         list::panel_header(
             ui,
             Icon::ListView,
-            &self.core.l.t("tab_overview"),
+            &self.public.l.t("tab_overview"),
             Some(&owner),
             |ui| {
-                let tip = show_closed_tip(&self.core.l, show_closed);
+                let tip = show_closed_tip(&self.public.l, show_closed);
                 let mut on = show_closed;
                 if toggle_button(ui, Icon::Archive, ToggleSize::Bar, &mut on, &tip).changed() {
                     self.overview_view.show_closed = on;
@@ -13980,7 +14041,7 @@ impl TanacodeApp {
                         for section in Section::ALL {
                             overview_section(
                                 ui,
-                                &self.core.l,
+                                &self.public.l,
                                 section,
                                 &mut self.overview_view,
                                 &names,
@@ -14008,7 +14069,7 @@ impl TanacodeApp {
                 if removed && result.is_ok() {
                     self.toasts.undoable(
                         Icon::Close,
-                        self.core.l.t("card_removed"),
+                        self.public.l.t("card_removed"),
                         UndoAction::RemovedChannelCard(card),
                     );
                 }
@@ -14063,7 +14124,7 @@ impl TanacodeApp {
         list::panel_header(
             ui,
             Icon::Files,
-            &self.core.l.t("explorer"),
+            &self.public.l.t("explorer"),
             owner.as_deref(),
             |ui| {
                 let enabled = channel_view.is_some() || !self.agent().busy;
@@ -14071,7 +14132,7 @@ impl TanacodeApp {
                     ui,
                     Icon::Folder,
                     ButtonStyle::Ghost,
-                    &self.core.l.t("choose_workspace"),
+                    &self.public.l.t("choose_workspace"),
                     enabled,
                 )
                 .clicked();
@@ -14079,7 +14140,7 @@ impl TanacodeApp {
                     ui,
                     Icon::Reload,
                     ButtonStyle::Ghost,
-                    &self.core.l.t("refresh"),
+                    &self.public.l.t("refresh"),
                     true,
                 )
                 .clicked();
@@ -14088,52 +14149,52 @@ impl TanacodeApp {
                     ui,
                     ButtonStyle::Ghost,
                     folder.as_deref(),
-                    &reveal_texts(&self.core.l),
+                    &reveal_texts(&self.public.l),
                 );
             },
         );
         if folder.is_none() {
-            let choose_label = self.core.l.t("choose_workspace_ellipsis");
+            let choose_label = self.public.l.t("choose_workspace_ellipsis");
             choose |=
-                status_ui::EmptyState::new(Icon::Folder, &self.core.l.t("workspace_none_title"))
+                status_ui::EmptyState::new(Icon::Folder, &self.public.l.t("workspace_none_title"))
                     .action(Icon::Folder, &choose_label, ButtonTone::Primary)
                     .show(ui)
                     .is_some();
         } else {
             let active = self.editor.active_path().map(|path| path.to_path_buf());
             let texts = crate::explorer::Texts {
-                new_file: self.core.l.t("explorer_new_file"),
-                new_folder: self.core.l.t("explorer_new_folder"),
-                rename: self.core.l.t("explorer_rename"),
-                trash: self.core.l.t("explorer_trash_menu"),
-                copy_path: self.core.l.t("explorer_copy_path"),
-                copy_relative_path: self.core.l.t("explorer_copy_relative_path"),
-                reveal: self.core.l.t("explorer_reveal"),
-                name_placeholder: self.core.l.t("explorer_name_placeholder"),
-                cancel: self.core.l.t("editor_cancel"),
-                no_name: self.core.l.t("explorer_error_no_name"),
-                bad_name: self.core.l.t("explorer_error_bad_name"),
-                exists: self.core.l.t("explorer_error_exists"),
-                claude_settings: self.core.l.t("claude_settings"),
-                claude_settings_tip: self.core.l.t("claude_settings_tip"),
+                new_file: self.public.l.t("explorer_new_file"),
+                new_folder: self.public.l.t("explorer_new_folder"),
+                rename: self.public.l.t("explorer_rename"),
+                trash: self.public.l.t("explorer_trash_menu"),
+                copy_path: self.public.l.t("explorer_copy_path"),
+                copy_relative_path: self.public.l.t("explorer_copy_relative_path"),
+                reveal: self.public.l.t("explorer_reveal"),
+                name_placeholder: self.public.l.t("explorer_name_placeholder"),
+                cancel: self.public.l.t("editor_cancel"),
+                no_name: self.public.l.t("explorer_error_no_name"),
+                bad_name: self.public.l.t("explorer_error_bad_name"),
+                exists: self.public.l.t("explorer_error_exists"),
+                claude_settings: self.public.l.t("claude_settings"),
+                claude_settings_tip: self.public.l.t("claude_settings_tip"),
                 settings_scopes: crate::claude_settings::Scope::ALL
-                    .map(|scope| self.core.l.t(scope.label_key())),
+                    .map(|scope| self.public.l.t(scope.label_key())),
                 read_mark: self
-                    .core
+                    .public
                     .l
                     .t("explorer_mark_read")
                     .replace("{name}", &self.agent().name),
                 edited_mark: self
-                    .core
+                    .public
                     .l
                     .t("explorer_mark_edited")
                     .replace("{name}", &self.agent().name),
-                branch_added: self.core.l.t("explorer_branch_added"),
-                branch_modified: self.core.l.t("explorer_branch_modified"),
-                changes_inside: self.core.l.t("explorer_changes_inside"),
+                branch_added: self.public.l.t("explorer_branch_added"),
+                branch_modified: self.public.l.t("explorer_branch_modified"),
+                changes_inside: self.public.l.t("explorer_changes_inside"),
                 git_states: crate::git_marks::FileMark::ALL
-                    .map(|mark| self.core.l.t(mark.text_key())),
-                outside: outside_texts(&self.core.l, &self.agent().name),
+                    .map(|mark| self.public.l.t(mark.text_key())),
+                outside: outside_texts(&self.public.l, &self.agent().name),
             };
             // 読んだ・直した印は、見ているエージェントの会話から。フォルダが違えば（交代したマスターの worktree）付けない。
             // 会話の全部をなめて作るので、エージェント・履歴の版・フォルダが変わったときだけ作り直す（毎フレーム作らない）。
@@ -14176,7 +14237,7 @@ impl TanacodeApp {
         if reload {
             self.explorer.refresh();
             self.editor.reload();
-            self.core.post_files.get_mut().refresh();
+            self.core.post_files.lock().refresh();
             self.claude_settings.forget();
         }
         if choose {
@@ -14189,7 +14250,7 @@ impl TanacodeApp {
 
     /// メニューバーの文字。
     fn menu_texts(&self) -> crate::app_menu::MenuTexts {
-        let t = |key: &str| self.core.l.t(key);
+        let t = |key: &str| self.public.l.t(key);
         crate::app_menu::MenuTexts {
             about: t("menu_about"),
             services: t("menu_services"),
@@ -14239,7 +14300,7 @@ impl TanacodeApp {
         let Some(limits) = crate::usage_limit::get(&key).filter(|limits| !limits.limits.is_empty())
         else {
             ui.add(Prose::new(
-                RichText::new(self.core.l.t("usage_none"))
+                RichText::new(self.public.l.t("usage_none"))
                     .small()
                     .color(theme::TEXT_SECONDARY),
             ));
@@ -14253,21 +14314,21 @@ impl TanacodeApp {
             paint_usage_meter(
                 ui,
                 rect,
-                &usage_label(&self.core.l, &limit.window),
+                &usage_label(&self.public.l, &limit.window),
                 limit.percent_at(now),
-                &usage_reset_text(&self.core.l, limit, now),
+                &usage_reset_text(&self.public.l, limit, now),
             );
         }
         ui.add_space(tokens::SP_2);
         let mut footer = self
-            .core
+            .public
             .l
             .t("usage_updated")
             .replace("{time}", &post_clock(limits.updated_at, now));
         if let Some(plan) = &limits.plan {
             footer = format!(
                 "{footer} · {}",
-                self.core.l.t("usage_plan").replace("{plan}", plan)
+                self.public.l.t("usage_plan").replace("{plan}", plan)
             );
         }
         ui.prose(RichText::new(footer).small().color(theme::TEXT_SECONDARY));
@@ -14304,8 +14365,8 @@ impl TanacodeApp {
         }
         // 大きな窓（760×560）。左にナビ 184、右に本文（内側 24・スクロール）。変えたらすぐ保存するので下の帯は無い。
         // 接続を足している・直している間は、外を押しても閉じない。
-        let title = self.core.l.t("settings");
-        let close_label = self.core.l.t("close");
+        let title = self.public.l.t("settings");
+        let close_label = self.public.l.t("close");
         let response = Dialog::new(
             "settings_window",
             DialogSize::ExtraLarge,
@@ -14333,7 +14394,7 @@ impl TanacodeApp {
                 );
                 nav_ui.spacing_mut().item_spacing.y = tokens::SP_2;
                 for candidate in SettingsPage::ALL {
-                    let label = self.core.l.t(candidate.label_key());
+                    let label = self.public.l.t(candidate.label_key());
                     if settings_nav_row(&mut nav_ui, candidate.icon(), &label, page == candidate)
                         .clicked()
                     {
@@ -14405,18 +14466,18 @@ impl TanacodeApp {
     /// 設定の「エージェント定義」。チャンネルを跨ぐテンプレを並べ、行か鉛筆で直す窓を開きます（消すのもその窓）。
     fn templates_page(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_4);
-        section_title(ui, self.core.l.t("templates"));
+        section_title(ui, self.public.l.t("templates"));
         if self.core.templates.is_empty() {
-            if no_templates(ui, &self.core.l) {
+            if no_templates(ui, &self.public.l) {
                 self.new_template();
             }
             return;
         }
-        widgets::form_help(ui, &self.core.l.t("templates_help"));
-        let edit = self.core.l.t("agent_profile_title");
+        widgets::form_help(ui, &self.public.l.t("templates_help"));
+        let edit = self.public.l.t("agent_profile_title");
         let mut open = None;
         let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, tokens::SP_2);
-        for template in &self.core.templates {
+        for template in self.core.templates.iter() {
             let title = format!("@{}", template.name);
             let uses = self.template_uses(template);
             let paint = |ui: &Ui, rect: Rect| self.paint_template_avatar(ui, rect, template);
@@ -14434,7 +14495,7 @@ impl TanacodeApp {
         }
         ui.spacing_mut().item_spacing.y = gap;
         ui.add_space(tokens::SP_8);
-        if icon_text_button(ui, Icon::Add, &self.core.l.t("no_templates_new")).clicked() {
+        if icon_text_button(ui, Icon::Add, &self.public.l.t("no_templates_new")).clicked() {
             self.new_template();
         } else if let Some(id) = open {
             self.open_agent_profile(&id);
@@ -14454,15 +14515,15 @@ impl TanacodeApp {
             self.removing_connection = None;
             return;
         };
-        let title = self.core.l.t("connection_remove");
+        let title = self.public.l.t("connection_remove");
         let message = self
-            .core
+            .public
             .l
             .t("connection_remove_confirm")
             .replace("{name}", &name);
-        let note = self.core.l.t("connection_remove_note");
-        let close_label = self.core.l.t("close");
-        let confirm_label = self.core.l.t("connection_remove_submit");
+        let note = self.public.l.t("connection_remove_note");
+        let close_label = self.public.l.t("close");
+        let confirm_label = self.public.l.t("connection_remove_submit");
         let choice = Confirm {
             id_salt: "remove_connection",
             icon: Icon::Trash,
@@ -14496,11 +14557,15 @@ impl TanacodeApp {
             self.removing_key = None;
             return;
         };
-        let title = self.core.l.t("remove_key");
-        let message = self.core.l.t("remove_key_confirm").replace("{name}", &name);
-        let note = self.core.l.t("remove_key_note");
-        let close_label = self.core.l.t("close");
-        let confirm_label = self.core.l.t("remove_key_submit");
+        let title = self.public.l.t("remove_key");
+        let message = self
+            .public
+            .l
+            .t("remove_key_confirm")
+            .replace("{name}", &name);
+        let note = self.public.l.t("remove_key_note");
+        let close_label = self.public.l.t("close");
+        let confirm_label = self.public.l.t("remove_key_submit");
         let choice = Confirm {
             id_salt: "remove_key",
             icon: Icon::Trash,
@@ -14518,7 +14583,7 @@ impl TanacodeApp {
         }
         if choice == Some(ConfirmChoice::Confirm) {
             match provider::remove_key(&id) {
-                Ok(()) => self.notify_ok(self.core.l.t("key_removed")),
+                Ok(()) => self.notify_ok(self.public.l.t("key_removed")),
                 Err(error) => self.notify_failure("save_failed", error),
             }
             self.core.refresh_models_for(&id);
@@ -14541,15 +14606,15 @@ impl TanacodeApp {
             self.removing_device = None;
             return;
         };
-        let title = self.core.l.t("remote_remove_title");
+        let title = self.public.l.t("remote_remove_title");
         let message = self
-            .core
+            .public
             .l
             .t("remote_remove_confirm")
             .replace("{name}", &name);
-        let note = self.core.l.t("remote_remove_note");
-        let close_label = self.core.l.t("close");
-        let confirm_label = self.core.l.t("remote_remove");
+        let note = self.public.l.t("remote_remove_note");
+        let close_label = self.public.l.t("close");
+        let confirm_label = self.public.l.t("remote_remove");
         let choice = Confirm {
             id_salt: "remove_device",
             icon: Icon::Trash,
@@ -14574,8 +14639,8 @@ impl TanacodeApp {
     fn connections_page(&mut self, ui: &mut Ui, width: f32) {
         let note = |ui: &mut Ui, text: String| widgets::form_help(ui, &text);
         ui.add_space(tokens::SP_4);
-        section_title(ui, self.core.l.t("settings_connections"));
-        note(ui, self.core.l.t("connections_help"));
+        section_title(ui, self.public.l.t("settings_connections"));
+        note(ui, self.public.l.t("connections_help"));
         ui.add_space(tokens::SP_4);
         let default_id = self
             .core
@@ -14585,17 +14650,17 @@ impl TanacodeApp {
         let mut remove = None;
         let mut login = None;
         if self.core.settings.connections.is_empty() {
-            status_ui::EmptyState::new(Icon::Plug, &self.core.l.t("connections_empty_title"))
-                .body(&self.core.l.t("connections_empty"))
+            status_ui::EmptyState::new(Icon::Plug, &self.public.l.t("connections_empty_title"))
+                .body(&self.public.l.t("connections_empty"))
                 .show(ui);
         }
         for profile in &self.core.settings.connections {
             let state = if self.core.models_pending.contains(&profile.id) {
-                (self.core.l.t("checking"), theme::TEXT_SECONDARY)
+                (self.public.l.t("checking"), theme::TEXT_SECONDARY)
             } else {
                 match self.core.models_by_connection.get(&profile.id) {
                     Some(Ok(models)) => (
-                        self.core.l.tn("connection_models", models.len()),
+                        self.public.l.tn("connection_models", models.len()),
                         theme::TEXT_SECONDARY,
                     ),
                     Some(Err(note)) if self.core.servers_asleep.contains(&profile.id) => {
@@ -14617,7 +14682,7 @@ impl TanacodeApp {
                                 ui,
                                 Icon::Trash,
                                 ButtonStyle::SmallDanger,
-                                &self.core.l.t("connection_remove"),
+                                &self.public.l.t("connection_remove"),
                                 true,
                             )
                             .clicked()
@@ -14628,7 +14693,7 @@ impl TanacodeApp {
                                 ui,
                                 Icon::Edit,
                                 ButtonStyle::Small,
-                                &self.core.l.t("connection_edit"),
+                                &self.public.l.t("connection_edit"),
                                 true,
                             )
                             .clicked()
@@ -14637,7 +14702,7 @@ impl TanacodeApp {
                             }
                             if default_id.as_deref() == Some(profile.id.as_str()) {
                                 ui.label(
-                                    RichText::new(self.core.l.t("connection_default"))
+                                    RichText::new(self.public.l.t("connection_default"))
                                         .size(tokens::TextRole::Caption.size())
                                         .color(theme::TEXT_SECONDARY),
                                 );
@@ -14675,14 +14740,14 @@ impl TanacodeApp {
                                     // 文は長いことがある（Codex のプランの説明など）ので、横に並べず折り返し、
                                     // ボタンは次の行に置く。横に並べると、カードがダイアログの幅を越えて伸びる。
                                     ui.add(Prose::new(
-                                        RichText::new(self.core.l.t(key)).small().color(color),
+                                        RichText::new(self.public.l.t(key)).small().color(color),
                                     ));
                                     let label = if status.logged_in == Some(true) {
                                         "claude_relogin"
                                     } else {
                                         "claude_login_button"
                                     };
-                                    if icon_text_button(ui, Icon::Key, &self.core.l.t(label))
+                                    if icon_text_button(ui, Icon::Key, &self.public.l.t(label))
                                         .clicked()
                                     {
                                         login = Some(profile.id.clone());
@@ -14724,7 +14789,7 @@ impl TanacodeApp {
         }
         if self.connection_form.is_none() {
             ui.add_space(tokens::SP_4);
-            if icon_text_button(ui, Icon::Add, &self.core.l.t("connection_add")).clicked() {
+            if icon_text_button(ui, Icon::Add, &self.public.l.t("connection_add")).clicked() {
                 self.picker.opened(picker::Form::Connection);
                 self.connection_form = Some(ConnectionForm {
                     editing: None,
@@ -14760,15 +14825,15 @@ impl TanacodeApp {
             return;
         }
         // 新しいエージェントと、接続を選んでいないエージェントが使う接続 → モデル → エフォート。
-        widgets::form_label(ui, &self.core.l.t("default_connection_model"), None);
+        widgets::form_label(ui, &self.public.l.t("default_connection_model"), None);
         let kind = self.core.default_connection().map(|profile| profile.kind);
         let mut connection = default_id.clone();
         let mut model = (!self.core.model.is_empty()).then(|| self.core.model.clone());
         let mut effort = kind.and_then(|kind| self.core.default_effort(kind));
         let connections = self.connection_items();
         let models = self.model_list(default_id.as_deref());
-        let efforts = self.effort_items(kind, self.core.l.t("effort_default"));
-        let texts = PickerStrings::new(&self.core.l);
+        let efforts = self.effort_items(kind, self.public.l.t("effort_default"));
+        let texts = PickerStrings::new(&self.public.l);
         let output = ModelPicker::new(
             "default_model_picker",
             connections,
@@ -14798,9 +14863,9 @@ impl TanacodeApp {
                 self.reload_models_for(id);
             }
         }
-        note(ui, self.core.l.t("default_model_help"));
+        note(ui, self.public.l.t("default_model_help"));
         if let Some(kind) = kind {
-            note(ui, self.core.l.t(effort_help_key(kind)));
+            note(ui, self.public.l.t(effort_help_key(kind)));
         }
     }
 
@@ -14829,10 +14894,10 @@ impl TanacodeApp {
 
     /// 読み上げとツールチップの「色: 青」。
     fn profile_color_name(&self, color: crate::settings::ProfileColor) -> String {
-        self.core
+        self.public
             .l
             .t("profile_color_named")
-            .replace("{color}", &self.core.l.t(color.label_key()))
+            .replace("{color}", &self.public.l.t(color.label_key()))
     }
 
     /// ModelPicker のモデルの列（`connection` の接続のモデルの一覧）。
@@ -14848,7 +14913,7 @@ impl TanacodeApp {
                     .collect(),
             ),
             Some(Err(message)) => ModelList::Failed(message.clone()),
-            None => ModelList::Loading(self.core.l.t("loading_models")),
+            None => ModelList::Loading(self.public.l.t("loading_models")),
         }
     }
 
@@ -14861,7 +14926,7 @@ impl TanacodeApp {
     ) -> Vec<SelectItem<'static, Option<String>>> {
         let mut items = vec![
             SelectItem::new(None, Mark::Effort(0), first)
-                .short(self.core.l.t("effort_default_short")),
+                .short(self.public.l.t("effort_default_short")),
         ];
         if let Some(kind) = kind {
             let efforts = provider::efforts(kind);
@@ -14895,13 +14960,13 @@ impl TanacodeApp {
             .show(ui, |ui| {
                 let inner = width - 2.0 * tokens::SP_12;
                 ui.set_width(inner);
-                ui.label(secondary(self.core.l.t(if form.editing.is_some() {
+                ui.label(secondary(self.public.l.t(if form.editing.is_some() {
                     "connection_edit"
                 } else {
                     "connection_add"
                 })));
                 ui.add_space(tokens::SP_4);
-                field_label(ui, self.core.l.t("connection_kind"));
+                field_label(ui, self.public.l.t("connection_kind"));
                 let mut kind = form.kind;
                 ui.add_enabled_ui(form.editing.is_none(), |ui| {
                     let items = ProviderKind::ALL
@@ -14919,30 +14984,30 @@ impl TanacodeApp {
                         .show(ui, &mut kind);
                 });
                 form.kind = kind;
-                field_label(ui, self.core.l.t("connection_name"));
+                field_label(ui, self.public.l.t("connection_name"));
                 TextField::single(&mut form.name)
                     .hint(form.kind.label())
                     .width(inner)
                     .show(ui);
                 if form.kind == ProviderKind::Compatible {
-                    field_label(ui, self.core.l.t("endpoint"));
+                    field_label(ui, self.public.l.t("endpoint"));
                     TextField::new(&mut form.base_url, FieldKind::Url)
                         .hint("https://…/v1")
                         .width(inner)
                         .show(ui);
-                    note(ui, self.core.l.t("endpoint_help"));
+                    note(ui, self.public.l.t("endpoint_help"));
                     // サーバーを使うときだけ動かす（起動コマンドと、使わずに止めるまでの時間）。
-                    field_label(ui, self.core.l.t("server_command"));
+                    field_label(ui, self.public.l.t("server_command"));
                     TextField::new(&mut form.server.command, FieldKind::Command)
                         .hint("~/llm/start.sh")
                         .width(inner)
                         .show(ui);
-                    note(ui, self.core.l.t("server_command_help"));
-                    field_label(ui, self.core.l.t("server_idle"));
+                    note(ui, self.public.l.t("server_command_help"));
+                    field_label(ui, self.public.l.t("server_idle"));
                     let label = |minutes: u32| match minutes {
-                        0 => self.core.l.t("server_idle_off"),
+                        0 => self.public.l.t("server_idle_off"),
                         _ => self
-                            .core
+                            .public
                             .l
                             .t("live_idle_minutes")
                             .replace("{minutes}", &minutes.to_string()),
@@ -14956,12 +15021,12 @@ impl TanacodeApp {
                         .width(inner)
                         .current_label(current)
                         .show(ui, &mut form.server.idle_minutes);
-                    note(ui, self.core.l.t("server_idle_help"));
+                    note(ui, self.public.l.t("server_idle_help"));
                 }
                 if form.kind.accepts_key() {
-                    field_label(ui, self.core.l.t("api_key"));
+                    field_label(ui, self.public.l.t("api_key"));
                     let hint = if form.editing.is_some() {
-                        self.core.l.t("api_key_keep")
+                        self.public.l.t("api_key_keep")
                     } else {
                         String::new()
                     };
@@ -14970,13 +15035,13 @@ impl TanacodeApp {
                         .hint(hint)
                         .width(inner)
                         .show(ui);
-                    note(ui, self.core.l.t("billing"));
+                    note(ui, self.public.l.t("billing"));
                 }
                 if form.kind == ProviderKind::Claude {
-                    field_label(ui, self.core.l.t("claude_dir"));
+                    field_label(ui, self.public.l.t("claude_dir"));
                     ui.horizontal(|ui| {
                         // 欄の幅はボタンの残り（決め打ちにすると、字の長いボタンで行がカードを押し広げる）。
-                        let pick = self.core.l.t("claude_dir_pick");
+                        let pick = self.public.l.t("claude_dir_pick");
                         let button = crate::icons::text_button_width(ui.ctx(), &pick);
                         let room = inner - button.ceil() - ui.spacing().item_spacing.x;
                         TextField::new(&mut form.claude_dir, FieldKind::Path)
@@ -14987,41 +15052,41 @@ impl TanacodeApp {
                             self.pick_field(picker::Form::Connection);
                         }
                     });
-                    note(ui, self.core.l.t("claude_dir_help"));
+                    note(ui, self.public.l.t("claude_dir_help"));
                     // 接続の色（tanacode のプロファイルの色）。Claude の接続が 2 つ以上あると、一覧などに点で出る。
-                    field_label(ui, self.core.l.t("profile_color"));
+                    field_label(ui, self.public.l.t("profile_color"));
                     let choices: Vec<_> = crate::settings::ProfileColor::ALL
                         .into_iter()
                         .map(|color| {
                             (
                                 color,
                                 tokens::profile_color(color),
-                                self.core.l.t(color.label_key()),
+                                self.public.l.t(color.label_key()),
                             )
                         })
                         .collect();
                     if let Some(color) = widgets::color_choices(ui, &choices, form.color) {
                         form.color = color;
                     }
-                    note(ui, self.core.l.t("profile_color_help"));
+                    note(ui, self.public.l.t("profile_color_help"));
                     // Remote Control（スマホ・claude.ai からこの接続のエージェントを使う）。説明は 1 行、詳しくはツールチップ。
                     ui.horizontal(|ui| {
                         Icon::Phone.show(ui, IconSize::Large, theme::TEXT_SECONDARY);
-                        field_label(ui, self.core.l.t("remote_control_title"));
+                        field_label(ui, self.public.l.t("remote_control_title"));
                     });
                     widgets::check_with(
                         ui,
                         &mut form.remote_control,
-                        &self.core.l.t("remote_control"),
-                        &self.core.l.t("remote_control_help"),
+                        &self.public.l.t("remote_control"),
+                        &self.public.l.t("remote_control_help"),
                     )
-                    .on_hover_text(self.core.l.t("remote_control_tip"));
+                    .on_hover_text(self.public.l.t("remote_control_tip"));
                 }
                 if form.kind.uses_cli() {
                     // CLI の側に登録してある MCP サーバーも使うか（Claude Code・Codex だけ）。
                     ui.horizontal(|ui| {
                         Icon::Plug.show(ui, IconSize::Large, theme::TEXT_SECONDARY);
-                        field_label(ui, self.core.l.t("cli_mcp_title"));
+                        field_label(ui, self.public.l.t("cli_mcp_title"));
                     });
                     let (label, help, tip) = if form.kind == ProviderKind::Claude {
                         (
@@ -15035,18 +15100,18 @@ impl TanacodeApp {
                     widgets::check_with(
                         ui,
                         &mut form.cli_mcp,
-                        &self.core.l.t(label),
-                        &self.core.l.t(help),
+                        &self.public.l.t(label),
+                        &self.public.l.t(help),
                     )
-                    .on_hover_text(self.core.l.t(tip));
+                    .on_hover_text(self.public.l.t(tip));
                 }
                 if let Some(error) = &form.error {
                     ui.prose(RichText::new(error).color(theme::DANGER));
                 }
                 ui.add_space(tokens::SP_4);
-                let remove_key = self.core.l.t("remove_key");
-                let cancel_label = self.core.l.t("edit_cancel");
-                let save_label = self.core.l.t("save");
+                let remove_key = self.public.l.t("remove_key");
+                let cancel_label = self.public.l.t("edit_cancel");
+                let save_label = self.public.l.t("save");
                 let mut footer = DialogFooter::new();
                 if form.editing.is_some() && form.kind.accepts_key() {
                     footer = footer.leading(DialogButton::new(
@@ -15100,7 +15165,7 @@ impl TanacodeApp {
         if self.core.agents.is_empty() {
             ctx.copy_text(command.clone());
             let text = self
-                .core
+                .public
                 .l
                 .t("cli_login_copied")
                 .replace("{command}", &command);
@@ -15110,7 +15175,7 @@ impl TanacodeApp {
         self.settings_page = None;
         self.connection_form = None;
         self.run_in_terminal(&command);
-        let text = self.core.l.t(match profile.kind {
+        let text = self.public.l.t(match profile.kind {
             ProviderKind::Codex => "codex_login_started",
             _ => "claude_login_started",
         });
@@ -15122,7 +15187,7 @@ impl TanacodeApp {
         let base_url = if form.kind == ProviderKind::Compatible {
             match provider::normalize_base_url(&form.base_url) {
                 Some(url) => url,
-                None => return Err(self.core.l.t("endpoint_invalid")),
+                None => return Err(self.public.l.t("endpoint_invalid")),
             }
         } else {
             String::new()
@@ -15132,7 +15197,7 @@ impl TanacodeApp {
                 Ok(dir) => dir
                     .map(|dir| dir.to_string_lossy().into_owned())
                     .unwrap_or_default(),
-                Err(()) => return Err(self.core.l.t("claude_dir_invalid")),
+                Err(()) => return Err(self.public.l.t("claude_dir_invalid")),
             }
         } else {
             String::new()
@@ -15148,7 +15213,7 @@ impl TanacodeApp {
         let key = form.key.trim();
         if form.kind.accepts_key() && !key.is_empty() {
             provider::save_key(&id, key)
-                .map_err(|error| format!("{}: {error}", self.core.l.t("save_failed")))?;
+                .map_err(|error| format!("{}: {error}", self.public.l.t("save_failed")))?;
         }
         let profile = ConnectionProfile {
             id: id.clone(),
@@ -15216,9 +15281,9 @@ impl TanacodeApp {
             return;
         }
         ui.add_space(tokens::SP_8);
-        section_title(ui, self.core.l.t("update"));
+        section_title(ui, self.public.l.t("update"));
         let mut on = self.core.settings.update_on_quit;
-        check(ui, &mut on, self.core.l.t("update_on_quit"));
+        check(ui, &mut on, self.public.l.t("update_on_quit"));
         if on != self.core.settings.update_on_quit {
             self.core.settings.update_on_quit = on;
             self.save_settings();
@@ -15228,12 +15293,13 @@ impl TanacodeApp {
     /// アプリの名前と版、つなぐ先の会社とは無関係の非公式のアプリだという断りと、同梱した物の許諾の文を開くボタン。
     fn about_section(&self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
-        section_title(ui, self.core.l.t("about"));
+        section_title(ui, self.public.l.t("about"));
         field_label(ui, format!("tanacode-ex v{}", env!("CARGO_PKG_VERSION")));
-        widgets::form_help(ui, &self.core.l.t("about_unofficial"));
+        widgets::form_help(ui, &self.public.l.t("about_unofficial"));
         if let Some(page) = &self.licenses_page {
             ui.add_space(tokens::SP_8);
-            if icon_text_button(ui, Icon::ExternalLink, &self.core.l.t("about_licenses")).clicked()
+            if icon_text_button(ui, Icon::ExternalLink, &self.public.l.t("about_licenses"))
+                .clicked()
             {
                 crate::licenses::open(page);
             }
@@ -15252,7 +15318,7 @@ impl TanacodeApp {
         else {
             return;
         };
-        let l = &self.core.l;
+        let l = &self.public.l;
         let server = crate::remote_server::start(
             self.core.rt.handle(),
             self.remote_auth.clone(),
@@ -15286,7 +15352,7 @@ impl TanacodeApp {
                 continue;
             }
             let text = self.remote_log_text(notice.kind(), notice.name());
-            self.os_notify(self.core.l.t("remote_title"), text, NoticeTarget::Remote);
+            self.os_notify(self.public.l.t("remote_title"), text, NoticeTarget::Remote);
         }
     }
 
@@ -15358,7 +15424,7 @@ impl TanacodeApp {
     }
 
     fn remote_log_text(&self, kind: &str, name: Option<&str>) -> String {
-        self.core
+        self.public
             .l
             .t(&format!("remote_log_{}", kind.replace('-', "_")))
             .replace("{name}", name.unwrap_or_default())
@@ -15367,64 +15433,64 @@ impl TanacodeApp {
     /// 遠隔操作の設定: 使うか、公開する URL とポート、端末の登録と一覧、記録。
     fn remote_section(&mut self, ui: &mut Ui, width: f32) {
         ui.add_space(tokens::SP_16);
-        section_title(ui, self.core.l.t("remote_title"));
+        section_title(ui, self.public.l.t("remote_title"));
         ui.prose(
-            RichText::new(self.core.l.t("remote_description"))
+            RichText::new(self.public.l.t("remote_description"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
         ui.prose(
-            RichText::new(self.core.l.t("remote_warning"))
+            RichText::new(self.public.l.t("remote_warning"))
                 .small()
                 .color(theme::DANGER),
         );
         let mut enabled = self.core.settings.remote_enabled;
-        check(ui, &mut enabled, self.core.l.t("remote_enabled"));
+        check(ui, &mut enabled, self.public.l.t("remote_enabled"));
         if enabled != self.core.settings.remote_enabled {
             self.core.settings.remote_enabled = enabled;
             self.save_settings();
             self.apply_remote();
         }
         ui.add_space(tokens::SP_4);
-        field_label(ui, self.core.l.t("remote_public_url"));
+        field_label(ui, self.public.l.t("remote_public_url"));
         TextField::new(&mut self.remote_form.url, FieldKind::Url)
             .hint("https://….ts.net")
             .width(width)
             .show(ui);
         ui.prose(
-            RichText::new(self.core.l.t("remote_public_url_hint"))
+            RichText::new(self.public.l.t("remote_public_url_hint"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
-        field_label(ui, self.core.l.t("remote_port"));
+        field_label(ui, self.public.l.t("remote_port"));
         TextField::new(&mut self.remote_form.port, FieldKind::Number)
             .width(80.0)
             .show(ui);
         ui.prose(
-            RichText::new(self.core.l.t("remote_port_hint"))
+            RichText::new(self.public.l.t("remote_port_hint"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
-        if icon_text_button(ui, Icon::Check, &self.core.l.t("remote_save")).clicked() {
+        if icon_text_button(ui, Icon::Check, &self.public.l.t("remote_save")).clicked() {
             self.save_remote_form();
         }
         if let Some(error) = &self.remote_form.error {
             ui.prose(RichText::new(error).color(theme::DANGER));
         }
         let status = match (&self.remote_server, self.core.settings.remote_enabled) {
-            (_, false) => self.core.l.t("remote_status_off"),
-            (None, true) => self.core.l.t("remote_status_no_url"),
+            (_, false) => self.public.l.t("remote_status_off"),
+            (None, true) => self.public.l.t("remote_status_no_url"),
             (Some(server), true) => match server.status() {
                 crate::remote_server::ServerStatus::Starting => {
-                    self.core.l.t("remote_status_starting")
+                    self.public.l.t("remote_status_starting")
                 }
                 crate::remote_server::ServerStatus::Listening(port) => self
-                    .core
+                    .public
                     .l
                     .t("remote_status_listening")
                     .replace("{port}", &port.to_string()),
                 crate::remote_server::ServerStatus::Failed(error) => self
-                    .core
+                    .public
                     .l
                     .t("remote_status_failed")
                     .replace("{error}", &error),
@@ -15448,11 +15514,11 @@ impl TanacodeApp {
         let url = self.remote_form.url.trim().trim_end_matches('/').to_owned();
         let port = self.remote_form.port.trim().parse::<u16>().ok();
         if !url.is_empty() && crate::remote_auth::RelyingParty::from_url(&url).is_none() {
-            self.remote_form.error = Some(self.core.l.t("remote_bad_url"));
+            self.remote_form.error = Some(self.public.l.t("remote_bad_url"));
             return;
         }
         let Some(port) = port.filter(|port| *port >= 1024) else {
-            self.remote_form.error = Some(self.core.l.t("remote_bad_port"));
+            self.remote_form.error = Some(self.public.l.t("remote_bad_port"));
             return;
         };
         self.remote_form.error = None;
@@ -15466,11 +15532,11 @@ impl TanacodeApp {
     /// 端末の追加: 登録のコードと、スマホで開く URL（QR コードと文字）。承認を待つ頼みに、スマホに出た数字を打って承認する。
     fn remote_pairing(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
-        widgets::form_help(ui, &self.core.l.t("remote_own_devices"));
+        widgets::form_help(ui, &self.public.l.t("remote_own_devices"));
         let view = self.remote_auth.lock().pairing_view();
         let Some(view) = view else {
             self.remote_form.qr = None;
-            if icon_text_button(ui, Icon::Add, &self.core.l.t("remote_add_device")).clicked() {
+            if icon_text_button(ui, Icon::Add, &self.public.l.t("remote_add_device")).clicked() {
                 self.remote_auth.lock().start_pairing();
                 self.remote_form.numbers.clear();
                 self.remote_form.error = None;
@@ -15484,7 +15550,7 @@ impl TanacodeApp {
         ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
             ui.add(
                 egui::Label::new(
-                    RichText::new(self.core.l.t("remote_code_label"))
+                    RichText::new(self.public.l.t("remote_code_label"))
                         .font(tokens::TextRole::Label.font())
                         .color(theme::TEXT_PRIMARY),
                 )
@@ -15498,7 +15564,7 @@ impl TanacodeApp {
             );
             ui.label(
                 RichText::new(
-                    self.core
+                    self.public
                         .l
                         .t("remote_until")
                         .replace("{seconds}", &left.to_string()),
@@ -15514,7 +15580,7 @@ impl TanacodeApp {
         self.remote_qr(ui, &link);
         ui.add(Prose::new(RichText::new(&link).monospace().small()).selectable(true));
         ui.prose(
-            RichText::new(self.core.l.t("remote_pairing_hint"))
+            RichText::new(self.public.l.t("remote_pairing_hint"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
@@ -15522,7 +15588,7 @@ impl TanacodeApp {
             ui.add_space(tokens::SP_4);
             ui.prose(
                 RichText::new(
-                    self.core
+                    self.public
                         .l
                         .t("remote_request")
                         .replace("{name}", &pending.name),
@@ -15537,13 +15603,13 @@ impl TanacodeApp {
                     .entry(pending.request_id.clone())
                     .or_default();
                 TextField::new(number, FieldKind::Number)
-                    .hint(self.core.l.t("remote_number"))
+                    .hint(self.public.l.t("remote_number"))
                     .width(110.0)
                     .show(ui);
-                if icon_text_button(ui, Icon::Check, &self.core.l.t("remote_approve")).clicked() {
+                if icon_text_button(ui, Icon::Check, &self.public.l.t("remote_approve")).clicked() {
                     answer = Some(true);
                 }
-                if icon_text_button(ui, Icon::Close, &self.core.l.t("remote_reject")).clicked() {
+                if icon_text_button(ui, Icon::Close, &self.public.l.t("remote_reject")).clicked() {
                     answer = Some(false);
                 }
             });
@@ -15559,14 +15625,14 @@ impl TanacodeApp {
                         .lock()
                         .approve(&pending.request_id, &number)
                     {
-                        self.remote_form.error = Some(self.core.l.t("remote_wrong_number"));
+                        self.remote_form.error = Some(self.public.l.t("remote_wrong_number"));
                     }
                 }
                 Some(false) => self.remote_auth.lock().reject(&pending.request_id),
                 None => {}
             }
         }
-        if icon_text_button(ui, Icon::Close, &self.core.l.t("remote_cancel_pairing")).clicked() {
+        if icon_text_button(ui, Icon::Close, &self.public.l.t("remote_cancel_pairing")).clicked() {
             self.remote_auth.lock().cancel_pairing();
         }
     }
@@ -15594,7 +15660,7 @@ impl TanacodeApp {
         ui.add(
             egui::Image::from_texture((texture.id(), Vec2::splat(side)))
                 .corner_radius(tokens::radius(tokens::R_SM))
-                .alt_text(self.core.l.t("remote_qr")),
+                .alt_text(self.public.l.t("remote_qr")),
         );
         ui.add_space(tokens::SP_4);
     }
@@ -15602,11 +15668,11 @@ impl TanacodeApp {
     /// 登録した端末の一覧と、つながっているものを全部切るボタン。
     fn remote_devices(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
-        section_title(ui, self.core.l.t("remote_devices"));
+        section_title(ui, self.public.l.t("remote_devices"));
         let devices = self.remote_auth.lock().devices();
         if devices.is_empty() {
             ui.prose(
-                RichText::new(self.core.l.t("remote_no_devices"))
+                RichText::new(self.public.l.t("remote_no_devices"))
                     .small()
                     .color(theme::TEXT_SECONDARY),
             );
@@ -15617,12 +15683,12 @@ impl TanacodeApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&device.name).color(theme::TEXT_PRIMARY));
                 let used = device.last_used_at.map_or_else(
-                    || self.core.l.t("remote_never"),
+                    || self.public.l.t("remote_never"),
                     |at| post_clock((at / 1000) as u64, now),
                 );
                 ui.label(
                     RichText::new(
-                        self.core
+                        self.public
                             .l
                             .t("remote_dates")
                             .replace(
@@ -15638,7 +15704,7 @@ impl TanacodeApp {
                     ui,
                     Icon::Trash,
                     ButtonStyle::Ghost,
-                    &self.core.l.t("remote_remove"),
+                    &self.public.l.t("remote_remove"),
                     true,
                 )
                 .clicked()
@@ -15655,14 +15721,15 @@ impl TanacodeApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(
-                        self.core
+                        self.public
                             .l
                             .t("remote_sessions")
                             .replace("{count}", &sessions.to_string()),
                     )
                     .color(theme::TEXT_PRIMARY),
                 );
-                if icon_text_button(ui, Icon::Logout, &self.core.l.t("remote_disconnect")).clicked()
+                if icon_text_button(ui, Icon::Logout, &self.public.l.t("remote_disconnect"))
+                    .clicked()
                 {
                     self.remote_auth.lock().disconnect_all();
                 }
@@ -15677,7 +15744,7 @@ impl TanacodeApp {
             return;
         }
         ui.add_space(tokens::SP_8);
-        section_title(ui, self.core.l.t("remote_log"));
+        section_title(ui, self.public.l.t("remote_log"));
         let now = store::now_secs();
         for entry in log.iter().take(10) {
             ui.prose(
@@ -15699,13 +15766,13 @@ impl TanacodeApp {
         let workspace = self.agent().workspace.clone();
         let mut reload = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(self.core.l.t("mcp_servers")).color(theme::TEXT_SECONDARY));
+            ui.label(RichText::new(self.public.l.t("mcp_servers")).color(theme::TEXT_SECONDARY));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 reload = icon_button(
                     ui,
                     Icon::Reload,
                     ButtonStyle::Small,
-                    &self.core.l.t("mcp_reload"),
+                    &self.public.l.t("mcp_reload"),
                     true,
                 )
                 .clicked();
@@ -15713,7 +15780,7 @@ impl TanacodeApp {
         });
         let Some(root) = workspace.clone() else {
             ui.prose(
-                RichText::new(self.core.l.t("mcp_no_workspace"))
+                RichText::new(self.public.l.t("mcp_no_workspace"))
                     .small()
                     .color(theme::TEXT_SECONDARY),
             );
@@ -15737,14 +15804,14 @@ impl TanacodeApp {
         // 既定に戻して読んだ物（読めない時間の上限の環境変数など）を知らせる。
         for warning in &config.warnings {
             ui.prose(
-                RichText::new(localized_text(&self.core.l, warning))
+                RichText::new(localized_text(&self.public.l, warning))
                     .small()
                     .color(theme::WARN),
             );
         }
         if list.is_empty() {
             ui.prose(
-                RichText::new(self.core.l.t("mcp_empty"))
+                RichText::new(self.public.l.t("mcp_empty"))
                     .small()
                     .color(theme::TEXT_SECONDARY),
             );
@@ -15756,7 +15823,7 @@ impl TanacodeApp {
             .count();
         ui.prose(
             RichText::new(
-                self.core
+                self.public
                     .l
                     .t("mcp_count")
                     .replace("{servers}", &list.len().to_string())
@@ -15804,27 +15871,29 @@ impl TanacodeApp {
             let (color, state) = match &server.state {
                 mcp::ServerState::Connected(tools) => (
                     theme::OK,
-                    self.core
+                    self.public
                         .l
                         .t("mcp_connected")
                         .replace("{n}", &tools.len().to_string()),
                 ),
-                mcp::ServerState::Waiting => (theme::TEXT_SECONDARY, self.core.l.t("mcp_waiting")),
-                mcp::ServerState::Denied => (theme::TEXT_SECONDARY, self.core.l.t("mcp_denied")),
-                mcp::ServerState::Failed(_) => (theme::DANGER, self.core.l.t("mcp_failed")),
-                mcp::ServerState::Invalid(_) => (theme::DANGER, self.core.l.t("mcp_invalid")),
+                mcp::ServerState::Waiting => {
+                    (theme::TEXT_SECONDARY, self.public.l.t("mcp_waiting"))
+                }
+                mcp::ServerState::Denied => (theme::TEXT_SECONDARY, self.public.l.t("mcp_denied")),
+                mcp::ServerState::Failed(_) => (theme::DANGER, self.public.l.t("mcp_failed")),
+                mcp::ServerState::Invalid(_) => (theme::DANGER, self.public.l.t("mcp_invalid")),
                 mcp::ServerState::NeedsLogin {
                     signing_in: true, ..
-                } => (theme::WARN, self.core.l.t("mcp_signing_in")),
+                } => (theme::WARN, self.public.l.t("mcp_signing_in")),
                 mcp::ServerState::NeedsLogin {
                     reason: mcp::LoginReason::MoreScope,
                     ..
-                } => (theme::WARN, self.core.l.t("mcp_needs_scope")),
+                } => (theme::WARN, self.public.l.t("mcp_needs_scope")),
                 mcp::ServerState::NeedsLogin { .. } => {
-                    (theme::WARN, self.core.l.t("mcp_needs_login"))
+                    (theme::WARN, self.public.l.t("mcp_needs_login"))
                 }
                 mcp::ServerState::AuthFailed(_) => {
-                    (theme::DANGER, self.core.l.t("mcp_auth_failed"))
+                    (theme::DANGER, self.public.l.t("mcp_auth_failed"))
                 }
             };
             if mcp_server_row(ui, &server.name, (&state, color)) {
@@ -15841,7 +15910,7 @@ impl TanacodeApp {
                             };
                             icon.show(ui, IconSize::Small, theme::TEXT_TERTIARY);
                             ui.label(
-                                RichText::new(self.core.l.t(source.label_key()))
+                                RichText::new(self.public.l.t(source.label_key()))
                                     .small()
                                     .color(theme::TEXT_SECONDARY),
                             );
@@ -15868,21 +15937,21 @@ impl TanacodeApp {
                         }
                         mcp::ServerState::Invalid(mcp::ConfigProblem::OAuth(error)) => {
                             ui.prose(
-                                RichText::new(localized_text(&self.core.l, error))
+                                RichText::new(localized_text(&self.public.l, error))
                                     .small()
                                     .color(theme::DANGER),
                             );
                         }
                         mcp::ServerState::Invalid(mcp::ConfigProblem::Timeout(problem)) => {
                             ui.prose(
-                                RichText::new(localized_text(&self.core.l, problem))
+                                RichText::new(localized_text(&self.public.l, problem))
                                     .small()
                                     .color(theme::DANGER),
                             );
                         }
                         mcp::ServerState::Invalid(mcp::ConfigProblem::Secret(problem)) => {
                             ui.prose(
-                                RichText::new(localized_text(&self.core.l, problem))
+                                RichText::new(localized_text(&self.public.l, problem))
                                     .small()
                                     .color(theme::DANGER),
                             );
@@ -15895,7 +15964,7 @@ impl TanacodeApp {
                                         ui.add(
                                             egui::TextEdit::singleline(input)
                                                 .password(true)
-                                                .hint_text(self.core.l.t("mcp_secret_card_hint"))
+                                                .hint_text(self.public.l.t("mcp_secret_card_hint"))
                                                 .desired_width(200.0),
                                         );
                                     });
@@ -15910,7 +15979,7 @@ impl TanacodeApp {
                                         icon_text_button(
                                             ui,
                                             Icon::Key,
-                                            &self.core.l.t("mcp_secret_card_save"),
+                                            &self.public.l.t("mcp_secret_card_save"),
                                         )
                                     })
                                     .inner
@@ -15920,7 +15989,7 @@ impl TanacodeApp {
                                 }
                                 if let Some(error) = &self.mcp_key_error {
                                     ui.prose(
-                                        RichText::new(localized_text(&self.core.l, error))
+                                        RichText::new(localized_text(&self.public.l, error))
                                             .small()
                                             .color(theme::DANGER),
                                     );
@@ -15929,7 +15998,7 @@ impl TanacodeApp {
                         }
                         mcp::ServerState::AuthFailed(error) => {
                             ui.prose(
-                                RichText::new(localized_text(&self.core.l, error))
+                                RichText::new(localized_text(&self.public.l, error))
                                     .small()
                                     .color(theme::DANGER),
                             );
@@ -15939,7 +16008,7 @@ impl TanacodeApp {
                         } => {
                             if let Some(error) = error {
                                 ui.prose(
-                                    RichText::new(localized_text(&self.core.l, error))
+                                    RichText::new(localized_text(&self.public.l, error))
                                         .small()
                                         .color(theme::DANGER),
                                 );
@@ -15948,7 +16017,7 @@ impl TanacodeApp {
                                 if icon_text_button(
                                     ui,
                                     Icon::Stop,
-                                    &self.core.l.t("mcp_login_cancel"),
+                                    &self.public.l.t("mcp_login_cancel"),
                                 )
                                 .clicked()
                                 {
@@ -15970,7 +16039,7 @@ impl TanacodeApp {
                                         "mcp_client_secret_none"
                                     };
                                     ui.prose(
-                                        RichText::new(self.core.l.t(note))
+                                        RichText::new(self.public.l.t(note))
                                             .small()
                                             .color(theme::TEXT_SECONDARY),
                                     );
@@ -15980,7 +16049,7 @@ impl TanacodeApp {
                                         .filter(|(name, _)| name == &server.name)
                                     {
                                         ui.prose(
-                                            RichText::new(localized_text(&self.core.l, error))
+                                            RichText::new(localized_text(&self.public.l, error))
                                                 .small()
                                                 .color(theme::DANGER),
                                         );
@@ -15990,13 +16059,15 @@ impl TanacodeApp {
                                         ui.add(
                                             egui::TextEdit::singleline(text)
                                                 .password(true)
-                                                .hint_text(self.core.l.t("mcp_client_secret_hint"))
+                                                .hint_text(
+                                                    self.public.l.t("mcp_client_secret_hint"),
+                                                )
                                                 .desired_width(200.0),
                                         );
                                         if icon_text_button(
                                             ui,
                                             Icon::Key,
-                                            &self.core.l.t("mcp_client_secret_save"),
+                                            &self.public.l.t("mcp_client_secret_save"),
                                         )
                                         .clicked()
                                         {
@@ -16008,7 +16079,7 @@ impl TanacodeApp {
                                         }
                                     });
                                 }
-                                if icon_text_button(ui, Icon::Key, &self.core.l.t("mcp_login"))
+                                if icon_text_button(ui, Icon::Key, &self.public.l.t("mcp_login"))
                                     .clicked()
                                 {
                                     login = Some(server.name.clone());
@@ -16031,17 +16102,17 @@ impl TanacodeApp {
                                     ui.horizontal(|ui| {
                                         for (_, key) in tags.iter().filter(|(on, _)| *on) {
                                             let tone = status_ui::TagTone::Plain;
-                                            status_ui::tag(ui, None, &self.core.l.t(key), tone);
+                                            status_ui::tag(ui, None, &self.public.l.t(key), tone);
                                         }
                                     });
                                 }
                                 ui.horizontal_wrapped(|ui| {
-                                    if check(ui, &mut offered, self.core.l.t("mcp_tool_offered"))
+                                    if check(ui, &mut offered, self.public.l.t("mcp_tool_offered"))
                                         .changed()
                                     {
                                         offer = Some((id.clone(), offered));
                                     }
-                                    if check(ui, &mut on, self.core.l.t("mcp_always_allow"))
+                                    if check(ui, &mut on, self.public.l.t("mcp_always_allow"))
                                         .changed()
                                     {
                                         allow = Some((id.clone(), on));
@@ -16069,9 +16140,9 @@ impl TanacodeApp {
                                 ("mcp_logout_revoke_failed", theme::WARN)
                             }
                         };
-                        let mut note = self.core.l.t(key);
+                        let mut note = self.public.l.t(key);
                         if let crate::mcp_auth::LogoutOutcome::RevokeFailed(error) = outcome {
-                            note = note.replace("{reason}", &localized_text(&self.core.l, error));
+                            note = note.replace("{reason}", &localized_text(&self.public.l, error));
                         }
                         ui.prose(RichText::new(note).small().color(color));
                     }
@@ -16082,7 +16153,7 @@ impl TanacodeApp {
                         .is_some_and(|url| self.mcp_token_saved.get(url).copied().unwrap_or(false));
                     if signed_in
                         && !matches!(server.state, mcp::ServerState::NeedsLogin { .. })
-                        && icon_text_button(ui, Icon::Unlock, &self.core.l.t("mcp_logout"))
+                        && icon_text_button(ui, Icon::Unlock, &self.public.l.t("mcp_logout"))
                             .clicked()
                     {
                         logout = server
@@ -16105,7 +16176,7 @@ impl TanacodeApp {
                             } else {
                                 Icon::Reload
                             },
-                            &self.core.l.t(action),
+                            &self.public.l.t(action),
                         )
                         .clicked()
                     {
@@ -16180,7 +16251,7 @@ impl TanacodeApp {
             self.set_mcp_tool_offered(&tool, offered);
         }
         ui.prose(
-            RichText::new(self.core.l.t("mcp_help"))
+            RichText::new(self.public.l.t("mcp_help"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
@@ -16192,7 +16263,7 @@ impl TanacodeApp {
         if self.agent().secret_cards.is_empty() {
             return;
         }
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         let mut actions = Vec::new();
         self.with_view(self.current(), |agent, view| {
             for (index, card) in agent.secret_cards.iter().enumerate() {
@@ -16275,7 +16346,7 @@ impl TanacodeApp {
         if self.agent().login_cards.is_empty() {
             return;
         }
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         let hub = self.agent().mcp.clone();
         let mut actions = Vec::new();
         // 待ちが無くなったカードは `sync_mcp_waits` が（どのエージェントの分も）外す。ここは出すだけ。
@@ -16303,8 +16374,8 @@ impl TanacodeApp {
             return;
         };
         let page = crate::mcp_auth::LoginPage {
-            done: self.core.l.t("mcp_login_done_page"),
-            failed: self.core.l.t("mcp_login_failed_page"),
+            done: self.public.l.t("mcp_login_done_page"),
+            failed: self.public.l.t("mcp_login_failed_page"),
         };
         let tx = self.core.tx.clone();
         let ctx = self.ctx.clone();
@@ -16432,7 +16503,7 @@ impl TanacodeApp {
         let mut delete = false;
         let mut name_ok = true;
         let caption = |ui: &mut Ui, text: String| widgets::form_label(ui, &text, None);
-        caption(ui, self.core.l.t("agent_profile_name"));
+        caption(ui, self.public.l.t("agent_profile_name"));
         ui.horizontal(|ui| {
             let id = ui.scope_id().with(("template_name", &template.id));
             let mut input = ui
@@ -16460,7 +16531,7 @@ impl TanacodeApp {
             } else {
                 name_ok = false;
                 ui.prose(
-                    RichText::new(self.core.l.t(if agent.is_some() {
+                    RichText::new(self.public.l.t(if agent.is_some() {
                         "name_invalid_or_taken_agent"
                     } else {
                         "name_invalid_or_taken"
@@ -16471,15 +16542,15 @@ impl TanacodeApp {
             }
         });
         // 接続 → モデル → エフォートの順に選ぶ（接続を選んでからモデル、モデルを選んでからエフォート）。
-        caption(ui, self.core.l.t("agent_profile_connection"));
+        caption(ui, self.public.l.t("agent_profile_connection"));
         let default = self.core.default_connection().cloned();
         let follow = match &default {
             Some(profile) => format!(
                 "{} ({})",
-                self.core.l.t("template_default_connection"),
+                self.public.l.t("template_default_connection"),
                 profile.name
             ),
-            None => self.core.l.t("template_default_connection"),
+            None => self.public.l.t("template_default_connection"),
         };
         let mut connection_id = edited
             .connection_id
@@ -16499,7 +16570,7 @@ impl TanacodeApp {
         // 既定の接続のままなら、モデルも設定の既定（選べない）。
         let models = match &connection_id {
             None => ModelList::Fixed(
-                self.core
+                self.public
                     .l
                     .t("template_default_model")
                     .replace("{model}", self.core.model.trim()),
@@ -16521,7 +16592,7 @@ impl TanacodeApp {
             edited.effort = None;
         }
         let efforts = self.effort_items(kind, self.core.effort_follow_label(kind));
-        let texts = PickerStrings::new(&self.core.l);
+        let texts = PickerStrings::new(&self.public.l);
         let mut model = edited.model.clone();
         let mut effort = edited.effort.clone();
         let output = ModelPicker::new(
@@ -16557,12 +16628,12 @@ impl TanacodeApp {
             }
         }
         if kind.is_none() {
-            widgets::form_help(ui, &self.core.l.t("missing_connection"));
+            widgets::form_help(ui, &self.public.l.t("missing_connection"));
         }
-        caption(ui, self.core.l.t("agent_context_size"));
+        caption(ui, self.public.l.t("agent_context_size"));
         if let Some(size) = context_size_field(
             ui,
-            &self.core.l,
+            &self.public.l,
             ("template_context_size", template.id.as_str()),
             edited.context_size,
             None,
@@ -16570,14 +16641,14 @@ impl TanacodeApp {
         ) {
             edited.context_size = size;
         }
-        caption(ui, self.core.l.t("template_instructions"));
+        caption(ui, self.public.l.t("template_instructions"));
         TextField::multi(&mut edited.persona_prompt, 4).show(ui);
         ui.add_space(tokens::SP_2);
         if deletable
             && text_button(
                 ui,
                 Icon::Trash,
-                &self.core.l.t("template_delete"),
+                &self.public.l.t("template_delete"),
                 ButtonTone::Danger,
             )
             .clicked()
@@ -16621,8 +16692,8 @@ impl TanacodeApp {
         let dirty = editing.name != self.core.channels[index].name
             || editing.workspace != self.core.channel_workspace(&self.core.channels[index]);
         let mut choose_folder = false;
-        let title = self.core.l.t("channel_edit");
-        let close_label = self.core.l.t("close");
+        let title = self.public.l.t("channel_edit");
+        let close_label = self.public.l.t("close");
         let response = Dialog::new(
             "channel_edit",
             DialogSize::Medium,
@@ -16634,27 +16705,27 @@ impl TanacodeApp {
         .show(ui.ctx(), |parts| {
             parts.body(|ui| {
                 let caption = |ui: &mut Ui, text: String| widgets::form_label(ui, &text, None);
-                caption(ui, self.core.l.t("channel_create_name"));
+                caption(ui, self.public.l.t("channel_create_name"));
                 let width = ui.available_width();
                 TextField::single(&mut editing.name)
                     .prefix("#")
                     .width(width)
                     .show(ui);
                 ui.add_space(tokens::SP_4);
-                caption(ui, self.core.l.t("channel_create_folder"));
+                caption(ui, self.public.l.t("channel_create_folder"));
                 choose_folder = folder_row(
                     ui,
-                    &self.core.l,
+                    &self.public.l,
                     editing.workspace.as_deref(),
                     "channel_folder_change",
                     true,
                 );
-                widgets::form_help(ui, &self.core.l.t("channel_folder_note"));
+                widgets::form_help(ui, &self.public.l.t("channel_folder_note"));
                 if let Some(problem) = editing.problem {
-                    widgets::form_error(ui, &self.core.l.t(problem));
+                    widgets::form_error(ui, &self.public.l.t(problem));
                 }
             });
-            let save_label = self.core.l.t("save");
+            let save_label = self.public.l.t("save");
             parts.footer(DialogFooter::new().confirm(DialogButton::new(
                 Icon::Check,
                 &save_label,
@@ -16712,8 +16783,8 @@ impl TanacodeApp {
         let draft = editing.draft.clone();
         let mut edited = draft.clone();
         let mut name_ok = true;
-        let title = self.core.l.t("agent_edit");
-        let close_label = self.core.l.t("close");
+        let title = self.public.l.t("agent_edit");
+        let close_label = self.public.l.t("close");
         let response = Dialog::new(
             "agent_edit",
             DialogSize::Medium,
@@ -16733,7 +16804,7 @@ impl TanacodeApp {
                 ui.add_space(tokens::SP_8);
                 (edited, _, name_ok) = self.template_editor(ui, &draft, false, Some(index));
             });
-            let save_label = self.core.l.t("save");
+            let save_label = self.public.l.t("save");
             parts.footer(DialogFooter::new().confirm(
                 DialogButton::new(Icon::Check, &save_label, ButtonTone::Primary).enabled(name_ok),
             ))
@@ -16786,12 +16857,12 @@ impl TanacodeApp {
         let mut add = false;
         let mut import_icon = false;
         let mut imported = None;
-        let title = self.core.l.t(if drafting {
+        let title = self.public.l.t(if drafting {
             "templates_add"
         } else {
             "agent_profile_title"
         });
-        let close_label = self.core.l.t("close");
+        let close_label = self.public.l.t("close");
         // 作る前の下書きは、書きかけを外を押して捨てないよう、ずっと変わっているとみなす。
         let dirty = drafting || profile.editing.is_some();
         let response = Dialog::new(
@@ -16811,7 +16882,7 @@ impl TanacodeApp {
                     ui.vertical(|ui| {
                         heading_label(ui, format!("@{}", current.name));
                         ui.label(
-                            RichText::new(self.core.l.t("templates"))
+                            RichText::new(self.public.l.t("templates"))
                                 .font(tokens::TextRole::Caption.font())
                                 .color(theme::TEXT_SECONDARY),
                         );
@@ -16820,9 +16891,9 @@ impl TanacodeApp {
                 ui.add_space(tokens::SP_8);
                 if drafting {
                     // ファイルの定義（.claude/agents など）から取り込む。選ぶと、下の欄をその中身で埋める。
-                    widgets::form_label(ui, &self.core.l.t("agent_import"), None);
+                    widgets::form_label(ui, &self.public.l.t("agent_import"), None);
                     if profile.imports.is_empty() {
-                        widgets::form_help(ui, &self.core.l.t("agent_import_none"));
+                        widgets::form_help(ui, &self.public.l.t("agent_import_none"));
                     } else {
                         // 選ぶと取り込む（選んだ状態は残さない）。
                         let items = profile
@@ -16841,8 +16912,8 @@ impl TanacodeApp {
                             .collect();
                         let mut pick = None;
                         Select::new("agent_import", items)
-                            .placeholder(self.core.l.t("agent_import_pick"))
-                            .filter_hint(self.core.l.t("select_filter"))
+                            .placeholder(self.public.l.t("agent_import_pick"))
+                            .filter_hint(self.public.l.t("select_filter"))
                             .show(ui, &mut pick);
                         if pick.is_some() {
                             imported = pick;
@@ -16864,11 +16935,11 @@ impl TanacodeApp {
                         ui.set_width(ui.available_width());
                         widgets::form_label(
                             ui,
-                            &self.core.l.t("agent_profile_add_to_channel"),
+                            &self.public.l.t("agent_profile_add_to_channel"),
                             None,
                         );
                         if channels.is_empty() {
-                            widgets::form_help(ui, &self.core.l.t("agent_profile_no_channels"));
+                            widgets::form_help(ui, &self.public.l.t("agent_profile_no_channels"));
                             return;
                         }
                         ui.horizontal(|ui| {
@@ -16880,8 +16951,8 @@ impl TanacodeApp {
                                 .collect();
                             Select::new("agent_profile_channel", items)
                                 .width(220.0)
-                                .placeholder(self.core.l.t("agent_profile_pick_channel"))
-                                .filter_hint(self.core.l.t("select_filter"))
+                                .placeholder(self.public.l.t("agent_profile_pick_channel"))
+                                .filter_hint(self.public.l.t("select_filter"))
                                 .show(ui, &mut profile.channel);
                             // 直しが残っている間は、保存済みのテンプレから作ることになるので押せなくする。
                             let ready = profile.channel.is_some() && profile.editing.is_none();
@@ -16890,7 +16961,7 @@ impl TanacodeApp {
                                     text_button(
                                         ui,
                                         Icon::Add,
-                                        &self.core.l.t("agent_profile_add"),
+                                        &self.public.l.t("agent_profile_add"),
                                         ButtonTone::Normal,
                                     )
                                 })
@@ -16898,21 +16969,21 @@ impl TanacodeApp {
                                 .clicked();
                         });
                         if profile.editing.is_some() {
-                            widgets::form_help(ui, &self.core.l.t("agent_profile_save_first"));
+                            widgets::form_help(ui, &self.public.l.t("agent_profile_save_first"));
                         }
                     });
                 ui.add_space(tokens::SP_8);
                 // エージェントには作るときに写すだけなので、直しても今いるエージェントに効かないことを、欄の前に書く。
-                widgets::form_help(ui, &self.core.l.t("template_edit_note"));
+                widgets::form_help(ui, &self.public.l.t("template_edit_note"));
                 ui.add_space(tokens::SP_8);
                 import_icon = self.template_icon_field(ui, &mut icon);
                 ui.add_space(tokens::SP_8);
                 (edited, delete, name_ok) = self.template_editor(ui, &current, true, None);
             });
             let (icon, label) = if drafting {
-                (Icon::Check, self.core.l.t("channel_create_submit"))
+                (Icon::Check, self.public.l.t("channel_create_submit"))
             } else {
-                (Icon::Check, self.core.l.t("save"))
+                (Icon::Check, self.public.l.t("save"))
             };
             let changed = drafting || edited != template;
             parts.footer(DialogFooter::new().confirm(
@@ -16964,7 +17035,7 @@ impl TanacodeApp {
         if confirmed {
             // 保存を押したら、テンプレに写して閉じる。
             self.store_template(edited);
-            self.notify_ok(self.core.l.t("saved"));
+            self.notify_ok(self.public.l.t("saved"));
             return;
         }
         profile.editing = (edited != template).then_some(edited);
@@ -16980,7 +17051,7 @@ impl TanacodeApp {
             && let Some(index) = self.add_member(channel, Some(&template.id), None)
         {
             let text = self
-                .core
+                .public
                 .l
                 .t("agent_profile_added")
                 .replace("{name}", &self.core.agents[index].name)
@@ -16997,15 +17068,15 @@ impl TanacodeApp {
         mut profile: AgentProfile,
         template: &StoredTemplate,
     ) {
-        let title = self.core.l.t("template_delete");
+        let title = self.public.l.t("template_delete");
         let message = self
-            .core
+            .public
             .l
             .t("template_delete_confirm")
             .replace("{name}", &template.name);
-        let note = self.core.l.t("template_delete_note");
-        let close_label = self.core.l.t("close");
-        let confirm_label = self.core.l.t("template_delete_submit");
+        let note = self.public.l.t("template_delete_note");
+        let close_label = self.public.l.t("close");
+        let confirm_label = self.public.l.t("template_delete_submit");
         let avatar = |ui: &Ui, rect: Rect| self.paint_template_avatar(ui, rect, template);
         let choice = Confirm {
             id_salt: "template_delete",
@@ -17046,9 +17117,9 @@ impl TanacodeApp {
             .iter()
             .map(|member| {
                 let note = match member {
-                    Member::User => self.core.l.t("me"),
+                    Member::User => self.public.l.t("me"),
                     Member::Agent(key) => match self.core.agent_index(key) {
-                        Some(agent) => activity_label(self.agent_state(agent), &self.core.l)
+                        Some(agent) => activity_label(self.agent_state(agent), &self.public.l)
                             .unwrap_or_default(),
                         None => String::new(),
                     },
@@ -17058,32 +17129,32 @@ impl TanacodeApp {
             .collect();
         let master = Member::Agent(channel.master.clone());
         let title = self
-            .core
+            .public
             .l
             .tn("members_title", people.len())
             .replace("{name}", &channel.name);
         let sections = (
-            self.core.l.t("member_master"),
-            self.core.l.t("members_others"),
+            self.public.l.t("member_master"),
+            self.public.l.t("members_others"),
         );
-        let add_label = self.core.l.t("invite");
-        let remove_label = self.core.l.t("agent_remove");
-        let swap_text = self.core.l.t("master_swap");
+        let add_label = self.public.l.t("invite");
+        let remove_label = self.public.l.t("agent_remove");
+        let swap_text = self.public.l.t("master_swap");
         let folder = self.core.channel_workspace(channel);
         let mut master_hears_all = channel.master_hears_all;
         // マスターの行の下に並べるチャンネルの設定（印のアイコン・文言・短い説明・くわしい説明）。
         let hears_text = MasterToggleText {
             icon: Icon::Chat,
-            label: self.core.l.t("master_hears_all_toggle"),
-            hint: self.core.l.t("master_hears_all_hint"),
-            detail: self.core.l.t("master_hears_all_detail"),
+            label: self.public.l.t("master_hears_all_toggle"),
+            hint: self.public.l.t("master_hears_all_hint"),
+            detail: self.public.l.t("master_hears_all_detail"),
         };
         let mut change_folder = false;
         let mut picked = None;
         let mut remove = None;
         let mut make_master = None;
         let mut add = false;
-        let close_label = self.core.l.t("close");
+        let close_label = self.public.l.t("close");
         // 行の操作（外す）はすぐ行うので、決定のボタンは置かず × で閉じる。
         let response = Dialog::new(
             "channel_members",
@@ -17103,15 +17174,15 @@ impl TanacodeApp {
                     let check = self.core.master_swap_check(index, agent)?;
                     let tip = match check {
                         Ok(()) => swap_text.clone(),
-                        Err(block) => self.core.l.t(block.note_key()),
+                        Err(block) => self.public.l.t(block.note_key()),
                     };
                     Some((check, tip))
                 };
                 // チャンネルの作業フォルダ。変えると、これから足すエージェントが使う。
-                widgets::form_label(ui, &self.core.l.t("channel_create_folder"), None);
+                widgets::form_label(ui, &self.public.l.t("channel_create_folder"), None);
                 change_folder = folder_row(
                     ui,
-                    &self.core.l,
+                    &self.public.l,
                     folder.as_deref(),
                     "channel_folder_change",
                     true,
@@ -17197,7 +17268,7 @@ impl TanacodeApp {
         };
         let channel = &self.core.channels[channel_index];
         let title = self
-            .core
+            .public
             .l
             .t("add_agents_title")
             .replace("{name}", &channel.name);
@@ -17233,7 +17304,7 @@ impl TanacodeApp {
                     (
                         InviteChoice::Persona(index),
                         format!("@{}", persona.name),
-                        self.core.l.t("add_agents_persona_note"),
+                        self.public.l.t("add_agents_persona_note"),
                     )
                 }),
         );
@@ -17242,9 +17313,9 @@ impl TanacodeApp {
         let mut new_template = false;
         let mut edit_template = None;
         let mut chosen = None;
-        let edit_label = self.core.l.t("agent_profile_title");
-        let clear = self.core.l.t("search_clear");
-        let close_label = self.core.l.t("close");
+        let edit_label = self.public.l.t("agent_profile_title");
+        let clear = self.public.l.t("search_clear");
+        let close_label = self.public.l.t("close");
         // 行の「追加」はすぐ足すので、決定のボタンは置かず × で閉じる。
         let response = Dialog::new(
             "add_agents",
@@ -17258,7 +17329,7 @@ impl TanacodeApp {
                 ui.spacing_mut().item_spacing.y = tokens::SP_4;
                 let width = ui.available_width();
                 TextField::search(&mut adding.query, &clear)
-                    .hint(self.core.l.t("add_agents_search"))
+                    .hint(self.public.l.t("add_agents_search"))
                     .width(width)
                     .show(ui);
                 ui.add_space(tokens::SP_4);
@@ -17290,7 +17361,7 @@ impl TanacodeApp {
                             });
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon_text_button(ui, Icon::Add, &self.core.l.t("add_agents_add"))
+                            if icon_text_button(ui, Icon::Add, &self.public.l.t("add_agents_add"))
                                 .tip(name)
                                 .clicked()
                             {
@@ -17312,14 +17383,14 @@ impl TanacodeApp {
                     });
                 }
                 if self.core.templates.is_empty() {
-                    new_template = no_templates(ui, &self.core.l);
+                    new_template = no_templates(ui, &self.public.l);
                 } else {
                     if rows.is_empty() {
-                        widgets::form_help(ui, &self.core.l.t("add_agents_none"));
+                        widgets::form_help(ui, &self.public.l.t("add_agents_none"));
                     }
                     ui.add_space(tokens::SP_4);
                     new_template =
-                        icon_text_button(ui, Icon::Add, &self.core.l.t("no_templates_new"))
+                        icon_text_button(ui, Icon::Add, &self.public.l.t("no_templates_new"))
                             .clicked();
                 }
                 if !adding.added.is_empty() {
@@ -17328,7 +17399,7 @@ impl TanacodeApp {
                         adding.added.iter().map(|name| format!("@{name}")).collect();
                     ui.prose(
                         RichText::new(
-                            self.core
+                            self.public
                                 .l
                                 .t("add_agents_added")
                                 .replace("{names}", &names.join(" ")),
@@ -17342,12 +17413,12 @@ impl TanacodeApp {
                     ui.add_space(tokens::SP_4);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(self.core.l.t("channel_folder_choose"))
+                            RichText::new(self.public.l.t("channel_folder_choose"))
                                 .font(tokens::TextRole::Label.font())
                                 .color(theme::WARN),
                         );
                         choose_folder =
-                            icon_text_button(ui, Icon::Folder, &self.core.l.t("choose_folder"))
+                            icon_text_button(ui, Icon::Folder, &self.public.l.t("choose_folder"))
                                 .clicked();
                     });
                 }
@@ -17372,7 +17443,7 @@ impl TanacodeApp {
                         .push(self.core.agents[invited.index].name.clone());
                     adding.error = None;
                     if invited.shared {
-                        self.notify_warning(self.core.l.t("worktree_not_repo"));
+                        self.notify_warning(self.public.l.t("worktree_not_repo"));
                     }
                 }
                 Err(reason) => adding.error = Some(reason),
@@ -17415,7 +17486,7 @@ impl TanacodeApp {
     fn open_import(&mut self) {
         let current = self
             .core
-            .agent_connection(self.active)
+            .agent_connection(self.active_index())
             .map(|(profile, _)| profile)
             .filter(|profile| profile.kind == ProviderKind::Claude)
             .map(|profile| profile.id);
@@ -17459,7 +17530,7 @@ impl TanacodeApp {
         let Some(mut dialog) = self.core.imports.mac.take() else {
             return;
         };
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         let connection_items: Vec<SelectItem<'static, String>> = self
             .core
             .claude_connections()
@@ -17600,15 +17671,15 @@ impl TanacodeApp {
     /// tanacode-ex のツールの群の入り・切り（tanacode の「MCP の設定」のサーバーごとの入り・切り）。
     fn tool_groups_section(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
-        section_title(ui, self.core.l.t("tool_groups"));
+        section_title(ui, self.public.l.t("tool_groups"));
         let mut change = None;
         for group in ToolGroup::ALL {
             let mut on = group.is_on(&self.core.settings.tool_groups_off);
             if widgets::check_with(
                 ui,
                 &mut on,
-                &self.core.l.t(group.label_key()),
-                &self.core.l.t(group.detail_key()),
+                &self.public.l.t(group.label_key()),
+                &self.public.l.t(group.detail_key()),
             )
             .changed()
             {
@@ -17621,7 +17692,7 @@ impl TanacodeApp {
             self.save_settings();
         }
         ui.prose(
-            RichText::new(self.core.l.t("tool_groups_note"))
+            RichText::new(self.public.l.t("tool_groups_note"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
@@ -17633,7 +17704,7 @@ impl TanacodeApp {
     /// （空のモデルを保存すると、起こし直したあとに「そのエージェントと同じ」に変わるため。読み込みの決まりと同じ）。
     fn judge_model_section(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
-        section_title(ui, self.core.l.t("judge_model"));
+        section_title(ui, self.public.l.t("judge_model"));
         let chosen = self
             .core
             .settings
@@ -17654,14 +17725,14 @@ impl TanacodeApp {
                 chosen.as_ref().map(|chosen| chosen.model.clone()),
             ),
         };
-        let same = self.core.l.t("judge_model_same");
+        let same = self.public.l.t("judge_model_same");
         let mut connections = vec![SelectItem::new(None, Mark::Icon(Icon::User), same.clone())];
         connections.extend(self.connection_items());
         let models = match &connection_id {
             None => ModelList::Fixed(same),
             Some(id) => self.model_list(Some(id)),
         };
-        let texts = PickerStrings::new(&self.core.l);
+        let texts = PickerStrings::new(&self.public.l);
         let mut effort = None;
         let output = ModelPicker::new(
             "judge_model_picker",
@@ -17700,18 +17771,18 @@ impl TanacodeApp {
             // モデルが決まるまでは保存しない（保存してある値は変えない）。
             JudgeChoice::Pending(connection) => self.judge_connection_pending = Some(connection),
         }
-        widgets::form_help(ui, &self.core.l.t("judge_model_note"));
+        widgets::form_help(ui, &self.public.l.t("judge_model_note"));
     }
 
     fn always_allow_section(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
-        section_title(ui, self.core.l.t("always_allow"));
+        section_title(ui, self.public.l.t("always_allow"));
         let mut change = None;
         for (tool, key, group) in permission::BUILTIN_TOOLS {
             let mut on = self.core.settings.always_allow.contains(tool);
             // 群を切っているツールは選べなくする（選んだ値は保つ。tanacode と同じ）。
             ui.add_enabled_ui(group.is_on(&self.core.settings.tool_groups_off), |ui| {
-                if check(ui, &mut on, self.core.l.t(key)).changed() {
+                if check(ui, &mut on, self.public.l.t(key)).changed() {
                     change = Some((tool, on));
                 }
             });
@@ -17720,7 +17791,7 @@ impl TanacodeApp {
             self.set_always_allow(tool, on);
         }
         ui.prose(
-            RichText::new(self.core.l.t("always_allow_note"))
+            RichText::new(self.public.l.t("always_allow_note"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
@@ -17742,10 +17813,10 @@ impl TanacodeApp {
             .agent_index(agent)
             .map(|index| format!(" · @{}", self.core.agents[index].name))
             .unwrap_or_default();
-        let note = format!("{}{who}", self.core.l.t("browser_ask_title"));
-        let open_label = self.core.l.t("browser_open");
-        let decline = self.core.l.t("browser_ask_decline");
-        let done = self.core.l.t("browser_ask_done");
+        let note = format!("{}{who}", self.public.l.t("browser_ask_title"));
+        let open_label = self.public.l.t("browser_open");
+        let decline = self.public.l.t("browser_ask_decline");
+        let done = self.public.l.t("browser_ask_done");
         let mut actions = Vec::new();
         if open {
             actions.push(status_ui::BannerAction::new(
@@ -17765,7 +17836,7 @@ impl TanacodeApp {
             &done,
             ButtonTone::Primary,
         ));
-        let reason_hint = self.core.l.t("browser_ask_reason_field");
+        let reason_hint = self.public.l.t("browser_ask_reason_field");
         let reason = &mut self.browser_ask_reason;
         let mut fields = |ui: &mut Ui| {
             TextField::single(reason)
@@ -17799,26 +17870,26 @@ impl TanacodeApp {
         } else {
             "http_login_title"
         };
-        let mut text = self.core.l.t(key).replace("{origin}", &login.origin);
+        let mut text = self.public.l.t(key).replace("{origin}", &login.origin);
         if !login.realm.is_empty() {
             text.push_str(&format!("（{}）", login.realm));
         }
         let (mark, note) = if login.insecure {
             (
                 status_ui::BannerMark::Caution,
-                self.core.l.t("http_login_insecure"),
+                self.public.l.t("http_login_insecure"),
             )
         } else {
             (status_ui::BannerMark::Await(Icon::Key), String::new())
         };
-        let cancel = self.core.l.t("http_login_cancel");
-        let sign_in = self.core.l.t("http_login_sign_in");
+        let cancel = self.public.l.t("http_login_cancel");
+        let sign_in = self.public.l.t("http_login_sign_in");
         let actions = [
             status_ui::BannerAction::new(Icon::Close, &cancel, ButtonTone::Normal),
             status_ui::BannerAction::new(Icon::Key, &sign_in, ButtonTone::Primary),
         ];
-        let user_hint = self.core.l.t("http_login_user");
-        let password_hint = self.core.l.t("http_login_password");
+        let user_hint = self.public.l.t("http_login_user");
+        let password_hint = self.public.l.t("http_login_password");
         let mut entered = false;
         let (user, password) = &mut self.http_login_input;
         let mut fields = |ui: &mut Ui| {
@@ -17866,9 +17937,9 @@ impl TanacodeApp {
     /// 足した先（外すと取り消しのトースト）・足す欄。
     fn browser_hosts_section(&mut self, ui: &mut Ui, width: f32) {
         ui.add_space(tokens::SP_8);
-        section_title(ui, self.core.l.t("browser_hosts"));
-        widgets::form_help(ui, &self.core.l.t("browser_hosts_note"));
-        let default_tag = self.core.l.t("browser_hosts_default");
+        section_title(ui, self.public.l.t("browser_hosts"));
+        widgets::form_help(ui, &self.public.l.t("browser_hosts_note"));
+        let default_tag = self.public.l.t("browser_hosts_default");
         for host in crate::browser_hosts::defaults() {
             ui.horizontal(|ui| {
                 ui.set_min_height(tokens::CTL_SM);
@@ -17885,7 +17956,7 @@ impl TanacodeApp {
                     ui,
                     Icon::Trash,
                     ButtonStyle::SmallDanger,
-                    &self.core.l.t("browser_hosts_remove"),
+                    &self.public.l.t("browser_hosts_remove"),
                     true,
                 )
                 .clicked()
@@ -17897,7 +17968,7 @@ impl TanacodeApp {
         let mut add = false;
         ui.horizontal(|ui| {
             let field = TextField::new(&mut self.browser_host_input, FieldKind::Url)
-                .hint(self.core.l.t("browser_hosts_placeholder"))
+                .hint(self.public.l.t("browser_hosts_placeholder"))
                 .width((width - 120.0).max(160.0))
                 .show(ui);
             if field.changed() {
@@ -17908,7 +17979,7 @@ impl TanacodeApp {
             let typed = !self.browser_host_input.trim().is_empty();
             let clicked = ui
                 .add_enabled_ui(typed, |ui| {
-                    icon_text_button(ui, Icon::Add, &self.core.l.t("browser_hosts_add"))
+                    icon_text_button(ui, Icon::Add, &self.public.l.t("browser_hosts_add"))
                 })
                 .inner
                 .clicked();
@@ -17929,7 +18000,7 @@ impl TanacodeApp {
             if self.set_browser_hosts(&hosts).is_ok() {
                 // 確認を出さず、取り消しのトーストを出す（1Password のサイトを外すときと同じ）。
                 let text = self
-                    .core
+                    .public
                     .l
                     .t("browser_host_removed")
                     .replace("{host}", &host);
@@ -17942,7 +18013,7 @@ impl TanacodeApp {
         {
             // 既定の先と重なる先は、足しても意味が無いので保存せず、そう知らせる。
             self.browser_host_error = Some(
-                self.core
+                self.public
                     .l
                     .t("browser_hosts_already_default")
                     .replace("{host}", &host),
@@ -17957,7 +18028,7 @@ impl TanacodeApp {
                 }
                 Err(bad) => {
                     self.browser_host_error = Some(
-                        self.core
+                        self.public
                             .l
                             .t("browser_hosts_invalid")
                             .replace("{input}", &bad.join(", ")),
@@ -17970,7 +18041,7 @@ impl TanacodeApp {
     /// サイトごとの 1Password のアイテムのリンク: 控えた一覧と、外す・足す。
     fn credential_links_section(&mut self, ui: &mut Ui, width: f32) {
         ui.add_space(tokens::SP_8);
-        section_title(ui, self.core.l.t("credential_links"));
+        section_title(ui, self.public.l.t("credential_links"));
         let mut remove = None;
         for (index, link) in self.core.settings.credential_links.iter().enumerate() {
             ui.horizontal(|ui| {
@@ -17979,7 +18050,7 @@ impl TanacodeApp {
                     ui,
                     Icon::Trash,
                     ButtonStyle::Ghost,
-                    &self.core.l.t("credential_links_remove"),
+                    &self.public.l.t("credential_links_remove"),
                     true,
                 )
                 .clicked()
@@ -17989,11 +18060,11 @@ impl TanacodeApp {
             });
         }
         let site = TextField::single(&mut self.credential_site_input)
-            .hint(self.core.l.t("credential_links_site"))
+            .hint(self.public.l.t("credential_links_site"))
             .width(width)
             .show(ui);
         let link = TextField::single(&mut self.credential_link_input)
-            .hint(self.core.l.t("credential_links_link"))
+            .hint(self.public.l.t("credential_links_link"))
             .width(width)
             .show(ui);
         let normalized = crate::onepassword::normalize_site(&self.credential_site_input);
@@ -18002,26 +18073,26 @@ impl TanacodeApp {
             && ui.input(|input| input.key_pressed(egui::Key::Enter));
         let add = ui
             .add_enabled_ui(normalized.is_some() && valid, |ui| {
-                icon_text_button(ui, Icon::Add, &self.core.l.t("credential_links_add"))
+                icon_text_button(ui, Icon::Add, &self.public.l.t("credential_links_add"))
             })
             .inner
             .clicked()
             || (entered && normalized.is_some() && valid);
         if !self.credential_site_input.trim().is_empty() && normalized.is_none() {
             ui.prose(
-                RichText::new(self.core.l.t("credential_links_bad_site"))
+                RichText::new(self.public.l.t("credential_links_bad_site"))
                     .small()
                     .color(theme::TEXT_SECONDARY),
             );
         } else if !self.credential_link_input.trim().is_empty() && !valid {
             ui.prose(
-                RichText::new(self.core.l.t("credential_links_bad_link"))
+                RichText::new(self.public.l.t("credential_links_bad_link"))
                     .small()
                     .color(theme::TEXT_SECONDARY),
             );
         }
         ui.prose(
-            RichText::new(self.core.l.t("credential_links_help"))
+            RichText::new(self.public.l.t("credential_links_help"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
@@ -18033,7 +18104,7 @@ impl TanacodeApp {
             let link = links.remove(index);
             self.set_credential_links(links);
             let text = self
-                .core
+                .public
                 .l
                 .t("credential_link_removed")
                 .replace("{site}", &link.site);
@@ -18060,7 +18131,7 @@ impl TanacodeApp {
     /// 言語の設定（OS に合わせる・日本語・English）。変えるとすぐに画面の文言を切り替えます。
     fn language_section(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
-        section_title(ui, self.core.l.t("language"));
+        section_title(ui, self.public.l.t("language"));
         let mut chosen = self.core.settings.language.clone();
         let label = |id: &str, l: &L10n| match id {
             "ja" => "日本語".to_owned(),
@@ -18076,12 +18147,16 @@ impl TanacodeApp {
                 } else {
                     Icon::Globe
                 };
-                SelectItem::new((*id).to_owned(), Mark::Icon(icon), label(id, &self.core.l))
+                SelectItem::new(
+                    (*id).to_owned(),
+                    Mark::Icon(icon),
+                    label(id, &self.public.l),
+                )
             })
             .collect();
         Select::new("language", items)
             .width(240.0)
-            .current_label(label(&chosen, &self.core.l))
+            .current_label(label(&chosen, &self.public.l))
             .show(ui, &mut chosen);
         if chosen != self.core.settings.language {
             self.set_language(chosen);
@@ -18108,20 +18183,20 @@ impl TanacodeApp {
     /// 補助プログラムが無い）ときは押せず、そのわけを添えます。
     fn translate_section(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
-        section_title(ui, self.core.l.t("translate_section"));
-        let available = self.core.translations.get_mut().available();
+        section_title(ui, self.public.l.t("translate_section"));
+        let available = self.core.translations.lock().available();
         let mut on = self.core.settings.auto_translate;
         let detail = if available {
-            self.core.l.t("auto_translate_detail")
+            self.public.l.t("auto_translate_detail")
         } else {
-            self.core.l.t("auto_translate_unavailable")
+            self.public.l.t("auto_translate_unavailable")
         };
         ui.add_enabled_ui(available, |ui| {
-            widgets::check_with(ui, &mut on, &self.core.l.t("auto_translate"), &detail);
+            widgets::check_with(ui, &mut on, &self.public.l.t("auto_translate"), &detail);
         });
         if on != self.core.settings.auto_translate {
             self.core.settings.auto_translate = on;
-            self.core.translations.get_mut().set_auto(on);
+            self.core.translations.lock().set_auto(on);
             self.save_settings();
         }
     }
@@ -18129,9 +18204,9 @@ impl TanacodeApp {
     /// 通知の設定: OS の通知とスマホへのプッシュを出すか。
     fn notification_section(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
-        section_title(ui, self.core.l.t("notifications"));
+        section_title(ui, self.public.l.t("notifications"));
         let mut on = self.core.settings.notifications;
-        check(ui, &mut on, self.core.l.t("notifications_on"));
+        check(ui, &mut on, self.public.l.t("notifications_on"));
         if on != self.core.settings.notifications {
             self.core.settings.notifications = on;
             self.save_settings();
@@ -18144,7 +18219,7 @@ impl TanacodeApp {
     fn archive_retention_section(&mut self, ui: &mut Ui, width: f32) {
         use crate::archive_retention::Retention;
         ui.add_space(tokens::SP_8);
-        section_title(ui, self.core.l.t("archive_retention"));
+        section_title(ui, self.public.l.t("archive_retention"));
         // 数と名前は、片付けと同じ判定（`decide`）から出す。
         let now = ui.input(|input| input.time);
         let preview = self.core.archive_preview(now);
@@ -18160,11 +18235,11 @@ impl TanacodeApp {
         let current = chosen.unwrap_or(Retention::Never);
         let label = match current.days() {
             Some(days) => self
-                .core
+                .public
                 .l
                 .t("archive_retention_days")
                 .replace("{count}", &days.to_string()),
-            None => self.core.l.t("archive_retention_never"),
+            None => self.public.l.t("archive_retention_never"),
         };
         Select::new("archive_retention", items)
             .width(width)
@@ -18181,13 +18256,13 @@ impl TanacodeApp {
     /// 利用枠の設定: 上限で止まったエージェントを、枠が戻ったら自動で再開するか。切ったら待っている予約も取り消す。
     fn usage_resume_section(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
-        section_title(ui, self.core.l.t("usage_resume_section"));
+        section_title(ui, self.public.l.t("usage_resume_section"));
         let mut on = self.core.settings.usage_resume;
         widgets::check_with(
             ui,
             &mut on,
-            &self.core.l.t("usage_resume_on"),
-            &self.core.l.t("usage_resume_detail"),
+            &self.public.l.t("usage_resume_on"),
+            &self.public.l.t("usage_resume_detail"),
         );
         self.set_usage_resume(on);
     }
@@ -18195,7 +18270,7 @@ impl TanacodeApp {
     /// 最適化圧縮の設定: 自動で始める割合と、コンテキストの大きさ。
     fn compact_section(&mut self, ui: &mut Ui, width: f32) {
         ui.add_space(tokens::SP_8);
-        section_title(ui, self.core.l.t("auto_compact"));
+        section_title(ui, self.public.l.t("auto_compact"));
         let mut auto = self.core.settings.auto_compact;
         let label = |percent: u8, l: &L10n| {
             if percent == 0 {
@@ -18206,25 +18281,28 @@ impl TanacodeApp {
         };
         let items = compact::AUTO_PERCENTS
             .iter()
-            .map(|percent| SelectItem::new(*percent, Mark::None, label(*percent, &self.core.l)))
+            .map(|percent| SelectItem::new(*percent, Mark::None, label(*percent, &self.public.l)))
             .collect();
         Select::new("auto_compact", items)
             .width(width)
-            .current_label(label(auto, &self.core.l))
+            .current_label(label(auto, &self.public.l))
             .show(ui, &mut auto);
-        field_label(ui, self.core.l.t("context_window"));
+        field_label(ui, self.public.l.t("context_window"));
         let default = context_window::choose(self.current_kind(), None, None);
         let response = TextField::new(&mut self.context_window_input, FieldKind::Number)
             .hint(default.to_string())
             .width(width)
             .show(ui);
         ui.prose(
-            RichText::new(self.core.l.t("auto_compact_note"))
+            RichText::new(self.public.l.t("auto_compact_note"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
         let mut changed = auto != self.core.settings.auto_compact;
-        self.core.settings.auto_compact = auto;
+        // 書くだけで公開する分を作り直すので、変わったときだけ書く。
+        if changed {
+            self.core.settings.auto_compact = auto;
+        }
         if response.changed() {
             // 空なら既定に戻す。1000 に満たない数は、打っている途中とみて変えない。
             let digits: String = self
@@ -18245,7 +18323,7 @@ impl TanacodeApp {
             }
         }
         // 立ち上げたままの CLI を、使わずに閉じる（オフラインにする）までの分数。
-        section_title(ui, self.core.l.t("live_idle"));
+        section_title(ui, self.public.l.t("live_idle"));
         let mut idle = self.core.settings.live_idle_minutes;
         let label = |minutes: u32, l: &L10n| {
             if minutes == 0 {
@@ -18257,18 +18335,18 @@ impl TanacodeApp {
         };
         let items = crate::provider::LIVE_IDLE_CHOICES
             .iter()
-            .map(|minutes| SelectItem::new(*minutes, Mark::None, label(*minutes, &self.core.l)))
+            .map(|minutes| SelectItem::new(*minutes, Mark::None, label(*minutes, &self.public.l)))
             .collect();
         Select::new("live_idle", items)
             .width(width)
-            .current_label(label(idle, &self.core.l))
+            .current_label(label(idle, &self.public.l))
             .show(ui, &mut idle);
         ui.prose(
-            RichText::new(self.core.l.t("live_idle_help"))
+            RichText::new(self.public.l.t("live_idle_help"))
                 .small()
                 .color(theme::TEXT_SECONDARY),
         )
-        .tip(self.core.l.t("live_idle_tip"));
+        .tip(self.public.l.t("live_idle_tip"));
         if idle != self.core.settings.live_idle_minutes {
             self.core.settings.live_idle_minutes = idle;
             changed = true;
@@ -18308,18 +18386,18 @@ impl TanacodeApp {
                 } else {
                     ("codex_cli", "codex_cli_missing", "codex_help")
                 };
-                ui.label(RichText::new(self.core.l.t(title)).color(theme::TEXT_PRIMARY));
+                ui.label(RichText::new(self.public.l.t(title)).color(theme::TEXT_PRIMARY));
                 let cli_missing = matches!(&status, Some(CliStatus { path: None, .. }));
                 match status {
                     None => wrapped(
                         ui,
-                        RichText::new(self.core.l.t("checking"))
+                        RichText::new(self.public.l.t("checking"))
                             .small()
                             .color(theme::TEXT_SECONDARY),
                     ),
                     Some(CliStatus { path: None, .. }) => wrapped(
                         ui,
-                        RichText::new(self.core.l.t(missing))
+                        RichText::new(self.public.l.t(missing))
                             .small()
                             .color(theme::DANGER),
                     ),
@@ -18343,7 +18421,7 @@ impl TanacodeApp {
                     && !cli_missing
                     && let Some((found, version)) = self.core.claude_version.mark(kind)
                 {
-                    let reason = claude_version_reason(found, version, &self.core.l);
+                    let reason = claude_version_reason(found, version, &self.public.l);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = tokens::SP_4;
                         claude_version_icon(found).show(
@@ -18361,12 +18439,12 @@ impl TanacodeApp {
                 // CLI の場所を決められるのは Claude Code だけ（Codex は ChatGPT のアプリの中も探す）。
                 if claude {
                     ui.add_space(tokens::SP_4);
-                    field_label(ui, self.core.l.t("claude_path"));
+                    field_label(ui, self.public.l.t("claude_path"));
                     TextField::new(&mut self.claude_path, FieldKind::Path)
                         .hint("/usr/local/bin/claude")
                         .width(inner)
                         .show(ui);
-                    if icon_text_button(ui, Icon::Check, &self.core.l.t("save_claude_path"))
+                    if icon_text_button(ui, Icon::Check, &self.public.l.t("save_claude_path"))
                         .clicked()
                     {
                         self.save_claude_path();
@@ -18374,7 +18452,7 @@ impl TanacodeApp {
                 }
                 wrapped(
                     ui,
-                    RichText::new(self.core.l.t(help))
+                    RichText::new(self.public.l.t(help))
                         .small()
                         .color(theme::TEXT_SECONDARY),
                 );
@@ -18406,11 +18484,14 @@ impl TanacodeApp {
                 (&agent.key, &agent.name, &agent.channel, connection)
             })
             .collect();
-        let translations = self.core.translations.borrow();
+        let translations = {
+            let translations = self.core.translations.lock();
+            (translations.available(), translations.auto())
+        };
         let epoch = virtual_rows::key((
             (
                 // 画面の言語（この画面の文言で見分ける。言語の覚えはアプリ全体で 1 つなので使わない）。
-                self.core.l.t("inbox"),
+                self.public.l.t("inbox"),
                 ui.ctx().pixels_per_point().to_bits(),
             ),
             (people, archived, self.core.user_name()),
@@ -18424,9 +18505,8 @@ impl TanacodeApp {
                 .iter()
                 .map(|stamp| stamp.name.clone())
                 .collect::<Vec<_>>(),
-            (translations.available(), translations.auto()),
+            translations,
         ));
-        drop(translations);
         if epoch != self.row_heights_epoch {
             self.row_heights.clear();
             self.row_heights_epoch = epoch;
@@ -18465,7 +18545,15 @@ impl TanacodeApp {
 
     pub(crate) fn draw(&mut self, ui: &mut Ui) {
         self.reset_drawn = false;
+        #[cfg(all(test, debug_assertions))]
+        {
+            self.drawing = true;
+        }
         self.draw_view(ui);
+        #[cfg(all(test, debug_assertions))]
+        {
+            self.drawing = false;
+        }
         // 確認を開いたまま作業が始まった・ほかの画面に移ったときは閉じる（残すと、次に帯が出たときに勝手に開く）。
         if !self.reset_drawn {
             self.resetting = None;
@@ -18502,7 +18590,7 @@ impl TanacodeApp {
         self.escape = composer::EscapeOwner::of(ui.ctx(), self.last_focused, composing);
         self.draw_click_shield(ui.ctx());
         // 訳は、描いた回数で見えなくなった物を取り消すので、描くときだけ進める。
-        self.core.translations.get_mut().next_frame();
+        self.core.translations.lock().next_frame();
         self.forget_row_heights(ui);
         self.sync_tabs();
         if self.core.channels.is_empty() {
@@ -18629,7 +18717,7 @@ impl TanacodeApp {
         let Some(mut draft) = self.channel_draft.take() else {
             return;
         };
-        let l = &self.core.l;
+        let l = &self.public.l;
         let mut choose_folder = false;
         let mut new_template = false;
         let mut create = false;
@@ -18682,7 +18770,7 @@ impl TanacodeApp {
                                 increase: &increase,
                                 at_max: &increase,
                             };
-                            for template in &self.core.templates {
+                            for template in self.core.templates.iter() {
                                 let source = &template.id;
                                 let count = draft
                                     .members
@@ -18912,7 +19000,7 @@ impl TanacodeApp {
                             egui::Image::from_texture((logo, size)).paint_at(ui, rect);
                             ui.add_space(tokens::SP_16);
                             ui.prose(
-                                RichText::new(self.core.l.t("welcome_heading"))
+                                RichText::new(self.public.l.t("welcome_heading"))
                                     .font(tokens::TextRole::Display.font())
                                     .color(theme::TEXT_HEADING),
                             );
@@ -18943,7 +19031,7 @@ impl TanacodeApp {
                             let note = |ui: &mut Ui, text: String| {
                                 ui.add(wrapped_label(text));
                             };
-                            let l = &self.core.l;
+                            let l = &self.public.l;
                             let change = l.t("welcome_profile_change");
                             // 1. 名前とアイコン。
                             let name = format!("@{}", self.core.user_name());
@@ -19111,7 +19199,7 @@ impl TanacodeApp {
             },
         };
         let title = match index {
-            None => self.core.l.t("profile_title"),
+            None => self.public.l.t("profile_title"),
             Some(index) => format!("@{}", self.core.agents[index].name),
         };
         let original = match index {
@@ -19119,7 +19207,7 @@ impl TanacodeApp {
             Some(index) => self.core.agents[index].name.clone(),
         };
         let mut input = user_profile::ProfileInput::default();
-        let close_label = self.core.l.t("close");
+        let close_label = self.public.l.t("close");
         let response = Dialog::new(
             "profile_window",
             DialogSize::Medium,
@@ -19133,7 +19221,7 @@ impl TanacodeApp {
                 input =
                     self.profile_fields(ui, &member, &mut draft, user_profile::ProfileNotes::Dialog)
             });
-            let save_label = self.core.l.t("save");
+            let save_label = self.public.l.t("save");
             parts.footer(DialogFooter::new().confirm(DialogButton::new(
                 Icon::Check,
                 &save_label,
@@ -19166,8 +19254,8 @@ impl TanacodeApp {
         let mut add = false;
         let mut removed: Option<String> = None;
         let all = self.core.stamps();
-        let title = self.core.l.t("stamps_title");
-        let close_label = self.core.l.t("close");
+        let title = self.public.l.t("stamps_title");
+        let close_label = self.public.l.t("close");
         let dirty = draft.image.is_some() || !draft.name.trim().is_empty();
         // 行の操作（消す）はすぐ行い（取り消しのトーストを出す）、自作のスタンプは欄の下の「足す」で足す。
         // 決定のボタンは置かず × で閉じる。
@@ -19182,7 +19270,7 @@ impl TanacodeApp {
         .show(ui.ctx(), |parts| {
             parts.body(|ui| {
                 let caption = |ui: &mut Ui, text: String| widgets::form_label(ui, &text, None);
-                widgets::form_help(ui, &self.core.l.t("stamps_note"));
+                widgets::form_help(ui, &self.public.l.t("stamps_note"));
                 ui.add_space(tokens::SP_4);
                 egui::ScrollArea::vertical()
                     .id_salt("stamp_list")
@@ -19197,12 +19285,12 @@ impl TanacodeApp {
                                 );
                                 self.paint_stamp(ui, rect, stamp);
                                 ui.label(
-                                    RichText::new(stamp.label(&self.core.l))
+                                    RichText::new(stamp.label(&self.public.l))
                                         .font(tokens::TextRole::BodyStrong.font())
                                         .color(theme::TEXT_HEADING),
                                 );
                                 ui.label(
-                                    RichText::new(stamp.shown_meaning(&self.core.l))
+                                    RichText::new(stamp.shown_meaning(&self.public.l))
                                         .font(tokens::TextRole::Label.font())
                                         .color(theme::TEXT_SECONDARY),
                                 );
@@ -19210,7 +19298,7 @@ impl TanacodeApp {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         let label = format!(
                                             "{} {}",
-                                            self.core.l.t("stamp_delete"),
+                                            self.public.l.t("stamp_delete"),
                                             stamp.name
                                         );
                                         if icon_button(
@@ -19231,7 +19319,7 @@ impl TanacodeApp {
                     });
                 ui.add_space(tokens::SP_8);
                 overlay::menu_separator(ui);
-                caption(ui, self.core.l.t("stamp_add"));
+                caption(ui, self.public.l.t("stamp_add"));
                 ui.horizontal(|ui| {
                     let (rect, _) =
                         ui.allocate_exact_size(Vec2::splat(STAMP_PREVIEW), Sense::hover());
@@ -19253,23 +19341,24 @@ impl TanacodeApp {
                             );
                         }
                     }
-                    if icon_text_button(ui, Icon::Folder, &self.core.l.t("stamp_image")).clicked() {
+                    if icon_text_button(ui, Icon::Folder, &self.public.l.t("stamp_image")).clicked()
+                    {
                         import = true;
                     }
                 });
                 let width = ui.available_width();
-                caption(ui, self.core.l.t("stamp_name"));
+                caption(ui, self.public.l.t("stamp_name"));
                 TextField::single(&mut draft.name)
                     .width(STAMP_NAME_WIDTH)
                     .show(ui);
-                caption(ui, self.core.l.t("stamp_meaning"));
+                caption(ui, self.public.l.t("stamp_meaning"));
                 TextField::single(&mut draft.meaning).width(width).show(ui);
                 ui.add_space(tokens::SP_8);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if text_button(
                         ui,
                         Icon::Add,
-                        &self.core.l.t("stamp_add_button"),
+                        &self.public.l.t("stamp_add_button"),
                         ButtonTone::Primary,
                     )
                     .clicked()
@@ -19288,7 +19377,7 @@ impl TanacodeApp {
         }
         if add && self.add_stamp(&draft).is_ok() {
             let text = self
-                .core
+                .public
                 .l
                 .t("stamp_added")
                 .replace("{name}", draft.name.trim());
@@ -19312,7 +19401,7 @@ impl TanacodeApp {
             return;
         };
         let title = match &kind {
-            ArchiveKind::Channels => self.core.l.t("archived_channels"),
+            ArchiveKind::Channels => self.public.l.t("archived_channels"),
             ArchiveKind::Agents(channel) => {
                 let name = self
                     .core
@@ -19321,22 +19410,22 @@ impl TanacodeApp {
                     .find(|open| &open.id == channel)
                     .map(|open| open.name.clone())
                     .unwrap_or_default();
-                format!("#{name} · {}", self.core.l.t("archived_agents"))
+                format!("#{name} · {}", self.public.l.t("archived_agents"))
             }
         };
         let mut restore_agent = None;
         let mut restore_channel = None;
         let mut cleanup_worktree = None;
-        let cleanup = self.core.l.t("worktree_cleanup");
-        let cleanup_tip = self.core.l.t("worktree_cleanup_tip");
+        let cleanup = self.public.l.t("worktree_cleanup");
+        let cleanup_tip = self.public.l.t("worktree_cleanup_tip");
         // 裏で片付けている行は、終わるまでボタンを出さない（2 度押させない）。
         let cleaning = self.core.cleaning_worktrees.clone();
-        let cleaning_label = self.core.l.t("worktree_cleaning");
+        let cleaning_label = self.public.l.t("worktree_cleaning");
         // node_modules を用意している行は、終わるまで片付けのボタンを出さず「用意しています」と出す（作っている最中を消さない）。
         let preparing = self.core.preparing_worktrees.clone();
-        let preparing_label = self.core.l.t("worktree_preparing_row");
-        let restore = self.core.l.t("restore");
-        let close_label = self.core.l.t("close");
+        let preparing_label = self.public.l.t("worktree_preparing_row");
+        let restore = self.public.l.t("restore");
+        let close_label = self.public.l.t("close");
         // 行の「戻す」はすぐ行うので、決定のボタンは置かず × で閉じる。
         let response = Dialog::new(
             "archive_window",
@@ -19412,7 +19501,7 @@ impl TanacodeApp {
                     ArchiveKind::Agents(_) => list.agents.is_empty(),
                 };
                 if empty {
-                    status_ui::EmptyState::new(Icon::Archive, &self.core.l.t("archived_none"))
+                    status_ui::EmptyState::new(Icon::Archive, &self.public.l.t("archived_none"))
                         .place(status_ui::EmptyPlace::Section)
                         .show(ui);
                 }
@@ -19466,7 +19555,7 @@ impl TanacodeApp {
     /// 自作のスタンプの画像を取り込みます（アイコンと同じく、正方形に切り抜いて `stamps/` に置きます）。
     fn import_stamp_image(&mut self, draft: &mut StampDraft, source: &Path) {
         let Some(dir) = self.core.stamps_dir.clone() else {
-            self.notify_error(self.core.l.t("avatar_failed"));
+            self.notify_error(self.public.l.t("avatar_failed"));
             return;
         };
         match avatar::import(source, &dir) {
@@ -19480,7 +19569,7 @@ impl TanacodeApp {
         if self.core.notices.is_empty() {
             return;
         }
-        let dismiss = self.core.l.t("dismiss_notice");
+        let dismiss = self.public.l.t("dismiss_notice");
         let now = store::now_secs();
         let mut opened = None;
         let mut dismissed = None;
@@ -19551,7 +19640,7 @@ fn chat_item_key(
     (item, quoting): (&ChatItem, bool),
     live: bool,
     (open_groups, open_tools): (&HashSet<usize>, &HashSet<String>),
-    translations: &std::cell::RefCell<crate::translate::Translations>,
+    translations: &crate::shared::Shared<crate::translate::Translations>,
 ) -> (u64, bool) {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -19564,7 +19653,7 @@ fn chat_item_key(
         }
         ChatItem::Assistant { label, text } => {
             // 書いている途中の応答には訳す操作を出さない（`offers` を見ない）。
-            let translation = (!live).then(|| translations.borrow_mut().layout_key(text));
+            let translation = (!live).then(|| translations.lock().layout_key(text));
             (1u8, label, body(text), translation).hash(&mut hasher);
             live
         }
@@ -19635,7 +19724,7 @@ fn post_row_key(
         channel::PlaceUnread,
         Option<&str>,
     )>,
-    translations: &std::cell::RefCell<crate::translate::Translations>,
+    translations: &crate::shared::Shared<crate::translate::Translations>,
     editing: bool,
 ) -> u64 {
     let reactions: Vec<(&str, &[Member])> = post
@@ -19646,7 +19735,7 @@ fn post_row_key(
     // カードは種類ごとに出す物が多いので、中身を丸ごと入れる（投稿のうちカードの付いた物は少ない）。
     let card = post.card.as_ref().map(|card| format!("{card:?}"));
     // 消した投稿は本文を出さない（訳も出さない）。
-    let translation = (!post.deleted()).then(|| translations.borrow_mut().layout_key(&post.text));
+    let translation = (!post.deleted()).then(|| translations.lock().layout_key(&post.text));
     let thread = thread.map(|(fold, unread, name)| {
         (
             name,
@@ -19898,9 +19987,9 @@ impl TanacodeApp {
     /// エクスプローラー、エディタ、投稿のファイルのリンクを、出している場所と作業フォルダに合わせます（`advance` から毎回呼ぶ）。
     pub(crate) fn follow_workspace(&mut self) {
         if self.scm.take_files_changed() {
-            self.core.post_files.get_mut().refresh();
+            self.core.post_files.lock().refresh();
         }
-        self.core.post_files.get_mut().poll(home_dir);
+        self.core.post_files.lock().poll(home_dir);
         if !self.core.channels.is_empty() {
             // エクスプローラーとエディタは、見ているチャンネルかセッションのフォルダを見る（`workbench_folder`）。
             let workspace = self.workbench_folder();
@@ -19931,6 +20020,12 @@ impl TanacodeApp {
         let now = self.screen_now();
         self.request_retries(ui.ctx(), now);
         self.toasts_area(ui.ctx());
+        // 描いている間にコアが変わったら、公開した状態を読む画面にも次のフレームで出す。
+        let drawn = Arc::clone(&self.public);
+        self.update_public();
+        if !Arc::ptr_eq(&drawn, &self.public) {
+            ui.ctx().request_repaint();
+        }
     }
 }
 
@@ -19985,7 +20080,7 @@ impl Agent {
         (ui, now): (&mut Ui, f64),
         l: &L10n,
         (translations, sent_textures, row_heights, attached, quoting): (
-            &std::cell::RefCell<crate::translate::Translations>,
+            &crate::shared::Shared<crate::translate::Translations>,
             &conversation::SentImages,
             &virtual_rows::Registry,
             attach::Look<'_>,
@@ -20196,14 +20291,15 @@ impl Agent {
                                         ui.spacing_mut().item_spacing.y = tokens::SP_4;
                                         // 日本語でない応答には、翻訳の操作を出す（書いている途中の応答は、書き終わってから訳す）。
                                         let offers = !(*busy && index + 1 == items.len())
-                                            && translations.borrow_mut().offers(text);
+                                            && translations.lock().offers(text);
                                         // 見出しは同じ依頼の中で 1 回だけ（訳す操作が要るときは、その応答にも出す）。
                                         let click = if !offers && reply_head_shown(items, index) {
                                             None
                                         } else {
-                                            let state = translations.borrow();
-                                            let mark =
-                                                conversation::TranslateMark::of(&state, text);
+                                            let mark = conversation::TranslateMark::of(
+                                                &translations.lock(),
+                                                text,
+                                            );
                                             conversation::reply_head(
                                                 ui,
                                                 l,
@@ -20213,7 +20309,7 @@ impl Agent {
                                         };
                                         if let Some(click) = click {
                                             conversation::apply_translate_click(
-                                                &mut translations.borrow_mut(),
+                                                &mut translations.lock(),
                                                 text,
                                                 click,
                                             );
@@ -21498,8 +21594,8 @@ struct PostsView<'a> {
 /// 受信箱の「後で」の 1 行に出す物（印と、引いた投稿の中身）。
 struct SavedRow {
     post: String,
-    /// 投稿のあるチャンネルの位置。
-    index: usize,
+    /// 投稿のあるチャンネル。
+    channel: Arc<Channel>,
     /// スレッドの返信なら、その根の投稿の ID。
     root: Option<String>,
     from: Member,
@@ -23819,6 +23915,7 @@ impl TanacodeApp {
 
     fn sync_read_marks(&mut self) {
         let viewed = self.viewed_place();
+        self.core.viewing.bottom = self.read_bottom.clone();
         self.on_core(|core| core.sync_read_marks(viewed.as_ref()));
     }
 
@@ -24763,13 +24860,13 @@ mod tests {
         let english = "《5》 I fixed the typo in the second paragraph.".to_owned();
         app.core.channels[0].posts[5].text = english.clone();
         app.core.translations =
-            std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
+            crate::shared::Shared::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts.iter().map(|_| "訳".to_owned()).collect(),
                 }),
             )));
         {
-            let mut translations = app.core.translations.borrow_mut();
+            let mut translations = app.core.translations.lock();
             translations.set_auto(true);
             translations.preload([(
                 english.clone(),
@@ -24781,7 +24878,7 @@ mod tests {
         harness.run_steps(6);
         // 見えない所で、訳から原文に戻す（その行の高さだけが変わる）
         assert_heights_follow(&mut harness, 5, |app| {
-            app.core.translations.borrow_mut().toggle_original(&english);
+            app.core.translations.lock().toggle_original(&english);
         });
     }
 
@@ -31950,7 +32047,7 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
         app.core.translations =
-            std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
+            crate::shared::Shared::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts
                         .iter()
@@ -31999,7 +32096,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         app.core.translations =
-            std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
+            crate::shared::Shared::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts
                         .iter()
@@ -32032,12 +32129,7 @@ mod tests {
         );
         // 自動で訳すと、本文の代わりに訳を出し、「原文を見る」で戻せる。
         harness.state_mut().core.settings.auto_translate = true;
-        harness
-            .state_mut()
-            .core
-            .translations
-            .get_mut()
-            .set_auto(true);
+        harness.state_mut().core.translations.lock().set_auto(true);
         for _ in crate::test_wait::tries() {
             harness.state_mut().on_core(Core::receive_translations);
             harness.run_steps(1);
@@ -36740,7 +36832,7 @@ mod tests {
         harness.get_by_label("# general").click();
         harness.run_steps(3);
         assert_eq!(harness.state().view(), View::Channel(0));
-        assert_eq!(harness.state().active, 0);
+        assert_eq!(harness.state().active_index(), 0);
     }
 
     #[test]
@@ -36921,8 +37013,8 @@ mod tests {
         let thread = channel::ReadPlace::Thread(&root);
         // どちらの一覧も一番下まで出ていた体にする
         let bottom = |app: &mut TanacodeApp, end: bool| {
-            app.core.viewing.bottom.top = Some((id.clone(), end));
-            app.core.viewing.bottom.thread = Some((root.clone(), end));
+            app.read_bottom.top = Some((id.clone(), end));
+            app.read_bottom.thread = Some((root.clone(), end));
         };
         bottom(&mut app, true);
         // 見ていない間に届いた投稿は、既読の印を動かさない
@@ -36954,7 +37046,7 @@ mod tests {
         assert!(app.core.channels[0].unread_posts(top).is_empty());
         assert_eq!(app.core.channels[0].unread_posts(thread).len(), 1);
         // ほかのスレッドの一覧の値では進めない（開いたばかりで、まだ描いていない）
-        app.core.viewing.bottom.thread = Some(("other".to_owned(), true));
+        app.read_bottom.thread = Some(("other".to_owned(), true));
         app.open_thread(root.clone());
         app.sync_read_marks();
         assert_eq!(app.core.channels[0].unread_posts(thread).len(), 1);
@@ -37116,7 +37208,7 @@ mod tests {
         assert!(harness.query_all_by_label(&tip).next().is_some());
         click_at(&mut harness, spots[0]);
         assert_eq!(harness.state().view(), View::Agent(coder));
-        assert_eq!(harness.state().active, coder);
+        assert_eq!(harness.state().active_index(), coder);
         assert!(!harness.state().core.agents[coder].unread);
         // スレッドの中のメンションも同じ道を通る（スレッドは閉じる）
         let app = harness.state_mut();
@@ -37134,7 +37226,7 @@ mod tests {
     fn settle_paths(harness: &mut Harness<'static, TanacodeApp>) {
         let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
         harness.run_steps(2);
-        while !harness.state().core.post_files.borrow().idle() {
+        while !harness.state().core.post_files.lock().idle() {
             assert!(
                 std::time::Instant::now() < limit,
                 "パスの確かめが終わらない"
@@ -37247,7 +37339,7 @@ mod tests {
         // チャンネルのフォルダにも無ければ、追加したフォルダの物を、どのフォルダかを添えて開く
         std::fs::remove_file(&path).unwrap();
         harness.state_mut().editor.close_all();
-        harness.state_mut().core.post_files.get_mut().refresh();
+        harness.state_mut().core.post_files.lock().refresh();
         settle_paths(&mut harness);
         let spots = hand_spots(&mut harness, text);
         assert_eq!(spots.len(), 1, "{spots:?}");
@@ -37366,7 +37458,7 @@ mod tests {
             "引用の箱が出ていない"
         );
         // 引用した人（チャンネルのフォルダ）の分は確かめず、元の投稿の 1 つだけ
-        assert_eq!(harness.state().core.post_files.borrow().checked, 1);
+        assert_eq!(harness.state().core.post_files.lock().checked, 1);
         let path = dir.path().join("src/main.rs");
         let tip = format!("{}:1", path.display());
         for column in 0..2 {
@@ -37413,11 +37505,11 @@ mod tests {
         harness.step();
         let before = harness.state().row_heights.total(&list);
         settle_paths(&mut harness);
-        let checked = harness.state().core.post_files.borrow().checked;
+        let checked = harness.state().core.post_files.lock().checked;
         assert!((1..40).contains(&checked), "{checked}");
         assert_eq!(harness.state().row_heights.total(&list), before);
         harness.run_steps(20);
-        assert_eq!(harness.state().core.post_files.borrow().checked, checked);
+        assert_eq!(harness.state().core.post_files.lock().checked, checked);
     }
 
     #[test]
@@ -40303,7 +40395,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let mut app = store_with_mixed(dir.path(), data.path(), 900);
-        let expected = scanned_threads(&app.core.channels[0].posts);
+        let expected = scanned_threads(&app.core.channels[0].posts.to_vec());
         shrink_app(&mut app, 800);
         // 名前は窓より前の根にも出す
         app.name_thread(0, "p-7", "古い話");
@@ -40512,8 +40604,8 @@ mod tests {
         app.post(false, 0.0);
         let root = app.core.channels[0].posts[0].id.clone();
         let id = app.core.channels[0].id.clone();
-        app.core.viewing.bottom.top = Some((id.clone(), true));
-        app.core.viewing.bottom.thread = Some((root.clone(), true));
+        app.read_bottom.top = Some((id.clone(), true));
+        app.read_bottom.thread = Some((root.clone(), true));
         app.sync_read_marks();
         // 離れている間に、直下とスレッドに届く
         app.select_agent(1);
@@ -40730,8 +40822,8 @@ mod tests {
         assert_eq!(app.view(), View::Channel(0));
         assert_eq!(app.open_thread.as_deref(), Some(root.as_str()));
         // 開いたスレッドを一番下まで出すと、メンションも読んだことになる。
-        app.core.viewing.bottom.top = Some((app.core.channels[0].id.clone(), true));
-        app.core.viewing.bottom.thread = Some((root.clone(), true));
+        app.read_bottom.top = Some((app.core.channels[0].id.clone(), true));
+        app.read_bottom.thread = Some((root.clone(), true));
         app.sync_read_marks();
         assert!(app.core.channels[0].unread_mentions(thread) == 0 && app.core.notices.is_empty());
         // OS の通知を押したときも、その場所へ移る。
@@ -41704,7 +41796,7 @@ mod tests {
             media_type: "image/png",
             data: b"\x89PNG\r\n\x1a\nxx".to_vec(),
         };
-        app.active = index;
+        app.select(index);
         app.core.preparing_worktrees.insert(key.clone());
         app.attachments
             .insert(ComposerKey::Agent(key.clone()), vec![png.clone().into()]);
@@ -42372,10 +42464,10 @@ mod tests {
                 .is_none()
         );
         // 描くだけなら、もうディスクを確かめない。
-        let checked = harness.state().core.post_files.borrow().checked;
+        let checked = harness.state().core.post_files.lock().checked;
         assert_eq!(checked, names.len());
         harness.run_steps(5);
-        assert_eq!(harness.state().core.post_files.borrow().checked, checked);
+        assert_eq!(harness.state().core.post_files.lock().checked, checked);
 
         let mut press = |key: &str, name: &str| {
             harness.get_by_label(&label(key, name)).click();
@@ -42594,10 +42686,7 @@ mod tests {
         assert!(rows_height(&harness) > height + 100.0);
         let after = memo_top(&harness, 34);
         assert!((after - before).abs() < 1.0, "{before} {after}");
-        assert!(matches!(
-            harness.state().core.viewing.bottom.top,
-            Some((_, true))
-        ));
+        assert!(matches!(harness.state().read_bottom.top, Some((_, true))));
     }
 
     #[test]
@@ -42641,8 +42730,8 @@ mod tests {
         assert!(shown(&app).iter().all(|file| file["note"] == ""));
         let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
         while {
-            app.core.post_files.get_mut().poll(|| None);
-            !app.core.post_files.borrow().idle()
+            app.core.post_files.lock().poll(|| None);
+            !app.core.post_files.lock().idle()
         } {
             assert!(std::time::Instant::now() < limit);
             std::thread::sleep(Duration::from_millis(1));
@@ -42661,11 +42750,11 @@ mod tests {
         }
         // 同じ名前で撮り直した画像は、違う値を付けて送る。あとからできた画像も出す。
         let settle = |app: &mut TanacodeApp| {
-            app.core.post_files.get_mut().refresh();
+            app.core.post_files.lock().refresh();
             shown(app);
             crate::test_wait::until("ファイルの確認", || {
-                app.core.post_files.get_mut().poll(|| None);
-                app.core.post_files.borrow().idle()
+                app.core.post_files.lock().poll(|| None);
+                app.core.post_files.lock().idle()
             });
             shown(app)
         };
@@ -43953,6 +44042,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         app.core.l = L10n::load(true);
+        app.update_public();
         app.invite_new_agent(0, None, Some("front".to_owned()));
         app.core.agents[1].busy = true;
         let front = Member::Agent(app.core.agents[1].key.clone());
@@ -44178,6 +44268,7 @@ mod tests {
     fn entry_app(workspace: &Path) -> TanacodeApp {
         let mut app = unreachable_app(workspace);
         app.core.l = L10n::load(true);
+        app.update_public();
         let reply = |text: &str| ChatItem::Assistant {
             label: "モデル".to_owned(),
             text: text.to_owned(),
@@ -44749,6 +44840,7 @@ mod tests {
         std::fs::write(dir.path().join("src/a.rs"), "x\n").unwrap();
         let mut app = ollama_app(dir.path());
         app.core.l = L10n::load(true);
+        app.update_public();
         for name in ["front", "qa"] {
             app.invite_new_agent(0, None, Some(name.to_owned()));
         }
@@ -44952,7 +45044,7 @@ mod tests {
             assert!(bar_has_stamp(&harness), "まだリンクでないので、畳まない");
             let key = open_bar_window(&mut harness, stamps);
             std::fs::write(dir.path().join("src/zz.rs"), "x\n").unwrap();
-            harness.state_mut().core.post_files.borrow_mut().refresh();
+            harness.state_mut().core.post_files.lock().refresh();
             settle_paths(&mut harness);
             harness.run_steps(5);
             assert_eq!(labels_at(&harness, key).len(), 1, "{stamps}");
@@ -45034,7 +45126,7 @@ mod tests {
             let mut harness = harness(app);
             harness.run_steps(5);
             settle_paths(&mut harness);
-            let checked = harness.state().core.post_files.borrow().checked;
+            let checked = harness.state().core.post_files.lock().checked;
             // 同じパスは 1 回（行番号は除く）。1 対 1 は、描くときに見る今までの道のまま。
             assert_eq!(checked, if place == "一対一" { 0 } else { 2 }, "{place}");
             let path = dir.path().join("src/main.rs");
@@ -45047,7 +45139,7 @@ mod tests {
                 assert_eq!(opened, Some(path.as_path()), "{place} {cell}");
             }
             assert!(hand_spots(&mut harness, "src/none.rs").is_empty());
-            assert_eq!(harness.state().core.post_files.borrow().checked, checked);
+            assert_eq!(harness.state().core.post_files.lock().checked, checked);
             // 押すまでの間に消えたら、開かずに知らせる。
             let spot = hand_spots(&mut harness, "src/main.rs:1")[0];
             harness.state_mut().editor.close_all();
@@ -45184,6 +45276,7 @@ mod tests {
         // チャンネルとスレッド。
         let mut app = ollama_app(dir.path());
         app.core.l = L10n::load(true);
+        app.update_public();
         let other = add_channel(&mut app, dir.path(), "other");
         let mut roots = Vec::new();
         for (channel, name) in [(0, "甲"), (0, "乙"), (other, "丙")] {
@@ -45450,6 +45543,7 @@ mod tests {
                 let dir = workspace();
                 let mut app = ollama_app(dir.path());
                 app.core.l = L10n::load(false);
+                app.update_public();
                 let root = app.core.channels[0].post(Member::User, "root".to_owned(), None, vec![]);
                 let parent = thread.then(|| root.clone());
                 let body = |number: usize| format!("src/main.rs:1 post {number}");
@@ -45654,6 +45748,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mut app = open_store(dir.path(), data.path());
         app.core.l = L10n::load(true);
+        app.update_public();
         let long = "長".repeat(crate::remote_app::MAX_TEXT + 5);
         app.core.agents[0].items = vec![
             ChatItem::User("引用の元".to_owned()),
@@ -45704,6 +45799,7 @@ mod tests {
         // 起動し直すと、引用した行の ID だけが残る。
         let mut app = open_store(dir.path(), data.path());
         app.core.l = L10n::load(true);
+        app.update_public();
         assert!(app.read_conversation(0));
         let kept: Vec<_> = app.core.agents[0].item_marks.clone().into_iter().collect();
         let mark = store::EntryMark {
@@ -45765,6 +45861,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mut app = open_store(dir.path(), data.path());
         app.core.l = L10n::load(true);
+        app.update_public();
         for text in ["今の依頼", "引用の元", "引用した側"] {
             app.core.agents[0]
                 .items
@@ -45812,6 +45909,7 @@ mod tests {
         drop(app);
         let mut app = open_store(dir.path(), data.path());
         app.core.l = L10n::load(true);
+        app.update_public();
         assert!(app.read_conversation(0));
         assert_eq!(source(&app).as_deref(), Some("引用の元"));
         assert_eq!(quoting_items(&app), quoting);
@@ -46050,6 +46148,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let (mut app, _) = store_with_window(dir.path(), data.path(), 6);
         app.core.l = L10n::load(true);
+        app.update_public();
         app.core.channels[0].posts.last_mut().unwrap().quote =
             Some(PostQuote::whole("p-0".to_owned()));
         app.select_channel(0);
@@ -46388,6 +46487,7 @@ mod tests {
                 } else {
                     let mut app = ollama_app(dir.path());
                     app.core.l = L10n::load(true);
+                    app.update_public();
                     app.invite_new_agent(0, None, Some("front".to_owned()));
                     app.core.channels[0].post(Member::User, body.clone(), None, vec![]);
                     app.select_channel(0);
@@ -46729,6 +46829,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         app.core.l = L10n::load(true);
+        app.update_public();
         app.invite_new_agent(0, None, Some("front".to_owned()));
         app.core.agents[1].busy = true;
         let text = "丸めは **税率ごと** に行う。\n\nテストも足した。";
@@ -46939,20 +47040,21 @@ mod tests {
             let dir = workspace();
             let mut app = ollama_app(dir.path());
             app.core.l = L10n::load(true);
+            app.update_public();
             let mut translations = crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts.iter().map(|_| TRANSLATED.to_owned()).collect(),
                 }),
             ));
             translations.set_auto(auto);
-            app.core.translations = std::cell::RefCell::new(translations);
+            app.core.translations = crate::shared::Shared::new(translations);
             app.core.channels[0].post(Member::User, body.to_owned(), None, vec![]);
             app.select_channel(0);
             let mut harness = frame_harness(app);
             harness.input_mut().time = Some(10.0);
             harness.run_steps(3);
             if !auto {
-                harness.state_mut().core.translations.get_mut().toggle(body);
+                harness.state_mut().core.translations.lock().toggle(body);
             }
             for _ in crate::test_wait::tries() {
                 harness.run_steps(2);
@@ -46990,6 +47092,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         app.core.l = L10n::load(true);
+        app.update_public();
         for (count, cut) in [(6_000, true), (100, false)] {
             let text = format!("頭{}尾", "あ".repeat(count));
             let source = app.core.channels[0].post(Member::User, text.clone(), None, vec![]);
@@ -47336,6 +47439,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mut app = open_store(dir.path(), data.path());
         app.core.l = L10n::load(true);
+        app.update_public();
         let reply = "丸めは **合言葉ごと** に行う。\n\nはい。はい。";
         app.core.agents[0].items = vec![
             ChatItem::User("見て **ここ** を直して".to_owned()),
@@ -47978,8 +48082,9 @@ mod tests {
     /// チャンネルの手元を、`first` 番目から末尾までの窓に縮め、窓より前を要約にします（窓の読み込みの代わり。
     /// 要約は窓の頭までの物）。
     fn shrink_window(channel: &mut Channel, first: usize) {
-        channel.prefix = crate::channel_summary::PrefixCounts::scan(&channel.posts[..first]);
-        let items = channel.posts[first..].to_vec();
+        channel.prefix =
+            crate::channel_summary::PrefixCounts::scan(&channel.posts.items()[..first]);
+        let items = channel.posts.to_vec().split_off(first);
         channel.posts = crate::channel_counts::Posts::window(first, items);
     }
 
@@ -48151,7 +48256,7 @@ mod tests {
     fn shrink_to(channel: &mut Channel, first: usize) {
         let chunk = crate::channel_summary::SUMMARY_CHUNK;
         let start = channel.posts.first();
-        let chunks = channel.posts[..first - start]
+        let chunks = channel.posts.items()[..first - start]
             .chunks(chunk)
             .enumerate()
             .map(|(index, posts)| {
@@ -48285,7 +48390,7 @@ mod tests {
         assert!(app.core.channels[0].archive.peek(&id, "p-504").is_none());
         assert_eq!(app.scroll_to_post.as_deref(), Some("p-504"));
         assert_eq!(counted(&app, &roots), full);
-        assert_eq!(&app.core.channels[0].posts[..], &posts[200..]);
+        assert_eq!(app.core.channels[0].posts.to_vec(), posts[200..]);
         assert_eq!(head(&app), last_shown_before(&posts, 200));
         // 足した投稿は DB から読んだ物なので、書き直さない（書いた版も足したあとの版）。
         assert_eq!(
@@ -48558,10 +48663,7 @@ mod tests {
         let app = harness.state_mut();
         assert_eq!(app.pending_thread_line.as_deref(), Some("p-504"));
         // 返信を描いていないので、下まで読んだことにしない。
-        assert_eq!(
-            app.core.viewing.bottom.thread,
-            Some(("p-504".to_owned(), false))
-        );
+        assert_eq!(app.read_bottom.thread, Some(("p-504".to_owned(), false)));
         app.sync_read_marks();
         assert!(
             app.core.channels[0]
@@ -48962,12 +49064,13 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mut harness = read_shrunk_harness(dir.path(), data.path(), 2000);
         // 窓の中の本文を長くする（一覧が狭くなると折り返して、行の平均の高さが変わる）。
-        harness.state_mut().core.channels[0]
-            .posts
-            .update_each(|post| {
+        harness.state_mut().core.channels[0].posts.update_each(
+            |_| true,
+            |post| {
                 post.text = format!("{} {}", post.text, "折り返す長い本文 ".repeat(12));
                 true
-            });
+            },
+        );
         harness.state_mut().scroll_to_post = Some("p-1802".to_owned());
         harness.run_steps(12);
         let id = harness.state().core.channels[0].id.clone();
@@ -49400,7 +49503,7 @@ mod tests {
                 app.pin,
                 app.scroll_to_post,
                 app.channel_tops.get(&app.core.channels[0].id),
-                app.core.viewing.bottom.top,
+                app.read_bottom.top,
                 app.user_scrolled.contains(&app.core.channels[0].id),
                 repaint_delay(harness),
             )
@@ -49536,7 +49639,7 @@ mod tests {
                 let start = index * crate::channel_summary::SUMMARY_CHUNK;
                 crate::channel_summary::ChunkCounts::scan(
                     start,
-                    &app.core.channels[0].posts
+                    &app.core.channels[0].posts.items()
                         [start..start + crate::channel_summary::SUMMARY_CHUNK],
                 )
             })
@@ -49637,9 +49740,7 @@ mod tests {
             harness.run_steps(1);
             let app = harness.state();
             reached_bottom |= app
-                .core
-                .viewing
-                .bottom
+                .read_bottom
                 .top
                 .as_ref()
                 .is_some_and(|(at, bottom)| *at == id && *bottom);
@@ -49668,7 +49769,7 @@ mod tests {
                 .map(|index| {
                     crate::channel_summary::ChunkCounts::scan(
                         index * chunk,
-                        &app.core.channels[0].posts[index * chunk..(index + 1) * chunk],
+                        &app.core.channels[0].posts.items()[index * chunk..(index + 1) * chunk],
                     )
                 })
                 .collect();
@@ -50225,7 +50326,7 @@ mod tests {
         assert!(app.core.window.widening(&id));
         app.finish_window_jobs();
         assert_eq!(app.core.channels[0].posts.first(), 200);
-        assert_eq!(&app.core.channels[0].posts[..], &posts[200..]);
+        assert_eq!(app.core.channels[0].posts.to_vec(), posts[200..]);
         assert_eq!(counted(&app, &roots), full);
     }
 
@@ -51525,7 +51626,7 @@ mod tests {
         let second = "The second English post, written by an agent.";
         let third = "The third English post, which I will delete.";
         {
-            let translations = app.core.translations.get_mut();
+            let mut translations = app.core.translations.lock();
             translations.set_auto(true);
             translations.preload(
                 [first, second, third].map(|text| (text.to_owned(), format!("訳:{text}"))),
@@ -51533,7 +51634,7 @@ mod tests {
         }
         // 覚えた訳を出しているか。
         let shown = |app: &mut TanacodeApp, text: &str| {
-            let translations = app.core.translations.get_mut();
+            let mut translations = app.core.translations.lock();
             translations.request(text);
             matches!(
                 translations.shown(text),
@@ -51976,13 +52077,7 @@ mod tests {
                 Vec::new(),
                 0.0,
             );
-            app.core.channels[0]
-                .posts
-                .iter()
-                .last()
-                .unwrap()
-                .mentions
-                .clone()
+            app.core.channels[0].posts.last().unwrap().mentions.clone()
         };
         let mut app = start(empty_app(false, dir.path()).core.settings.clone());
         // 何度か変え、途中で前の名前に戻しても、使った名前はどれも自分。
@@ -52015,7 +52110,7 @@ mod tests {
             Vec::new(),
             0.0,
         );
-        let last = app.core.channels[0].posts.iter().last().unwrap();
+        let last = app.core.channels[0].posts.last().unwrap();
         assert!(last.mentions.is_empty());
         // 前の名前のエージェントが今いれば、そのエージェントに届く。
         for name in ["taro", "user"] {
@@ -52095,6 +52190,7 @@ mod tests {
         for is_ja in [true, false] {
             let mut app = ollama_app(dir.path());
             app.core.l = L10n::load(is_ja);
+            app.update_public();
             app.settings_page = Some(SettingsPage::General);
             let notice = app.core.l.t("about_unofficial");
             for company in ["Anthropic", "OpenAI", "Google"] {
@@ -52114,6 +52210,7 @@ mod tests {
         for is_ja in [true, false] {
             let mut app = ollama_app(dir.path());
             app.core.l = L10n::load(is_ja);
+            app.update_public();
             app.settings_page = Some(SettingsPage::General);
             let label = app.core.l.t("about_licenses");
             let mut harness = harness(app);
@@ -53315,7 +53412,7 @@ mod tests {
         let ask = json!({ "kind": "talk_translate", "agent": key, "row": "r", "retry": false });
         assert_eq!(phone_screen(&mut app, ask.clone())["state"], "gone");
         app.core.translations =
-            std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
+            crate::shared::Shared::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts.iter().map(|_| "訳した文".to_owned()).collect(),
                 }),
@@ -53350,7 +53447,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mut app = open_store(dir.path(), data.path());
         app.core.translations =
-            std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
+            crate::shared::Shared::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts.iter().map(|_| "訳した文".to_owned()).collect(),
                 }),
@@ -53391,14 +53488,14 @@ mod tests {
         let text = "This post is written in English.";
         translations.set_auto(true);
         translations.request(text);
-        app.core.translations = std::cell::RefCell::new(translations);
+        app.core.translations = crate::shared::Shared::new(translations);
         for _ in 0..10 {
             hidden_logic(&mut app, false);
         }
-        assert!(app.core.translations.borrow().state(text).is_some());
+        assert!(app.core.translations.lock().state(text).is_some());
         let mut harness = harness(app);
         harness.run_steps(5);
-        let state = harness.state().core.translations.borrow();
+        let state = harness.state().core.translations.lock();
         assert!(state.state(text).is_none());
         drop(release);
     }
@@ -53457,7 +53554,7 @@ mod tests {
         app.scheduled_posts_tick(store::now_secs(), 2.0);
         assert!(app.core.scheduled.posts(None).is_empty());
         assert_eq!(
-            app.core.channels[0].posts.iter().last().unwrap().text,
+            app.core.channels[0].posts.last().unwrap().text,
             "明日の確認"
         );
     }
@@ -53904,7 +54001,7 @@ mod tests {
             false,
             Some(data.path().to_path_buf()),
         );
-        assert_eq!(reopened.core.templates, vec![writer]);
+        assert_eq!(*reopened.core.templates, vec![writer]);
     }
 
     #[test]
@@ -53952,13 +54049,14 @@ mod tests {
         use serde_json::json;
         let dir = workspace();
         let mut app = ollama_app(dir.path());
+        let first = app.core.settings.connections[0].clone();
         app.core.settings.connections.push(ConnectionProfile {
             id: "own".to_owned(),
             name: "社内".to_owned(),
             kind: ProviderKind::Compatible,
             base_url: "https://secret.example/v1".to_owned(),
             claude_dir: "/Users/me/.claude-secret".to_owned(),
-            ..app.core.settings.connections[0].clone()
+            ..first
         });
         app.core.models_by_connection.insert(
             "own".to_owned(),
@@ -55002,6 +55100,7 @@ mod tests {
                 .insert(key.clone(), preparing.clone());
             for (language, other) in [(true, false), (false, true)] {
                 harness.state_mut().core.l = L10n::load(language);
+                harness.state_mut().update_public();
                 harness.run_steps(2);
                 let [shown, gone] = [language, other].map(|ja| preparing.text(&L10n::load(ja)));
                 // 行の様子は読み上げの名前に入らないので、描いた字で確かめる。
@@ -58291,7 +58390,7 @@ mod tests {
         assert_eq!(channel.reply_count(&root), 1);
         // 最後に動きのあったチャンネルを、チャンネルマスターを対象にして開く。
         assert_eq!(app.view(), View::Channel(0));
-        assert_eq!(app.active, master);
+        assert_eq!(app.active_index(), master);
         let mut harness = harness(app);
         harness.run_steps(3);
         harness.get_by_label("ログイン画面を作りたい");
@@ -58342,7 +58441,7 @@ mod tests {
         assert_eq!(history, vec![Message::User("README を読んで".to_owned())]);
         // 別の画面に移ってから、決めた時間がたつまでは持ち、たったら外す。
         app.select_channel(0);
-        let master = app.active;
+        let master = app.active_index();
         // 外す時刻にフレームが来るよう、外すまでの待ちを 1 回だけ頼む（ほかに何も起きなくても外れる。毎分は起きない）。
         // egui は、先に頼まれた待ちより長い頼みでは知らせを呼ばない。ほかのテストの `crate::wake` でこの画面に
         // 0 秒の頼みが入ると見えなくなるので、起こし方を空にし、溜まった頼みを空のフレームで消してから測る（始めの
@@ -58388,7 +58487,7 @@ mod tests {
         let dir = workspace();
         let data = tempfile::tempdir().unwrap();
         let (mut app, index) = reopened_with_member(dir.path(), data.path());
-        app.active = index;
+        app.select(index);
         app.release_conversations(0.0);
         assert_eq!(app.core.agents[index].held, store::Held::Full);
         assert_eq!(shown_entries(&app, index).len(), 2);
@@ -59302,10 +59401,33 @@ mod tests {
     }
 
     #[test]
+    fn 開いている_id_がまだ無くても_ほかの場所を見ていることにしない() {
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        app.create_channel();
+        let first = app.core.channels[0].id.clone();
+        app.view = OpenView::Channel(Some("まだ無いチャンネル".to_owned()));
+        let shown = app.shown_now();
+        let place = shown.screen.expect("開いている ID はそのまま伝える");
+        assert_eq!(place.channel, "まだ無いチャンネル");
+        assert!(!place.shows(&first, None));
+        app.view = OpenView::Agent("まだいないエージェント".to_owned());
+        let shown = app.shown_now();
+        assert_eq!(shown.screen, None);
+        assert_eq!(
+            shown.conversation.as_deref(),
+            Some("まだいないエージェント")
+        );
+        // まだどれも選んでいなければ、一覧の最初の物を出している。
+        app.view = OpenView::Channel(None);
+        assert_eq!(app.shown_now().screen.unwrap().channel, first);
+    }
+
+    #[test]
     fn 会話を上へ戻した間に届いた項目を最新への数に入れ_自分の頼みは数えない() {
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
-        let active = app.active;
+        let active = app.active_index();
         app.select_agent(active);
         for number in 0..30 {
             app.agent_mut()
@@ -59579,6 +59701,7 @@ mod tests {
                 let dir = workspace();
                 let mut app = ollama_app(dir.path());
                 app.core.l = L10n::load(false);
+                app.update_public();
                 app.invite_new_agent(0, None, Some("front".to_owned()));
                 app.core.agents[1].busy = true;
                 let front = Member::Agent(app.core.agents[1].key.clone());
@@ -60312,7 +60435,7 @@ mod tests {
             let master = app.core.agent_index(&app.core.channels[0].master).unwrap();
             let text = format!("@{} 見て", app.core.user_name());
             let unread = |app: &TanacodeApp| app.core.channels[0].counts().summary().mentions;
-            app.core.viewing.bottom.top = Some((id.clone(), true));
+            app.read_bottom.top = Some((id.clone(), true));
             // 見ている間に届いた投稿は、知らせずに既読にする。
             app.agent_post(master, "first", None, text.clone(), Vec::new(), 0.0);
             assert_eq!((app.core.notices.len(), unread(&app)), (0, 1), "{case}");
@@ -62869,6 +62992,14 @@ mod picker;
 #[cfg(test)]
 #[path = "picker_tests.rs"]
 mod picker_tests;
+/// 担当ごとの、`Effect` の反映。
+#[path = "screen_effects/mod.rs"]
+mod screen_effects;
+
+/// 公開した状態を読む形に置き換えた画面のテスト。
+#[cfg(test)]
+#[path = "screen_tests/mod.rs"]
+mod screen_tests;
 
 /// チャンネルとスレッドの下書き（入力欄の場所 `ComposerKey` ごと）。
 #[path = "draft.rs"]

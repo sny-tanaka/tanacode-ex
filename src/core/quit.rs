@@ -7,6 +7,7 @@
 //! 4. ウィンドウが閉じた後に `Core::shutdown`: CLI とバックグラウンドのコマンドの停止
 
 use super::{Core, Effect, Shown};
+use crate::core::InputEffect;
 use crate::{mcp, permission::PermissionDetail, store, tools, update_wait::AfterWait};
 use std::{collections::BTreeMap, path::PathBuf, sync::mpsc, time::Duration};
 
@@ -99,8 +100,12 @@ impl Core {
     /// 閉じる要求と更新の待ちの判定を、次の回に延ばすかを決めます。MCP の接続を待っていた入力欄の文は、この回の後に画面が
     /// 送り直すので、先に判定すると、始まる作業を見落とします。続けては延ばさないので、終了も更新も必ず進みます。
     pub(super) fn put_off_judging(&mut self) {
-        let resends = (self.effects.iter())
-            .any(|effect| matches!(effect, Effect::McpConnected { wait: Some(_), .. }));
+        let resends = (self.effects.iter()).any(|effect| {
+            matches!(
+                effect,
+                Effect::Input(InputEffect::McpConnected { wait: Some(_), .. })
+            )
+        });
         self.quit.put_off = resends && !self.quit.put_off;
     }
 

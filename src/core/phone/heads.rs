@@ -132,7 +132,7 @@ impl Core {
             "todos": kept(self.phone.talk.todos.get(&agent.key).map(|(_, rows)| rows)),
             "tasks": kept(self.phone.talk.tasks.get(&agent.key)),
             "context": (tokens * 100).checked_div(window).unwrap_or(0).min(999),
-            "translates": self.translations.borrow().available(),
+            "translates": self.translations.lock().available(),
         })
     }
 

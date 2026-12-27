@@ -14,9 +14,9 @@
 
 use crate::channel::{Member, PlaceUnread, Post, ReadMarks, Unread, UnreadTally};
 use crate::channel_summary::{Merged, PrefixCounts, Spot};
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::ops::{Deref, Index, IndexMut};
-use std::slice::SliceIndex;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -44,10 +44,13 @@ pub(crate) fn next_rev() -> u64 {
     NEXT_REV.fetch_add(1, Ordering::Relaxed)
 }
 
-/// チャンネルの投稿の並び（作った順）。読むのは `[Post]` と同じに使えます。書き換えると版が進みます。
-/// 複製すると、複製は新しい版（土台の版も）を取ります（元と複製の版が分かれないまま、別々に書き換わらないように）。
+/// チャンネルの投稿の並び（作った順）。読むのは `[Arc<Post>]` と同じに使えます。書き換えると番号（`rev`）が進みます。
+///
+/// 並びも投稿も `Arc` で持つので、複製しても中身は写しません（画面に公開する分。`crate::core::public`）。複製した後に
+/// 変えると、並びと、変えた 1 件だけを写します。番号はアプリ全体で重ならないので、同じ番号なら中身も同じです。
+#[derive(Clone)]
 pub(crate) struct Posts {
-    items: Vec<Post>,
+    items: Arc<Vec<Arc<Post>>>,
     /// 何か変えるたびに進む版。
     rev: u64,
     /// 足したこと以外で変えるたびに進む版（足すだけなら、覚えた物に足した分だけ数え足せる）。
@@ -76,6 +79,7 @@ impl Posts {
     }
 
     /// チャンネルの `first` 番目から末尾までの投稿（窓）を持ちます。
+    #[cfg(test)]
     pub(crate) fn window(first: usize, items: Vec<Post>) -> Self {
         Self {
             first,
@@ -148,7 +152,7 @@ impl Posts {
 
     /// 最後に足します（足しただけなので、覚えた物には足した分だけを数え足す）。
     pub(crate) fn push(&mut self, post: Post) {
-        self.items.push(post);
+        Arc::make_mut(&mut self.items).push(Arc::new(post));
         self.rev = next_rev();
     }
 
@@ -160,7 +164,7 @@ impl Posts {
             "読み込み範囲より前の分だけを追加する"
         );
         self.first -= older.len();
-        self.items.splice(0..0, older);
+        Arc::make_mut(&mut self.items).splice(0..0, older.into_iter().map(Arc::new));
         self.touch();
     }
 
@@ -168,9 +172,10 @@ impl Posts {
     pub(crate) fn drop_front(&mut self, count: usize) -> Vec<Post> {
         let count = count.min(self.items.len());
         self.first += count;
-        let dropped = self.items.drain(..count).collect();
+        let items = Arc::make_mut(&mut self.items);
+        let dropped = items.drain(..count).map(Arc::unwrap_or_clone).collect();
         // 外した分の場所も返す（並びの入れ物が、縮める前の大きさのまま残らないように）。
-        self.items.shrink_to_fit();
+        items.shrink_to_fit();
         self.touch();
         dropped
     }
@@ -179,26 +184,26 @@ impl Posts {
     #[cfg(test)]
     pub(crate) fn last_mut(&mut self) -> Option<&mut Post> {
         self.touch();
-        self.items.last_mut()
+        Arc::make_mut(&mut self.items).last_mut().map(Arc::make_mut)
     }
 
     /// 全部を書き換えられる形で渡します（版はいつも進む）。製品のコードは、変えたときだけ版を進める `update`・
     /// `update_each` を使います（触れただけで版を進めると、覚えた数を数え直し、保存の前の書き直しも起きるため）。
     #[cfg(test)]
-    pub(crate) fn iter_mut(&mut self) -> std::slice::IterMut<'_, Post> {
+    pub(crate) fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut Post> {
         self.touch();
-        self.items.iter_mut()
+        Arc::make_mut(&mut self.items).iter_mut().map(Arc::make_mut)
     }
 
     /// `find` に合う最初の投稿を `change` で直します。`change` は変えたときだけ真を返し、そのときだけ版が進みます
     /// （偽を返すなら投稿を変えないこと）。合う投稿が無ければ `None`。
     pub(crate) fn update(
         &mut self,
-        find: impl FnMut(&Post) -> bool,
+        mut find: impl FnMut(&Post) -> bool,
         change: impl FnOnce(&mut Post) -> bool,
     ) -> Option<bool> {
-        let at = self.items.iter().position(find)?;
-        let changed = change(&mut self.items[at]);
+        let at = self.items.iter().position(|post| find(post))?;
+        let changed = change(self.item_mut(at));
         if changed {
             self.bump();
             self.record(at);
@@ -206,12 +211,19 @@ impl Posts {
         Some(changed)
     }
 
-    /// どの投稿にも `change` を当てます。どれかで真を返した（変えた）ときだけ版が進みます（偽を返すなら投稿を
-    /// 変えないこと）。どれかを変えたら真。
-    pub(crate) fn update_each(&mut self, mut change: impl FnMut(&mut Post) -> bool) -> bool {
+    /// `find` に合うどの投稿にも `change` を当てます（合わない投稿は、公開した分と分け合ったまま写さない）。どれかで真を返した
+    /// （変えた）ときだけ番号が進みます（偽を返すなら投稿を変えないこと）。どれかを変えたら真。
+    pub(crate) fn update_each(
+        &mut self,
+        find: impl Fn(&Post) -> bool,
+        mut change: impl FnMut(&mut Post) -> bool,
+    ) -> bool {
+        let found: Vec<usize> = (0..self.items.len())
+            .filter(|&index| find(&self.items[index]))
+            .collect();
         let mut changed = Vec::new();
-        for (index, post) in self.items.iter_mut().enumerate() {
-            if change(post) {
+        for index in found {
+            if change(self.item_mut(index)) {
                 changed.push(index);
             }
         }
@@ -229,13 +241,32 @@ impl Posts {
     #[cfg(test)]
     pub(crate) fn remove(&mut self, index: usize) -> Post {
         self.touch();
-        self.items.remove(index)
+        Arc::unwrap_or_clone(Arc::make_mut(&mut self.items).remove(index))
     }
 
     #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.touch();
-        self.items.clear();
+        Arc::make_mut(&mut self.items).clear();
+    }
+
+    /// 分け合う形のままの並び。
+    pub(crate) fn items(&self) -> &[Arc<Post>] {
+        &self.items
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_vec(&self) -> Vec<Post> {
+        self.iter().cloned().collect()
+    }
+
+    pub(crate) fn iter(&self) -> Iter<'_> {
+        self.items.iter().map(|post| post)
+    }
+
+    /// 投稿 1 件を書き換えます（公開した分と分かれていなければ、並びとその 1 件だけを写す）。
+    fn item_mut(&mut self, index: usize) -> &mut Post {
+        Arc::make_mut(&mut Arc::make_mut(&mut self.items)[index])
     }
 
     pub(crate) fn rev(&self) -> u64 {
@@ -244,12 +275,6 @@ impl Posts {
 
     pub(crate) fn base(&self) -> u64 {
         self.base
-    }
-}
-
-impl Clone for Posts {
-    fn clone(&self) -> Self {
-        Self::window(self.first, self.items.clone())
     }
 }
 
@@ -263,7 +288,7 @@ impl From<Vec<Post>> for Posts {
     fn from(items: Vec<Post>) -> Self {
         let rev = next_rev();
         Self {
-            items,
+            items: Arc::new(items.into_iter().map(Arc::new).collect()),
             rev,
             base: rev,
             first: 0,
@@ -282,38 +307,43 @@ impl FromIterator<Post> for Posts {
 }
 
 impl Deref for Posts {
-    type Target = [Post];
-    fn deref(&self) -> &[Post] {
+    type Target = [Arc<Post>];
+    fn deref(&self) -> &[Arc<Post>] {
         &self.items
     }
 }
 
-impl<I: SliceIndex<[Post]>> Index<I> for Posts {
-    type Output = I::Output;
-    fn index(&self, index: I) -> &I::Output {
+impl Index<usize> for Posts {
+    type Output = Post;
+    fn index(&self, index: usize) -> &Post {
         &self.items[index]
     }
 }
 
-impl<I: SliceIndex<[Post]>> IndexMut<I> for Posts {
-    fn index_mut(&mut self, index: I) -> &mut I::Output {
+impl IndexMut<usize> for Posts {
+    fn index_mut(&mut self, index: usize) -> &mut Post {
         self.touch();
-        &mut self.items[index]
+        self.item_mut(index)
     }
 }
 
+/// 投稿を順に返します。
+pub(crate) type Iter<'a> =
+    std::iter::Map<std::slice::Iter<'a, Arc<Post>>, fn(&'a Arc<Post>) -> &'a Post>;
+
 impl<'a> IntoIterator for &'a Posts {
     type Item = &'a Post;
-    type IntoIter = std::slice::Iter<'a, Post>;
+    type IntoIter = Iter<'a>;
     fn into_iter(self) -> Self::IntoIter {
-        self.items.iter()
+        self.iter()
     }
 }
 
 /// 中身だけを比べます（版は比べない）。
 impl PartialEq for Posts {
     fn eq(&self, other: &Self) -> bool {
-        self.first == other.first && self.items == other.items
+        self.first == other.first
+            && (Arc::ptr_eq(&self.items, &other.items) || self.items == other.items)
     }
 }
 
@@ -442,7 +472,7 @@ impl PartialEq for ChannelCounts {
 impl ChannelCounts {
     /// 投稿を頭から全部なめて数えます（窓より前は無い）。
     #[cfg(test)]
-    pub(crate) fn scan(posts: &[Post], read: &ReadMarks) -> Self {
+    pub(crate) fn scan(posts: &[impl Borrow<Post>], read: &ReadMarks) -> Self {
         Self::scan_from(
             &PrefixCounts::default(),
             &|_| MarkPlace::Missing,
@@ -457,7 +487,7 @@ impl ChannelCounts {
     pub(crate) fn scan_from(
         prefix: &PrefixCounts,
         mark_at: &MarkAt<'_>,
-        posts: &[Post],
+        posts: &[impl Borrow<Post>],
         read: &ReadMarks,
     ) -> Self {
         #[cfg(test)]
@@ -519,9 +549,9 @@ impl ChannelCounts {
     }
 
     /// 数え終えた所（`len`）から後の投稿を数え足します。
-    fn extend(&mut self, posts: &[Post]) {
+    fn extend(&mut self, posts: &[impl Borrow<Post>]) {
         for (index, post) in posts.iter().enumerate().skip(self.len) {
-            self.add(self.first + index, post);
+            self.add(self.first + index, post.borrow());
         }
         self.len = posts.len();
         self.thread_summary = self.tally.thread_summary();

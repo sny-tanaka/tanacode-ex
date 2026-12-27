@@ -44,7 +44,10 @@ impl Core {
     }
 
     /// エージェント定義を一覧に入れ（同じ ID なら置き換え）、書きます。書けなくても、開いている間は一覧に残します。
-    pub(super) fn save_template(&mut self, template: StoredTemplate) -> Result<(), Failure> {
+    pub(in crate::core) fn save_template(
+        &mut self,
+        template: StoredTemplate,
+    ) -> Result<(), Failure> {
         let mut written = Ok(());
         if let Some(db) = self.db.as_mut()
             && let Err(error) = db.save_template(&template)
@@ -59,7 +62,7 @@ impl Core {
     }
 
     /// エージェント定義を削除します。作成したエージェントはそのまま残ります。
-    pub(super) fn delete_template(&mut self, id: &str) -> Result<(), Failure> {
+    pub(in crate::core) fn delete_template(&mut self, id: &str) -> Result<(), Failure> {
         let mut written = Ok(());
         if let Some(db) = self.db.as_mut()
             && let Err(error) = db.delete_template(id)

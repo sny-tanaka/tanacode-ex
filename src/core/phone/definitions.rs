@@ -11,7 +11,7 @@ use crate::{
     ProviderKind,
     avatar_id::{self, Avatar},
     channel::{self, Member},
-    core::{Command, Core, PersonaImport, agent_settings, template_avatar},
+    core::{Core, PersonaImport, agent_settings, template_avatar},
     provider,
     remote_app::{DefinitionDeed, DefinitionDraft, DefinitionRequest},
     store::{self, StoredTemplate},
@@ -55,7 +55,7 @@ impl Core {
                 if self.template(id).is_none() {
                     json!({ "state": "gone" })
                 } else {
-                    let _ = self.run(Command::DeleteTemplate { id: id.clone() });
+                    let _ = self.delete_template(id);
                     json!({ "state": "done" })
                 }
             }
@@ -309,7 +309,7 @@ impl Core {
             after.created_at = now;
             after.updated_at = now;
         }
-        if self.run(Command::SaveTemplate(Box::new(after))).is_ok() {
+        if self.save_template(after).is_ok() {
             json!({ "state": "saved" })
         } else {
             json!({ "state": "refused", "field": "", "reason": self.l.t("remote_app_def_save_failed") })

@@ -1164,13 +1164,14 @@ fn 設定と接続の操作に失敗しても_鍵と接続先と設定フォル�
     let app = &mut sample.app;
     app.core.avatars_dir = Some(blocked.join("avatars"));
     app.core.stamps_dir = Some(blocked.join("stamps"));
+    let first = app.core.settings.connections[0].clone();
     app.core.settings.connections.push(ConnectionProfile {
         id: "claude".to_owned(),
         name: "Claude".to_owned(),
         kind: ProviderKind::Claude,
         base_url: String::new(),
         claude_dir: hidden.to_string_lossy().into_owned(),
-        ..app.core.settings.connections[0].clone()
+        ..first
     });
     let connection = app.core.settings.connections[0].id.clone();
     let failed = format!("https://{SECRET}.invalid/v1: 401 (sk-{SECRET})");

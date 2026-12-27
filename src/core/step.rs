@@ -30,9 +30,11 @@ impl Core {
         let Screen {
             mut shown,
             focused,
+            bottom,
             open,
             close,
         } = screen;
+        self.viewing.bottom = bottom;
         // 見えなくなったことは、届いた物を通知や既読に反映する前に伝える。戻ったことは `focus_changed` で伝える。
         self.viewing.focused &= focused;
         shown.focus(self.viewing.focused);
@@ -51,7 +53,7 @@ impl Core {
     pub(crate) fn take_in(&mut self, shown: &mut Shown) -> bool {
         let files_changed = self.receive(shown);
         if files_changed {
-            self.post_files.get_mut().refresh();
+            self.post_files.lock().refresh();
         }
         if !self.quit.leaving {
             self.serve_phone(shown);
@@ -123,7 +125,7 @@ impl Core {
         }
         // ほかのアプリで作成・削除したファイルは、ウィンドウに戻ったときに投稿のリンクへ反映する。
         if focused && !self.viewing.focused {
-            self.post_files.get_mut().refresh();
+            self.post_files.lock().refresh();
         }
         shown.focus(focused);
         self.focus_changed(focused, shown.place.as_ref());

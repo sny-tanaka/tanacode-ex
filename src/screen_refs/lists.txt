@@ -1,0 +1,55 @@
+app.rs activity_bar 8
+app.rs agent_state 3 共有
+app.rs agents_column 20 共有
+app.rs apply_list_action 2
+app.rs archive_window 6 共有
+app.rs browser_owners 1
+app.rs browser_tab 31
+app.rs channel_has_draft 1
+app.rs comment_owner 10
+app.rs conversation_order 3 共有
+app.rs current_work 4
+app.rs draft_places 4
+app.rs draft_row 1
+app.rs editor_tab 8
+app.rs explorer_action 2
+app.rs explorer_tab 10
+app.rs find_posts_here 1
+app.rs inbox_row 4
+app.rs inbox_view 4
+app.rs keeps_when_unread_only 4
+app.rs members_with_folder 4
+app.rs next_await 3 共有
+app.rs next_unread 6 共有
+app.rs nudge_channel_folder 1 共有
+app.rs open_draft 1
+app.rs open_shown_step 2
+app.rs pin_channel_folders 6 共有
+app.rs post_search_body 14
+app.rs quick_switch_entries 6
+app.rs quick_switch_window 3 共有
+app.rs reread_archive_list 1 共有
+app.rs review_list 4 共有
+app.rs run_in_terminal 5 共有
+app.rs save_outside_files 1 共有
+app.rs scm_tab 5
+app.rs send_page_errors 1
+app.rs set_status 1
+app.rs shown_activity 3
+app.rs shown_member 3
+app.rs side_panel 1
+app.rs start_pick 3
+app.rs statusbar_row 3
+app.rs terminal_channel 3
+app.rs terminal_places 1
+app.rs terminal_tab_with 7
+app.rs thread_row 5
+app.rs thread_work 3 共有
+app.rs thread_workers 3 共有
+app.rs threads_view 3
+app.rs trashed 1
+app.rs unread_mention_thread 1
+app.rs update_mark 2
+app.rs walkthrough_sync 8 共有
+app.rs workbench_folder 4 共有
+screen_effects/lists.rs show_lists_effect 1 共有

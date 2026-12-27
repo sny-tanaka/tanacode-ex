@@ -33,20 +33,25 @@ impl Core {
     pub(crate) fn sync_mcp_waits(&mut self, shown: &Shown) {
         use crate::mcp_tools::WaitKind;
         for index in 0..self.agents.len() {
-            let agent = &mut self.agents[index];
+            // 毎回全員を見るので、変わる物があるときだけ書き換える。
+            let agent = &self.agents[index];
             // アーカイブしたエージェントは起こさない（アーカイブのときにも消すが、ここでも見る）。
             if agent.archived {
-                agent.mcp_waits = crate::mcp_tools::McpWaits::default();
+                if agent.mcp_waits != crate::mcp_tools::McpWaits::default() {
+                    self.agents[index].mcp_waits = crate::mcp_tools::McpWaits::default();
+                }
                 continue;
             }
             let hub = agent.mcp.clone();
-            agent
-                .login_cards
-                .retain(|server| hub.login_view(server).is_some());
-            for (server, kind) in agent.mcp_waits.pending() {
+            let waiting = |server: &String| hub.login_view(server).is_some();
+            if !agent.login_cards.iter().all(waiting) {
+                self.agents[index].login_cards.retain(waiting);
+            }
+            for (server, kind) in self.agents[index].mcp_waits.pending() {
                 if kind != WaitKind::Login || hub.login_view(&server).is_some() {
                     continue;
                 }
+                let agent = &mut self.agents[index];
                 if hub.take_signed_in(&server) {
                     agent.mcp_waits.done(&server, kind);
                 } else {

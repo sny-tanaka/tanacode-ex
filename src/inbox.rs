@@ -192,7 +192,9 @@ pub(crate) fn collect_all(
         }
         let body = |spot: &crate::channel_summary::Spot| -> Body<'_> {
             match spot.at.checked_sub(first) {
-                Some(index) => channel.posts.get(index).map_or(Body::Gone, Body::Post),
+                Some(index) => {
+                    (channel.posts.get(index)).map_or(Body::Gone, |post| Body::Post(post))
+                }
                 None => match known.get(&spot.id) {
                     Some(Some(post)) => Body::Post(post),
                     Some(None) => Body::Gone,

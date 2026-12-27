@@ -80,16 +80,19 @@ fn close_past_plans(
     notes: &mut HashSet<String>,
 ) -> bool {
     // 閉じたカードがあるときだけ、投稿の並びの番号を進める（起動のたびに全部のチャンネルを書き直さない）。
-    posts.update_each(|post| {
-        let Some(card) = post.card.as_mut() else {
-            return false;
-        };
-        let closed = card.close_past_plan(at, note);
-        if closed {
-            notes.insert(card.agent.clone());
-        }
-        closed
-    })
+    posts.update_each(
+        |post| post.card.is_some(),
+        |post| {
+            let Some(card) = post.card.as_mut() else {
+                return false;
+            };
+            let closed = card.close_past_plan(at, note);
+            if closed {
+                notes.insert(card.agent.clone());
+            }
+            closed
+        },
+    )
 }
 
 impl Core {

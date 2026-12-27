@@ -25,24 +25,6 @@ impl Core {
             .filter(|&index| !self.agents[index].archived)
     }
 
-    /// 投稿した人やメンションの相手の、画面に出す名前。
-    pub(crate) fn member_name(&self, member: &Member) -> String {
-        match member {
-            Member::User => format!("@{}", self.user_name()),
-            Member::Agent(key) => self
-                .agent_index(key)
-                .map(|index| self.agents[index].name.clone())
-                .or_else(|| {
-                    self.archived_agents
-                        .get(key)
-                        .map(|agent| agent.name.clone())
-                })
-                .filter(|name| !name.is_empty())
-                .map(|name| format!("@{name}"))
-                .unwrap_or_else(|| self.l.t("unknown_agent")),
-        }
-    }
-
     /// 自分（人）の名前。
     pub(crate) fn user_name(&self) -> &str {
         &self.settings.user_name

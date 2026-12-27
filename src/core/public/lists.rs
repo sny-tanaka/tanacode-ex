@@ -20,5 +20,7 @@ agent_part! {
             waits_only_for_login: bool = Agent::waits_only_for_login,
             waits_only_for_secret: bool = Agent::waits_only_for_secret,
         }
+        live {
+        }
     }
 }

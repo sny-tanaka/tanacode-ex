@@ -4,6 +4,7 @@ use super::{
     Agent, Asked, CardPost, Core, Effect, PendingElicitation, Shown, first_line, master_note_text,
     permission_summary, permission_title_key, with_master_note,
 };
+use crate::core::ListsEffect;
 use crate::{
     channel::{Member, Post},
     permission::{PermissionAnswer, PermissionDetail, PermissionRequest},
@@ -42,7 +43,7 @@ pub(crate) fn elicitation_id(pending: &PendingElicitation) -> String {
 
 impl Core {
     /// エージェントが内蔵ブラウザで人に頼んでいる操作を、一覧の印に写します。新しく頼まれたら、チャンネルの作業ならスレッドに
-    /// 投稿して知らせます。続けて画面が、選んでいるエージェントの物ならブラウザのタブを出します（`Effect::BrowserAsked`）。
+    /// 投稿して知らせます。続けて画面が、選んでいるエージェントの物ならブラウザのタブを出します（`ListsEffect::BrowserAsked`）。
     pub(crate) fn sync_browser_asks(&mut self, shown: &Shown) {
         for index in 0..self.agents.len() {
             let ask = self.browsers.ask(&self.agents[index].key);
@@ -54,7 +55,8 @@ impl Core {
             self.agents[index].browser_post = None;
             if let Some(ask) = ask {
                 let agent = self.agents[index].key.clone();
-                self.effects.push(Effect::BrowserAsked { agent });
+                self.effects
+                    .push(Effect::Lists(ListsEffect::BrowserAsked { agent }));
                 let body = format!(
                     "{}: {}",
                     self.l.t("browser_ask_notice"),

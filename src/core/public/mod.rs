@@ -8,6 +8,7 @@ mod part;
 
 mod agents;
 mod channels;
+mod input;
 mod lists;
 mod names;
 mod settings;
@@ -16,8 +17,11 @@ mod talk;
 pub(crate) use agents::AgentHead;
 
 use super::{ArchivedAgent, Core};
-use crate::{channel::Channel, l10n::L10n, settings::Settings, thread_name::ThreadNames};
-use std::{collections::HashMap, sync::Arc};
+use crate::{
+    channel::Channel, l10n::L10n, settings::Settings, shared::Shared, thread_name::ThreadNames,
+    translate::Translations,
+};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 public_part! {
     /// どの画面でも使う項目。
@@ -27,6 +31,51 @@ public_part! {
         thread_names: Arc<ThreadNames> = kept(thread_names),
         /// アーカイブした（チャンネルから抜けた）エージェント。
         archived_agents: Arc<HashMap<String, ArchivedAgent>> = kept(archived_agents),
+        /// 既定のモデル（既定の接続は `settings.provider`）。
+        model: String = copied(model),
+        /// アイコンの画像の保存先。
+        avatars_dir: Option<PathBuf> = copied(avatars_dir),
+        /// 自作のスタンプの画像の保存先。
+        stamps_dir: Option<PathBuf> = copied(stamps_dir),
+        /// 投稿に添えた画像とファイルの保存先。
+        post_images_dir: Option<PathBuf> = copied(post_images_dir),
+        /// 会話と投稿の訳文。
+        translations: Shared<Translations> = copied(translations),
+        /// 投稿の本文のパスと、付いたファイルの確認。
+        post_files: Shared<crate::post_files::Store> = copied(post_files),
+        /// 保存したファイルの、画面に出す中身。
+        attached_shown: Shared<HashMap<String, crate::post_file::Shown>> = copied(attached_shown),
+        /// 内蔵ブラウザ。
+        browsers: crate::browser::Browsers = copied(browsers),
+        terminals: crate::terminal::Terminals = copied(terminals),
+        /// バックグラウンドのコマンド。
+        background: crate::background::Background = copied(background),
+        walkthroughs: crate::walkthrough::Walkthroughs = copied(walkthroughs),
+        /// ユーザーのステータス。
+        presence: crate::status::Presence = copied(presence),
+        /// 非同期の実行環境。
+        runtime: RuntimeHandle = with {
+            make: |core: &Core| RuntimeHandle(core.rt.handle().clone()),
+            same: |old: &RuntimeHandle, core: &Core| old.0.id() == core.rt.handle().id()
+        },
+    }
+}
+
+/// 画面が非同期の仕事を始めるためのハンドル。
+#[derive(Clone)]
+pub(crate) struct RuntimeHandle(tokio::runtime::Handle);
+
+impl PartialEq for RuntimeHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.id() == other.0.id()
+    }
+}
+
+impl std::ops::Deref for RuntimeHandle {
+    type Target = tokio::runtime::Handle;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
@@ -39,9 +88,10 @@ pub(crate) struct Public {
     pub l: L10n,
     common: CommonPublic,
     pub lists: lists::ListsPublic,
-    pub channel_views: channels::ChannelsPublic,
+    pub threads: channels::ChannelsPublic,
     pub talk: talk::TalkPublic,
-    pub settings_views: settings::SettingsPublic,
+    pub input: input::InputPublic,
+    pub dialogs: settings::SettingsPublic,
     /// エージェントの見出し。
     pub agents: Arc<Vec<Arc<AgentHead>>>,
     /// 開いている（アーカイブしていない）チャンネル。投稿と、数えた物（`Channel::counts`）も入る。
@@ -63,9 +113,10 @@ impl Public {
             l: core.l.clone(),
             common: CommonPublic::of(core),
             lists: lists::ListsPublic::of(core),
-            channel_views: channels::ChannelsPublic::of(core),
+            threads: channels::ChannelsPublic::of(core),
             talk: talk::TalkPublic::of(core),
-            settings_views: settings::SettingsPublic::of(core),
+            input: input::InputPublic::of(core),
+            dialogs: settings::SettingsPublic::of(core),
             agents: Arc::new(core.agents.iter().map(AgentHead::shared).collect()),
             channels: Arc::new(core.channels.iter().map(shared_channel).collect()),
         }
@@ -123,7 +174,7 @@ impl Core {
                 }
             )*};
         }
-        renew!(common lists channel_views talk settings_views);
+        renew!(common lists threads talk input dialogs);
         if let Some(agents) = renewed(
             &public.agents,
             &self.agents,
@@ -154,9 +205,10 @@ impl Public {
             l,
             common,
             lists,
-            channel_views,
+            threads,
             talk,
-            settings_views,
+            input,
+            dialogs,
             agents,
             channels,
         } = &Self::of(core);
@@ -164,9 +216,10 @@ impl Public {
             .then_some("l")
             .or_else(|| self.common.differs(common))
             .or_else(|| self.lists.differs(lists))
-            .or_else(|| self.channel_views.differs(channel_views))
+            .or_else(|| self.threads.differs(threads))
             .or_else(|| self.talk.differs(talk))
-            .or_else(|| self.settings_views.differs(settings_views))
+            .or_else(|| self.input.differs(input))
+            .or_else(|| self.dialogs.differs(dialogs))
             .or_else(|| (self.agents != *agents).then_some("agents"))
             .or_else(|| (self.channels != *channels).then_some("channels"))
     }

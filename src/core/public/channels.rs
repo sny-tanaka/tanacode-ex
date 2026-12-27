@@ -11,5 +11,7 @@ agent_part! {
         }
         made {
         }
+        live {
+        }
     }
 }

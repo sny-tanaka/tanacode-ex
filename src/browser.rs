@@ -1879,6 +1879,13 @@ pub(crate) struct RememberOffer {
     pub link: String,
 }
 
+/// 中身ではなく、同じ物を指しているかを比べます。
+impl PartialEq for Browsers {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
 impl Browsers {
     /// `data` はアプリのデータのフォルダ。中に専用のプロファイルと、スクリーンショットを置きます。
     pub(crate) fn new(data: Option<PathBuf>) -> Self {

@@ -2093,7 +2093,6 @@
   "event_master_joined": "{name} joined as the channel master",
   "event_joined": "{name} joined",
   "event_left": "{name} left",
-  "event_started": "{name} is working",
   "event_working": "{name} is working",
   "event_stopping": "Stopping {name}",
   "event_queued": "Queued for {name}",

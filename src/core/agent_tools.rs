@@ -1,6 +1,6 @@
 //! エージェントのツールからの頼み（投稿、スタンプ、投稿の変更、読むこと、マスターへの確認）。
 
-use super::{ChatItem, Core, Effect, NewPost, PostChangeError, PostImages, Shown};
+use super::{ChatItem, ChatItems, Core, Effect, NewPost, PostChangeError, PostImages, Shown};
 use crate::core::ChannelsEffect;
 use crate::{
     channel::{self, Channel, Member, Post, PostQuote},
@@ -1253,7 +1253,7 @@ impl Core {
 
     /// 1 対 1 の会話の `at` 番目の依頼の文に、すぐ後ろの行に記録した添付（`ChatItem::AttachedFiles`）の名前の一言を足した
     /// 文。会話の画面はカードで出すので、文だけを出す所（ほかのエージェントに見せるやり取り）で使います。
-    pub(crate) fn asked_text(&self, items: &[ChatItem], at: usize, text: &str) -> String {
+    pub(crate) fn asked_text(&self, items: &ChatItems, at: usize, text: &str) -> String {
         match items.get(at + 1) {
             Some(ChatItem::AttachedFiles(names)) => self.with_files_note(text, names),
             _ => text.to_owned(),

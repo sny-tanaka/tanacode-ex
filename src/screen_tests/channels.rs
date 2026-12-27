@@ -337,6 +337,27 @@ fn スタンプを追加できなければ_打った内容を残し_追加でき
     assert!(app.public.stamps().iter().any(|stamp| stamp.name == "急ぎ"));
 }
 
+#[test]
+fn 停止が届く前に作業が替わっていたら_次の作業は止めない() {
+    let (mut app, _, _dir) = app();
+    let agent = &mut app.core.agents[1];
+    agent.busy = true;
+    agent.run_id = "次の作業".to_owned();
+    let handle = runtime::cancel_pair().0;
+    agent.cancel = Some(handle);
+    let key = agent.key.clone();
+    let stop = |app: &mut TanacodeApp, run: &str| {
+        app.request(Command::Channels(ChannelsCommand::StopWork {
+            agent: key.clone(),
+            run: run.to_owned(),
+        }));
+        let agent = &app.core.agents[1];
+        (agent.stop_pressed, agent.stopping())
+    };
+    assert_eq!(stop(&mut app, "前の作業"), (false, false));
+    assert_eq!(stop(&mut app, "次の作業"), (true, true));
+}
+
 /// 既存のテストが、チャンネルを位置で指して呼ぶための関数。操作はどれも [`ChannelsCommand`] を通し、頼んだ結果を、フレームを
 /// 進めずにその場で反映します。
 mod by_index {

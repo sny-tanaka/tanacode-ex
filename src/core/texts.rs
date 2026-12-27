@@ -1,6 +1,6 @@
 //! エージェントに渡す文。投稿、引用、名前を、今の内容から作ります。
 
-use super::{ChatItem, Core, ToolState};
+use super::{ChatItem, ChatItems, Core, ToolState};
 use crate::{
     channel::{Channel, Member, Post},
     elicitation,
@@ -530,14 +530,14 @@ pub(crate) fn utc_parts(secs: u64) -> (i64, u32, u32, u32, u32) {
 }
 
 /// いちばん新しいメンションのあとの返事の文と、作った画像（画像の生成の行に出した保存先から読む）。
-pub(crate) fn last_reply(items: &[ChatItem]) -> (String, Vec<crate::attachment::Image>) {
+pub(crate) fn last_reply(items: &ChatItems) -> (String, Vec<crate::attachment::Image>) {
     let start = items
         .iter()
         .rposition(|item| matches!(item, ChatItem::Mention { .. }))
         .map_or(0, |at| at + 1);
     let mut texts = Vec::new();
     let mut images = Vec::new();
-    for item in &items[start..] {
+    for item in items.iter().skip(start) {
         match item {
             ChatItem::Assistant { text, .. } if !text.trim().is_empty() => {
                 texts.push(text.trim().to_owned());

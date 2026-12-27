@@ -11,8 +11,8 @@ use crate::core::usage::{
     USAGE_CLOCK_AFTER_SECS, usage_label, usage_level, usage_reset_text, usage_short_label,
 };
 use crate::core::{
-    Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
-    Core, Effect, Failure, Invited, MAX_TITLE_CHARS, MasterSwapBlock, NoticeTarget,
+    Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem,
+    ChatItems, Command, Core, Effect, Failure, Invited, MAX_TITLE_CHARS, MasterSwapBlock, NoticeTarget,
     OpenConversations, QueueEnd, QuitAnswer, RestoreRefusal, SYNC_TICK, ScheduleChange, Screen,
     SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind, ViewedPlace, WaitingSkill,
     WorkflowView, aside_title, background_news_text, body_preview, entry, first_line, head_hidden,
@@ -298,12 +298,12 @@ fn head_context<'a>(
 
 /// `index` の応答より前に、同じ依頼（いちばん近い人の依頼かメンションから）の中で、同じ見出しの応答があるか。
 /// あれば見出し（Claude Code · …）を出し直さない。
-fn reply_head_shown(items: &[ChatItem], index: usize) -> bool {
+fn reply_head_shown(items: &ChatItems, index: usize) -> bool {
     let Some(ChatItem::Assistant { label, .. }) = items.get(index) else {
         return false;
     };
-    items[..index]
-        .iter()
+    items
+        .before(index)
         .rev()
         // 依頼の区切り: 人の依頼・メンション・圧縮の知らせ（圧縮の依頼は知らせの行で始まる）。
         .take_while(|item| {
@@ -320,7 +320,7 @@ fn reply_head_shown(items: &[ChatItem], index: usize) -> bool {
         .any(|item| matches!(item, ChatItem::Assistant { label: before, .. } if before == label))
 }
 
-fn latest_items(items: &[ChatItem]) -> usize {
+fn latest_items(items: &ChatItems) -> usize {
     items
         .iter()
         .filter(|item| !matches!(item, ChatItem::User(_)))
@@ -502,7 +502,7 @@ type PrResult = (PathBuf, crate::pr_link::Lookup);
 
 /// 作業中の段階と、書いている応答のトークンの見積もり（tanacode の Progress）。会話の末尾から決めます。
 /// ツールを動かしている間は段階を出しません（ツールの行が動いているので）。
-fn working_phase(items: &[ChatItem], compacting: bool, l: &L10n) -> Vec<String> {
+fn working_phase(items: &ChatItems, compacting: bool, l: &L10n) -> Vec<String> {
     if compacting {
         return vec![l.t("working_compacting")];
     }
@@ -3249,7 +3249,7 @@ impl TanacodeApp {
         };
         let work = self.thread_work(index, root);
         if !work.is_empty() {
-            // 順番待ちの理由（`queue_note`）と、続けて始まる依頼（`next_waits`）が見る。
+            // 順番待ちの理由と、続けて始まる依頼の有無は、予約の控えも見る。
             self.refresh_schedule_cache();
         }
         let pass = ui.ctx().cumulative_pass_nr();
@@ -3275,10 +3275,10 @@ impl TanacodeApp {
             // 停止のボタンが縦に接しないよう、行の間を空ける。
             ui.spacing_mut().item_spacing.y = tokens::SP_4;
             for row in work {
-                let Some(at) = self.core.agent_index(&row.agent) else {
+                let Some(agent) = public.agent(&row.agent) else {
                     continue;
                 };
-                let agent = &self.core.agents[at];
+                let queue = public.queue(&row.agent);
                 let name = format!("@{}", agent.name);
                 match &row.state {
                     ThreadWorkState::Working {
@@ -3292,7 +3292,7 @@ impl TanacodeApp {
                                 conversation::ChannelEvent::Stopping { name: &name },
                                 "thread_stop_now_tip",
                             )
-                        } else if !self.core.next_waits(at) {
+                        } else if !queue.is_some_and(|queue| queue.next_waits) {
                             (
                                 conversation::ChannelEvent::Working { name: &name },
                                 "thread_stop",
@@ -3309,7 +3309,7 @@ impl TanacodeApp {
                         event.indent = false;
                         let tip = l.t(tip).replace("{name}", &name);
                         // 止まるのを待っている間の停止は、立ち上げたままの CLI を止めるときだけ効く。
-                        if *stopping && !self.core.supports_live(at) {
+                        if *stopping && !queue.is_some_and(|queue| queue.stops_now) {
                             conversation::event_row(ui, &event);
                             continue;
                         }
@@ -3328,11 +3328,11 @@ impl TanacodeApp {
                             })
                             .inner;
                         if pressed && now - since >= CLICK_SHIELD_SECS {
-                            stop = Some(at);
+                            stop = Some((row.agent.clone(), run.clone()));
                         }
                     }
                     ThreadWorkState::Queued => {
-                        let note = self.core.queue_note(at, root).map(|key| l.t(key));
+                        let note = queue.and_then(|queue| queue.note(root)).map(|key| l.t(key));
                         let mut event =
                             conversation::ChannelEvent::Queued { name: &name }.row(l, note);
                         event.indent = false;
@@ -3343,10 +3343,8 @@ impl TanacodeApp {
         });
         // 停止のボタンにトーストを重ねない。
         crate::toast::keep_out(ui.ctx(), rows.response.rect);
-        if let Some(at) = stop {
-            self.core.agents[at].stop_pressed = true;
-            self.cancel_agent(at);
-            ui.ctx().request_repaint();
+        if let Some((agent, run)) = stop {
+            self.request(Command::Channels(ChannelsCommand::StopWork { agent, run }));
         }
     }
 
@@ -6241,7 +6239,7 @@ impl TanacodeApp {
         let store = self.core.workflows.clone();
         let agent = self.agent_mut();
         let mut wanted = Vec::new();
-        for item in &agent.items {
+        for item in agent.items.iter() {
             let ChatItem::Tools(rows) = item else {
                 continue;
             };
@@ -19845,8 +19843,8 @@ impl Agent {
         let mut pinned = None;
         let mut rows_settled = true;
         let quote_rows = entry_quote::Rows {
-            items: items.as_slice(),
-            marks: &*item_marks,
+            items,
+            marks: item_marks,
             times: item_times.as_slice(),
         };
         let output = latest
@@ -25592,7 +25590,7 @@ mod tests {
         }
         app.handle_events(0.0);
         assert!(matches!(
-            &app.agent().items[..],
+            &app.agent().items.refs()[..],
             [
                 ChatItem::Thinking(thinking),
                 ChatItem::Assistant { text, .. },
@@ -25665,7 +25663,7 @@ mod tests {
         }
         app.handle_events(0.0);
         assert!(matches!(
-            &app.agent().items[..],
+            &app.agent().items.refs()[..],
             [ChatItem::Aside(_), ChatItem::Thinking(_)]
         ));
     }
@@ -25694,7 +25692,7 @@ mod tests {
         let items = &mut app.agent_mut().items;
         // ツールは hooks の結果より上の前のまとまりに足さず、起きた順に分けて並べる。
         assert!(matches!(
-            &items[..],
+            &items.refs()[..],
             [
                 ChatItem::User(_),
                 ChatItem::Assistant { .. },
@@ -30615,8 +30613,8 @@ mod tests {
         let items = app.agent().items.len();
         app.handle_events(0.0);
         let woken = |app: &TanacodeApp| {
-            app.agent().items[items..]
-                .iter()
+            let rows = app.agent().items.iter().skip(items);
+            rows
                 .filter(|item| matches!(item, ChatItem::Notice { text, .. } if text.contains("Asking the agent to continue")))
                 .count()
         };
@@ -30874,18 +30872,17 @@ mod tests {
         hub.finish_login("remote", ticket.attempt, Ok(()));
         harness.run_steps(3);
         let notices = |harness: &Harness<'_, TanacodeApp>| {
-            harness.state().agent().items[items..]
-                .iter()
-                .filter(|item| {
-                    matches!(
-                        item,
-                        ChatItem::Notice {
-                            kind: NoticeKind::Info,
-                            ..
-                        }
-                    )
-                })
-                .count()
+            let rows = harness.state().agent().items.iter().skip(items);
+            rows.filter(|item| {
+                matches!(
+                    item,
+                    ChatItem::Notice {
+                        kind: NoticeKind::Info,
+                        ..
+                    }
+                )
+            })
+            .count()
         };
         harness.state_mut().handle_events(0.0);
         harness.run_steps(3);
@@ -37502,7 +37499,8 @@ mod tests {
                 label: "Example".to_owned(),
                 text: texts[2].to_owned(),
             },
-        ];
+        ]
+        .into();
         app.select_agent(coder);
         let mut harness = harness(app);
         for text in texts {
@@ -37558,7 +37556,8 @@ mod tests {
         app.core.agents[index].items = vec![ChatItem::Assistant {
             label: "Example".to_owned(),
             text: text.to_owned(),
-        }];
+        }]
+        .into();
         app.core.channels[0].post(
             Member::Agent(coder),
             text.to_owned(),
@@ -41154,7 +41153,7 @@ mod tests {
         app.agent_mut().workspace = workspace;
         app.send(0.0);
         let items = &app.agent().items;
-        let [.., ChatItem::User(shown), ChatItem::AttachedFiles(names)] = items.as_slice() else {
+        let [.., ChatItem::User(shown), ChatItem::AttachedFiles(names)] = items.refs()[..] else {
             panic!("依頼とカードが会話にありません: {}", app.last_error);
         };
         // 名前はカードで出すので、会話の文には入れない
@@ -41977,7 +41976,7 @@ mod tests {
             SendOutcome::Started
         );
         let items = &app.agent().items;
-        let [.., ChatItem::User(shown), ChatItem::AttachedFiles(names)] = items.as_slice() else {
+        let [.., ChatItem::User(shown), ChatItem::AttachedFiles(names)] = items.refs()[..] else {
             panic!("依頼とカードが会話にありません");
         };
         let (count, names) = (items.len(), names.clone());
@@ -42008,7 +42007,8 @@ mod tests {
         app.agent_mut().items = vec![
             ChatItem::User(String::new()),
             ChatItem::AttachedFiles(names.clone()),
-        ];
+        ]
+        .into();
         let conversation = app
             .core
             .remote_conversation(app.agent(), &mut HashMap::new());
@@ -43989,7 +43989,8 @@ mod tests {
             reply("前半の返事です。"),
             ChatItem::Tools(Vec::new()),
             reply("後半の返事です。@front と `src/a.rs` も見ました。"),
-        ];
+        ]
+        .into();
         app.core.agents[0].stamp_items();
         app.select_agent(0);
         app
@@ -44080,7 +44081,7 @@ mod tests {
                 .items
                 .insert(4 + number, ChatItem::User(format!("間の依頼 {number}")));
         }
-        app.core.agents[0].item_marks = std::mem::take(&mut app.core.agents[0].item_marks)
+        *app.core.agents[0].item_marks = std::mem::take(&mut *app.core.agents[0].item_marks)
             .into_iter()
             .map(|(at, mark)| (if at >= 4 { at + 60 } else { at }, mark))
             .collect();
@@ -44824,7 +44825,8 @@ mod tests {
                 app.core.agents[0].items = vec![ChatItem::Assistant {
                     label: "モデル".to_owned(),
                     text: table.to_owned(),
-                }];
+                }]
+                .into();
                 app.core.agents[0].stamp_items();
             } else {
                 app.select_channel(0);
@@ -44905,7 +44907,8 @@ mod tests {
                 app.core.agents[0].items = vec![ChatItem::Assistant {
                     label: "モデル".to_owned(),
                     text: table.to_owned(),
-                }];
+                }]
+                .into();
                 app.core.agents[0].stamp_items();
             } else {
                 app.select_channel(0);
@@ -45478,7 +45481,8 @@ mod tests {
                 text: long.clone(),
             },
             ChatItem::User("まだ引用していない".to_owned()),
-        ];
+        ]
+        .into();
         app.select_agent(0);
         app.save_agent(0);
         let key = app.core.agents[0].key.clone();
@@ -45521,7 +45525,10 @@ mod tests {
         app.core.l = L10n::load(true);
         app.update_public();
         assert!(app.read_conversation(0));
-        let kept: Vec<_> = app.core.agents[0].item_marks.clone().into_iter().collect();
+        let kept: Vec<_> = (*app.core.agents[0].item_marks)
+            .clone()
+            .into_iter()
+            .collect();
         let mark = store::EntryMark {
             id: Some(first.clone()),
             ..Default::default()
@@ -47138,7 +47145,8 @@ mod tests {
         app.core.agents[0].items = vec![ChatItem::Assistant {
             label: "モデル".to_owned(),
             text: long.clone(),
-        }];
+        }]
+        .into();
         app.core.agents[0].stamp_items();
         let key = app.core.agents[0].key.clone();
         phone_opens(&app, &key);
@@ -47182,7 +47190,8 @@ mod tests {
                 label: "モデル".to_owned(),
                 text: reply.to_owned(),
             },
-        ];
+        ]
+        .into();
         app.core.agents[0].stamp_items();
         app.select_agent(0);
         let key = app.core.agents[0].key.clone();
@@ -47478,11 +47487,14 @@ mod tests {
         assert_eq!(conversation::clock_text(5.4), "0:05");
         assert_eq!(conversation::clock_text(65.0), "1:05");
         assert_eq!(conversation::clock_text(3720.0), "1:02:00");
-        assert_eq!(working_phase(&[], false, &l), vec!["応答を待っています"]);
-        let writing = [ChatItem::Assistant {
+        assert_eq!(
+            working_phase(&ChatItems::new(), false, &l),
+            vec!["応答を待っています"]
+        );
+        let writing = ChatItems::from(vec![ChatItem::Assistant {
             label: String::new(),
             text: "abcdefgh".to_owned(),
-        }];
+        }]);
         assert_eq!(
             working_phase(&writing, false, &l),
             vec!["応答を作成しています", "約 2 トークン"]
@@ -47491,7 +47503,7 @@ mod tests {
             working_phase(&writing, true, &l),
             vec!["会話を圧縮しています"]
         );
-        let tools = [ChatItem::Tools(vec![ToolRow {
+        let tools = ChatItems::from(vec![ChatItem::Tools(vec![ToolRow {
             id: "1".to_owned(),
             name: "run_command".to_owned(),
             kind: ToolKind::Execute,
@@ -47504,7 +47516,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             judged: Vec::new(),
-        }])];
+        }])]);
         assert!(working_phase(&tools, false, &l).is_empty());
     }
 
@@ -62171,7 +62183,7 @@ mod tests {
             &l,
         );
         assert!(matches!(
-            app.core.agents[index].items.as_slice(),
+            app.core.agents[index].items.refs()[..],
             [ChatItem::SentFiles(_)]
         ));
         // エージェントの会話を見る

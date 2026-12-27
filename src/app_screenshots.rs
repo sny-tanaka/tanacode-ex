@@ -1587,7 +1587,8 @@ fn screenshots_table_links() {
             app.core.agents[coder].items = vec![ChatItem::Assistant {
                 label: "Claude Code".to_owned(),
                 text: text.to_owned(),
-            }];
+            }]
+            .into();
             app.core.agents[coder].stamp_items();
         } else {
             let author = Member::Agent(app.core.agents[coder].key.clone());
@@ -1635,7 +1636,8 @@ fn screenshots_table_border() {
             app.core.agents[coder].items = vec![ChatItem::Assistant {
                 label: "Claude Code".to_owned(),
                 text: text.clone(),
-            }];
+            }]
+            .into();
             app.core.agents[coder].stamp_items();
         } else {
             let author = Member::Agent(app.core.agents[coder].key.clone());
@@ -1783,7 +1785,7 @@ fn direct_quote_scene(app: &mut TanacodeApp, queued: bool) -> usize {
         label,
         text: "進めます。`src/tax.test.ts` に端数のテストを足しました。".to_owned(),
     });
-    agent.item_times = vec![t - 60; agent.items.len()];
+    *agent.item_times = vec![t - 60; agent.items.len()];
     let id = "e-source".to_owned();
     agent.item_marks.entry(source).or_default().id = Some(id.clone());
     agent.item_marks.entry(source + 1).or_default().quote = Some(id.clone());
@@ -5514,8 +5516,9 @@ fn tasks_conversation(app: &mut TanacodeApp) {
     }
     app.handle_events(0.0);
     // 経過時間が出るよう、始めた時刻を前にずらす。
-    for item in &mut app.core.agents[coder].items {
-        if let ChatItem::Tools(rows) = item {
+    let agent = &mut app.core.agents[coder];
+    for at in 0..agent.items.len() {
+        if let ChatItem::Tools(rows) = &mut agent.items[at] {
             for row in rows
                 .iter_mut()
                 .filter(|row| row.state == ToolState::Running)

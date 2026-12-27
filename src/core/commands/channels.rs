@@ -56,6 +56,11 @@ pub(crate) enum ChannelsCommand {
         post: String,
         agent: String,
     },
+    /// スレッドの依頼で始めた作業を停止する。`run` は、押したときの作業の番号。
+    StopWork {
+        agent: String,
+        run: String,
+    },
     /// 投稿を「後で見る」に入れる（外すのは `ListsCommand::RemoveSaved`）。
     SavePost {
         channel: String,
@@ -196,6 +201,7 @@ impl Core {
                     self.ask_again(index, &post, &agent, shown);
                 }
             }
+            ChannelsCommand::StopWork { agent, run } => self.stop_work(&agent, &run),
             ChannelsCommand::SavePost { channel, post } => self.save_post(&channel, &post),
             ChannelsCommand::RemindPost { channel, post, at } => {
                 self.remind_post(&channel, &post, at);
@@ -431,6 +437,18 @@ impl Core {
             },
             None,
         );
+    }
+
+    /// 作業を停止します。押してから届くまでに作業が終わっていれば、次に始まった作業を止めないよう、何もしません。
+    fn stop_work(&mut self, agent: &str, run: &str) {
+        let Some(index) = self.agent_index(agent) else {
+            return;
+        };
+        if !self.agents[index].busy || self.agents[index].run_id != run {
+            return;
+        }
+        self.agents[index].stop_pressed = true;
+        self.cancel_agent(index);
     }
 
     fn save_edit(&mut self, channel: &str, post: &str, text: String) {

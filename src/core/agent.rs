@@ -560,7 +560,10 @@ pub(crate) struct Agent {
 }
 
 /// 人への右下の知らせ（メンション・確認待ち・リマインダー・予約の遅れ）。押すと、その場所へ移ります。
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MentionNotice {
+    /// この起動の中で重ならない番号。画面は、位置ではなくこの番号で指す。
+    pub(crate) id: u64,
     pub(crate) kind: crate::notice::NotificationKind,
     pub(crate) channel: String,
     /// スレッドの返信なら、その根の投稿の ID。

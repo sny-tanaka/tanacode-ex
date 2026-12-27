@@ -76,6 +76,8 @@ pub(crate) struct Screen {
     /// 投稿の一覧が、前の描画で一番下まで表示されていたか。
     pub bottom: ReadBottom,
     pub open: OpenConversations,
+    /// 投稿の範囲を縮めても残す物。
+    pub ranges: super::ShownRanges,
     /// ウィンドウを閉じる要求が届いていれば、エディタで保存していないファイル。
     pub close: Option<super::quit::Unsaved>,
 }
@@ -84,9 +86,9 @@ pub(crate) struct Screen {
 /// ウィンドウが前面にあるかは条件にしません。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OpenConversations {
-    /// 出している会話。メモリに無ければ読む。
+    /// 出している会話（書き出すダイアログの会話も入る）。メモリに無ければ読む。
     pub shown: Vec<String>,
-    /// 出してはいないが使っている会話（書き出すダイアログ）。スマホが開いている会話は、コアが加える。
+    /// 出してはいないが使っている会話。スマホが開いている会話を、コアが加える。
     pub used: HashSet<String>,
 }
 

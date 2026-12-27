@@ -11,10 +11,10 @@ use super::composer::ComposerKey;
 use super::*;
 use crate::attachment::Image;
 use crate::channel::Attached;
+pub(super) use crate::core::Attachment;
 use crate::core::QUEUE_HEAD;
 use crate::core::SKILL_HEAD;
 use crate::core::card_line;
-pub(super) use crate::core::{Attachment, Placed};
 pub(super) use crate::post_file::Shown;
 use crate::post_file::{self, Copying, State};
 
@@ -203,11 +203,6 @@ impl TanacodeApp {
 }
 
 impl TanacodeApp {
-    /// `Core::place_attachments`。失敗はその場で知らせる。
-    pub(super) fn place_attachments(&mut self, head: &str, items: &[Attachment]) -> Option<Placed> {
-        self.on_core(|core| core.place_attachments(head, items))
-    }
-
     /// ファイルを、入力欄（`key`）の次の依頼・投稿に添えます。フォルダはパスを文に入れます。読めないものは理由を
     /// 知らせます。大きなファイルは裏で写すので、画面を待たせません。
     pub(super) fn attach_files(&mut self, key: ComposerKey, paths: &[PathBuf]) {
@@ -443,6 +438,7 @@ impl TanacodeApp {
     /// 取り消した予約・受け箱の依頼の添付を、入力欄（`key`）の添付の後ろに戻します。画像の写しは消し、ファイルは送る前の
     /// 名前に戻します。戻せなかった物（消えた・読めない）は、名前を知らせます。`image_names` は、写した画像の元の名前
     /// （`names` のうち画像の並び。控えていなければ空で、置き場の名前のまま戻す）。
+    #[cfg(test)]
     pub(super) fn restore_attachments(
         &mut self,
         key: ComposerKey,
@@ -517,7 +513,7 @@ impl TanacodeApp {
     /// 種類は押したときに調べ直します。
     fn open_linked(&mut self, path: &Path) {
         if !self.openable_or_warn(path) {
-            self.core.post_files.lock().refresh();
+            self.public.post_files.lock().refresh();
             return;
         }
         // リンクの名前でなく、開かれるファイルそのもので決める。
@@ -534,19 +530,18 @@ impl TanacodeApp {
     /// 添えたファイルを押したとき。アプリのエディタ・PDF のタブで見られる物は開き、ほかは Finder で見せます
     /// （ほかのアプリで開いたり、動かしたりはしない）。消えていれば知らせます。
     pub(super) fn attached_click(&mut self, stored: &str, click: FileClick) {
-        let Some(path) = self
-            .core
-            .attached_path(&Attached::Stored(stored.to_owned()))
-        else {
+        let public = self.snapshot();
+        let item = Attached::Stored(stored.to_owned());
+        let Some(path) = public.attached_path(&item) else {
             return;
         };
         if !self.openable_or_warn(&path) {
             // 覚えた中身も捨てて、カードを「見つかりません」にする。
-            self.core.attached_shown.lock().remove(stored);
+            public.attached_shown.lock().remove(stored);
             return;
         }
         match click {
-            FileClick::Open if opens_in_app(self.core.attached(stored).info) => {
+            FileClick::Open if opens_in_app(public.attached(&item).info) => {
                 self.open_file_link(&path, None);
             }
             FileClick::Open => {

@@ -60,7 +60,7 @@ fn shown(app: &TanacodeApp) -> Vec<&str> {
 fn 届くまで順番待ちに残って保存され_届いたら会話に出て_投稿も通知も増えない() {
     let (mut app, [first, second], _dir) = app();
     work(&mut app, &first);
-    app.core.viewing.focused = false;
+    app.set_focused(false);
     let elsewhere = reply(&mut app, &second, "@a 別の件");
     let post = reply(&mut app, &first, "@a 端数は切り捨てて");
     let delivery = typed("テストも足して");
@@ -160,7 +160,7 @@ fn 返信に添えたスレッドの投稿のファイルは_パスをモデル�
 fn 届かなかった依頼は元の位置に戻り_断った接続では作業の後に回す() {
     let (mut app, [first, second], _dir) = app();
     work(&mut app, &first);
-    app.core.viewing.focused = false;
+    app.set_focused(false);
     app.toasts = Toasts::default();
     reply(&mut app, &second, "@a 別の件");
     reply(&mut app, &first, "@a 追加");
@@ -372,7 +372,7 @@ fn noise(app: &TanacodeApp) -> (usize, usize, usize, usize, usize) {
 fn 届いたか分からない依頼は_人がもう一度送るまで始めず_送れば1回だけ始まる() {
     let (mut app, [first, _], _dir) = app();
     work(&mut app, &first);
-    app.core.viewing.focused = false;
+    app.set_focused(false);
     app.core.agents[1].steer_on = Some(running(ProviderKind::Claude));
     let delivery = typed("追加");
     let id = delivery.typed().unwrap().id.clone();
@@ -482,7 +482,7 @@ fn 届いたか分からない依頼の取り消しを添付の数で断って�
 fn 届いたか分からない返信は_投稿の下に出し_もう一度依頼できる() {
     let (mut app, [first, _], _dir) = app();
     work(&mut app, &first);
-    app.core.viewing.focused = false;
+    app.set_focused(false);
     app.core.agents[1].steer_on = Some(running(ProviderKind::Claude));
     let post = reply(&mut app, &first, "@a 追加");
     assert!(next(&mut app).is_some());

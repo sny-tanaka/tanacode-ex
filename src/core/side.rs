@@ -9,11 +9,7 @@ use super::{
     thread::{CoreThread, LastSave, Stopped, Update},
 };
 use crate::wake::Repaint;
-use std::{
-    ops::{Deref, DerefMut},
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 pub(crate) enum CoreSide {
     /// 画面と同じスレッドで動く。
@@ -95,14 +91,6 @@ impl CoreSide {
         }
     }
 
-    /// 画面が描き直しを頼む、次に進めるまでの時間。スレッドで動くときは、コアが自分で待つ。
-    pub(crate) fn take_wait(&mut self) -> Option<Duration> {
-        match self {
-            Self::Here(core) => core.take_wait(),
-            Self::Thread(_) | Self::Gone => None,
-        }
-    }
-
     /// 閉じる要求の答えを待っているか。
     pub(crate) fn closing(&self) -> bool {
         self.thread().is_some_and(CoreThread::closing)
@@ -119,6 +107,12 @@ impl CoreSide {
         if let Self::Thread(thread) = self {
             thread.wait_more();
         }
+    }
+
+    /// 画面に頼んだことが、受け取られずに残っているか。
+    #[cfg(test)]
+    pub(crate) fn has_effects(&self) -> bool {
+        self.thread().is_some_and(CoreThread::has_effects)
     }
 
     /// 閉じる要求の答えを、`waited` だけ長く待ったことにします。
@@ -147,8 +141,9 @@ impl CoreSide {
     }
 }
 
-/// 起動の処理と、画面と同じスレッドで動かすテストが、コアを直接使うため。
-impl Deref for CoreSide {
+/// テストは、用意と確認のためにコアを直接使う。製品では使えず、画面が直接読み書きするとコンパイルが通らない。
+#[cfg(test)]
+impl std::ops::Deref for CoreSide {
     type Target = Core;
 
     fn deref(&self) -> &Core {
@@ -159,7 +154,8 @@ impl Deref for CoreSide {
     }
 }
 
-impl DerefMut for CoreSide {
+#[cfg(test)]
+impl std::ops::DerefMut for CoreSide {
     fn deref_mut(&mut self) -> &mut Core {
         match self {
             Self::Here(core) => core,

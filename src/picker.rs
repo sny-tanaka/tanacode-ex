@@ -298,8 +298,6 @@ impl TanacodeApp {
             && !paths.is_empty()
         {
             self.apply_picked(purpose, paths);
-            // 同じフレームの続き（`follow_workspace` など）が、選んだフォルダを公開した状態から読む。
-            self.update_public();
         }
     }
 

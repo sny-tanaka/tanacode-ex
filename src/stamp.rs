@@ -107,6 +107,13 @@ impl NameError {
     }
 }
 
+/// 選べるスタンプ（同梱が先）。`Core::stamps` と `Public::stamps` の中身。`removing` は、削除を待っている自作のスタンプの名前。
+pub(crate) fn selectable(custom: &[Stamp], removing: &[String]) -> Vec<Stamp> {
+    let mut stamps = all(custom);
+    stamps.retain(|stamp| !removing.contains(&stamp.name));
+    stamps
+}
+
 /// 同梱と自作を合わせたスタンプの一覧（同梱が先）。
 pub(crate) fn all(custom: &[Stamp]) -> Vec<Stamp> {
     BUILTIN

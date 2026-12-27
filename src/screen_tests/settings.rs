@@ -850,6 +850,7 @@ fn エージェントの作業フォルダとツールの変更は_頼んだエ�
     let (extra, other) = (dir.path().join("extra"), dir.path().join("other"));
     app.core.agents[0].added_folders = vec![other.clone()];
     app.core.agents[1].added_folders = vec![extra.clone(), other.clone()];
+    app.update_public();
     let folder = dir.path().join("moved");
     let builtins = provider::Builtins::from_off(&["web_search".to_owned()]);
     let before = app.core.agents[0].workspace.clone();

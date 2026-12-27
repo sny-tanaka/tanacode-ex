@@ -69,6 +69,7 @@ fn 終了が決まったら_閉じるまで入力を受けず_離したことだ
 #[test]
 fn 終了が決まった後の操作は_下書きの保存のほかは行わない() {
     let (mut app, _, _dir) = app();
+    app.update_public();
     let agent = app.core.agents[1].key.clone();
     let rename = |name: &str| {
         Command::Talk(TalkCommand::Rename {
@@ -82,6 +83,7 @@ fn 終了が決まった後の操作は_下書きの保存のほかは行わな�
         app.core.request_quit(0.0, &Default::default()),
         QuitAnswer::Ready
     );
+    app.update_public();
     app.request(rename("after"));
     assert_eq!(app.core.agents[1].name, "before");
 }
@@ -168,6 +170,16 @@ impl Window {
         assert!(!commands.contains(&ViewportCommand::Close));
     }
 
+    /// 閉じる要求を送り、実際に閉じる所まで進める。同じフレームに答えが届けば、その要求でそのまま閉じる。
+    fn close_through(&mut self) {
+        if self
+            .frame(true, Vec::new())
+            .contains(&ViewportCommand::CancelClose)
+        {
+            self.until_close();
+        }
+    }
+
     /// `label` のボタンを押し、押した間の指示を返す。
     fn press(&mut self, label: &str) -> Vec<ViewportCommand> {
         self.frame(false, Vec::new());
@@ -222,9 +234,11 @@ impl Window {
 fn スレッドで動くコアが答えてから閉じ_間の入力を受けず_下書きを残す() {
     let mut window = Window::open(|_| {});
     window.write("書きかけ");
-    window.close();
-    window.frame(true, typed().events);
-    window.until_close();
+    let held = |commands: Vec<ViewportCommand>| commands.contains(&ViewportCommand::CancelClose);
+    // 同じフレームに答えが届けば、その要求でそのまま閉じる。
+    if held(window.frame(true, Vec::new())) && held(window.frame(true, typed().events)) {
+        window.until_close();
+    }
     assert!(window.app().public.leaving);
     // 答えの後から実際に閉じるまで。
     let mut input = typed();
@@ -250,8 +264,7 @@ fn 作業中なら入力を戻して確認を出し_止めて閉じると保存�
     assert_eq!(input.events, typed().events);
     let label = window.app().public.l.t("quit_busy_confirm");
     assert!(window.press(&label).contains(&ViewportCommand::Close));
-    window.close();
-    window.until_close();
+    window.close_through();
     assert_eq!(window.drafts(), ["書きかけ"]);
 }
 
@@ -277,8 +290,7 @@ fn 片付けを待つ間は入力でき_終わるとコアが閉じるよう頼�
     crate::wake::wake_core();
     window.until_close();
     // 頼まれた閉じる要求が届く。
-    window.close();
-    window.until_close();
+    window.close_through();
     assert_eq!(window.drafts(), ["待つ間に書いた文"]);
 }
 
@@ -302,8 +314,7 @@ fn アップデートの区切りを待った後に_コアの頼みで閉じ_起
     window.until("待ち合わせ", |app, _| app.public.update_wait.is_some());
     events.unwrap().send(UiEvent::Finished).unwrap();
     window.until_close();
-    window.close();
-    window.until_close();
+    window.close_through();
     window.frame(true, Vec::new());
     assert_eq!(RELAUNCHED.load(Ordering::SeqCst), 1);
     assert_eq!(window.drafts(), ["書きかけ"]);
@@ -323,7 +334,10 @@ fn stuck() -> Window {
     window.close();
     window.frame(false, Vec::new());
     window.app().core.pretend_waited(crate::core::CLOSE_WAIT);
-    window.frame(false, Vec::new());
+    // ダイアログは、出し始めのフレームではまだ見えない。
+    for _ in 0..3 {
+        window.frame(false, Vec::new());
+    }
     window
 }
 
@@ -339,6 +353,9 @@ fn コアが答えなければ_待つか終了するかを選べ_下書きを残
     assert!(window.harness.query_by_label(&title).is_none());
     assert!(window.app().core.closing());
     window.app().core.pretend_waited(crate::core::CLOSE_WAIT);
+    for _ in 0..3 {
+        window.frame(false, Vec::new());
+    }
     let commands = window.press(&l.t("core_quit"));
     assert!(commands.contains(&ViewportCommand::Close));
     // 閉じる要求は、もう止めない。
@@ -349,22 +366,20 @@ fn コアが答えなければ_待つか終了するかを選べ_下書きを残
 
 #[test]
 fn コアが_panic_したら_届いていた文も下書きに残し_保存していないファイルを確かめてから閉じる() {
+    let mut scheduled = None;
     let mut window = Window::open(|app| {
-        let channel = app.core.channels[0].id.clone();
-        let returned = ReturnedInput {
-            place: InputPlace::Channel(channel),
-            at: Returned::Back,
-            text: "戻った文".to_owned(),
-            inserted: Some(Vec::new()),
-            pastes: Vec::new(),
-            files: ReturnedFiles::Held(Vec::new()),
-            quote: None,
-        };
-        let effect = InputEffect::Return(Box::new(returned));
-        app.core.ask_screen(Effect::Input(effect));
+        app.channel_input = "戻った文".to_owned();
+        app.schedule_post(false, store::now_secs() + 600);
+        app.show_effects();
+        scheduled = Some(app.core.scheduled.posts(None)[0].clone());
     });
     window.write("書きかけ");
     let file = window.edit_file();
+    // 戻す文が届いても、画面が受け取らないうちに panic する。
+    let channel = Arc::clone(&window.app().public.channels[0]);
+    let scheduled = scheduled.unwrap();
+    window.app().take_back_scheduled(&channel, &scheduled);
+    crate::test_wait::until("戻す文", || window.app().core.has_effects());
     window.crash();
     let commands = window.frame(true, Vec::new());
     assert!(commands.contains(&ViewportCommand::CancelClose));
@@ -375,6 +390,8 @@ fn コアが_panic_したら_届いていた文も下書きに残し_保存し�
         "{drafts:?}"
     );
     let l = window.app().public.l.clone();
+    window.frame(false, Vec::new());
+    window.frame(false, Vec::new());
     window.harness.get_by_label(&l.t("core_crashed_title"));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
     let commands = window.press(&l.t("quit_save_all"));
@@ -392,4 +409,60 @@ fn コアが_panic_した後は_編集したファイルが無ければすぐ閉
     assert!(!commands.contains(&ViewportCommand::Close));
     let quit = window.app().public.l.t("core_quit");
     assert!(window.press(&quit).contains(&ViewportCommand::Close));
+}
+
+/// 待ち受けの状態と登録の受け付けは、画面が公開を通さずに読む。届いたら画面も起こさないと、承認の欄が出ない。
+#[test]
+fn スレッドで動いていても_スマホが登録を頼むと画面を起こして承認の欄を出す() {
+    let mut window = Window::open(|app| {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        app.core.settings.remote_port = listener.local_addr().unwrap().port();
+        app.core.settings.remote_url = "https://mac.example.ts.net".to_owned();
+        app.core.settings.remote_enabled = true;
+        drop(listener);
+        app.settings_page = Some(SettingsPage::Remote);
+        app.update_public();
+        app.apply_remote();
+    });
+    window.until("待ち受け", |app, _| {
+        let server = app.remote_server.as_ref().unwrap();
+        matches!(
+            server.status(),
+            crate::remote_server::ServerStatus::Listening(_)
+        )
+    });
+    let auth = window.app().remote_auth.clone();
+    let code = {
+        let mut auth = auth.lock();
+        auth.start_pairing();
+        auth.pairing_view().unwrap().code
+    };
+    let rp = crate::remote_auth::tests::rp();
+    let phone = crate::remote_auth::tests::Phone::new();
+    let begun = auth.lock().pair_begin(&code).unwrap();
+    let (client_data, attestation, x, y) = phone.create(&rp, &begun.challenge);
+    let signature = phone.binding_sign(&begun.challenge);
+    let asked = crate::remote_auth::PairFinish {
+        pairing_id: &begun.pairing_id,
+        client_data: &client_data,
+        attestation: &attestation,
+        binding_x: &x,
+        binding_y: &y,
+        binding_signature: &signature,
+        name: "iPhone",
+    };
+    auth.lock().pair_finish(&rp, &asked).unwrap();
+    let label = window.app().public.l.t("remote_request");
+    let label = label.replace("{name}", "iPhone");
+    window.frame(false, Vec::new());
+    assert!(window.harness.query_by_label(&label).is_some());
+    // 待ち受けに渡した起こし方は、描き直しを頼む。
+    let ctx = egui::Context::default();
+    let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&woken);
+    ctx.set_request_repaint_callback(move |_| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    repaint_both(&ctx).request_repaint();
+    assert!(woken.load(std::sync::atomic::Ordering::SeqCst) > 0);
 }

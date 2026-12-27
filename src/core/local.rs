@@ -45,6 +45,7 @@ impl Core {
         Update {
             public: (!Arc::ptr_eq(shown, &public)).then_some(public),
             effects: self.take_effects(),
+            wait: self.take_wait(),
             ..std::mem::take(&mut self.local.update)
         }
     }

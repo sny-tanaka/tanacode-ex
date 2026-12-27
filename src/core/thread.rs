@@ -63,6 +63,8 @@ pub(crate) struct Update {
     pub files_changed: bool,
     /// 閉じる要求への答え。
     pub quit: Option<QuitAnswer>,
+    /// この時間の後にもう一度進める。スレッドではコアが自分で待つので、いつも `None`。
+    pub wait: Option<Duration>,
 }
 
 /// コアのスレッドの終わり方。
@@ -186,6 +188,11 @@ impl CoreThread {
         if let Some(since) = &mut self.closing {
             *since = Instant::now();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_effects(&self) -> bool {
+        !self.common.update().effects.is_empty()
     }
 
     #[cfg(test)]

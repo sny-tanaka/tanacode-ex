@@ -74,8 +74,7 @@ impl Core {
                 if last.is_some_and(|last| last.id == post) {
                     self.read_to_end(index, place);
                     let id = self.channels[index].id.clone();
-                    self.notices
-                        .retain(|notice| notice.channel != id || notice.root.as_deref() != place);
+                    self.drop_notices(&id, place);
                 }
                 done()
             }

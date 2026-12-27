@@ -1,16 +1,18 @@
 //! 投稿の範囲の読み込み: メモリに持つ範囲を広げる・縮める依頼と、その答えの反映。
 //!
-//! 見ている投稿を動かさないための合わせ直しは画面が行います。残す投稿は [`KeptPosts`] で受け取り、画面で行うことは
-//! 戻り値で返します。
+//! 見ている投稿を動かさないための合わせ直しは画面が行います。残す投稿は [`ShownRanges`] で受け取り、画面で行うことは
+//! [`ChannelsEffect`] で頼みます。
 
-use super::{Core, PrefixEdit};
+use super::{ChannelsEffect, Core, PrefixEdit, ReadBottom, Shown};
 use crate::{
     channel::{self, Post},
     channel_summary::ChunkCounts,
-    post_window::{HeadJob, PrefetchJob, ReadError, SummarizeJob},
+    post_window::{
+        BuildJob, Built, Done, HeadJob, PrefetchJob, ReadError, SummarizeJob, WidenJob, Widened,
+    },
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -21,6 +23,40 @@ pub(crate) struct KeptPosts {
     pub posts: HashSet<String>,
     /// 見えている一番上の投稿（ID）。見ないときは `None`。
     pub top: Option<String>,
+}
+
+/// 範囲を縮めても残す物を、画面が [`Core::step`] のたびに伝える分。縮める物があるチャンネル（公開した `resizing`）だけを集めます。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ShownRanges(pub HashMap<String, ShownRange>);
+
+/// チャンネル 1 つの、画面が使っている投稿（ID）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ShownRange {
+    /// 中央に出しているチャンネルか（フォーカスに関わらない）。
+    pub viewed: bool,
+    /// 開いているスレッドの根、移動する先、編集中の投稿、画像の拡大と削除の確認のダイアログの投稿。
+    pub posts: HashSet<String>,
+    /// 下書きのあるスレッドの根。
+    pub draft_roots: HashSet<String>,
+    /// 見えている（見ていないチャンネルでは、見えていた）一番上の投稿と、一番下に付いていたか。
+    pub top: Option<(String, bool)>,
+}
+
+impl ShownRange {
+    /// 残す投稿。遠い所を捨てるとき（`trim`）は、下書きのあるスレッドの根も残します。一番下に付いているときと、見ていない
+    /// チャンネルでは、一番上の投稿を見ません（少し上へ戻せば、起動した後と同じに空け場所から読み足す）。
+    pub(crate) fn kept(&self, trim: bool) -> KeptPosts {
+        let mut posts = self.posts.clone();
+        if trim {
+            posts.extend(self.draft_roots.iter().cloned());
+        }
+        let top = self.top.as_ref();
+        let top = top.filter(|(_, bottom)| !trim || (self.viewed && !bottom));
+        KeptPosts {
+            posts,
+            top: top.map(|(post, _)| post.clone()),
+        }
+    }
 }
 
 /// 投稿を範囲に入れられなかった理由。
@@ -126,6 +162,211 @@ impl Core {
         self.window.send(job)
     }
 
+    /// 投稿の範囲の仕事を 1 回進めます: 依頼し、届いた答えを反映します。`Core::step` の始めに呼びます（届いた物を通知や
+    /// 既読に反映する前。画面に頼むことも、ほかの依頼より先に並ぶ）。`bottom` は、前の描画で一番下まで出ていたか。
+    pub(crate) fn sync_ranges(&mut self, ranges: &ShownRanges, bottom: &ReadBottom, shown: &Shown) {
+        #[cfg(test)]
+        {
+            self.trim_wait = None;
+        }
+        let viewed = shown.screen.as_ref().map(|place| place.channel.as_str());
+        self.note_back_to_bottom(bottom);
+        self.forget_unseen_wants(viewed);
+        if let Some(index) = viewed.and_then(|id| self.channel_index(id)) {
+            self.refresh_head(index);
+        }
+        self.request_builds();
+        // スマホが開いているかは、読み足したチャンネルがあるときだけ調べる。
+        let widened = self.widened.iter();
+        let phone = widened.filter(|id| self.phone_reads(id)).cloned().collect();
+        if let Some(wait) = self.collect_trims(viewed, &phone) {
+            self.trim_wake_after(wait);
+        }
+        self.request_trims(ranges);
+        for done in self.window.finished() {
+            match done {
+                Done::Widen(job, read) => self.range_widened(&job, *read, shown),
+                Done::Build(job, read) => self.range_built(&job, read, ranges),
+                Done::Summarize(job, read) => {
+                    let error = self.summarized(&job, read);
+                    self.range_unread(error);
+                }
+                Done::Head(job, read) => {
+                    if let Some(wait) = self.head_read(job, read) {
+                        self.wake_after(wait);
+                    }
+                }
+                Done::Prefetch(job, read) => {
+                    let error = self.bodies_read(&job, read);
+                    self.range_unread(error);
+                }
+            }
+        }
+        self.drop_prefix_edits();
+    }
+
+    /// 遠い所を捨てる処理が、もう一度進めるよう頼むときは、いつもここを通します（テストで、ほかの物が頼んだ待ちと分ける）。
+    fn trim_wake_after(&mut self, wait: Duration) {
+        self.wake_after(wait);
+        #[cfg(test)]
+        {
+            self.trim_wait = Some(self.trim_wait.map_or(wait, |before| before.min(wait)));
+        }
+    }
+
+    /// 読み足して広がったチャンネルで、一番下に戻った: 遠い所を捨てられるか見ます（戻った時だけ）。依頼し直してよい時刻を
+    /// 待っている間は見ません（時刻に `collect_trims` が見る）。
+    fn note_back_to_bottom(&mut self, bottom: &ReadBottom) {
+        let Some((id, true)) = &bottom.top else {
+            return;
+        };
+        if !self.viewing.bottom.shows_end(&self.viewing.bottom.top, id)
+            && self.widened.contains(id)
+            && !self.trim_retry.contains_key(id)
+        {
+            self.trim_wanted.insert(id.clone());
+        }
+    }
+
+    /// 遠い所を捨てる要約の作成を依頼します（`request_trim`）。画面が残す物をまだ伝えていないチャンネルは、次の回に延ばします。
+    pub(crate) fn request_trims(&mut self, ranges: &ShownRanges) {
+        let wanted: Vec<String> = self.trim_wanted.iter().cloned().collect();
+        for id in wanted {
+            let range = ranges.0.get(&id);
+            // アーカイブか削除で一覧から外れたチャンネルの分は、待っても届かない。延ばさず、`trim_ready` で待ちから外す。
+            if range.is_none() && self.channel_index(&id).is_some() {
+                self.trim_wake_after(Duration::ZERO);
+                continue;
+            }
+            if let Some(index) = self.trim_ready(&id)
+                && let Some(range) = range
+            {
+                self.request_trim(index, &range.kept(true), range.viewed);
+            }
+        }
+    }
+
+    fn range_unread(&mut self, error: Option<ReadError>) {
+        if let Some(error) = error {
+            let detail = error.detail(|key| self.l.t(key));
+            self.fail("post_read_failed", detail);
+        }
+    }
+
+    /// 範囲を広げる読み込みの答えを反映し、画面に合わせ直しを頼みます。
+    pub(crate) fn range_widened(
+        &mut self,
+        job: &WidenJob,
+        read: Result<Widened, ReadError>,
+        shown: &Shown,
+    ) {
+        let screen = shown.screen.as_ref();
+        let viewed = screen.map(|place| place.channel.as_str());
+        let phone = self.phone_reads(&job.channel);
+        let widening = self.window_widened(job, read, viewed, phone);
+        let Some(index) = self.channel_index(&job.channel) else {
+            return;
+        };
+        match widening {
+            Widening::Unchanged => {}
+            Widening::NotSent => self.widen_failed(index),
+            Widening::Unreadable(error) => {
+                self.forget_wants(&job.channel);
+                let reason = error.detail(|key| self.l.t(key));
+                self.tell_channels(ChannelsEffect::WidenFailed {
+                    channel: job.channel.clone(),
+                    reason,
+                });
+            }
+            Widening::Widened { next } => {
+                // 未読の線の位置は、この後の既読の反映で変わる前に決める。
+                let root = screen
+                    .filter(|place| place.channel == job.channel)
+                    .and_then(|place| place.thread.as_deref());
+                self.tell_widened(index, root);
+                if !next {
+                    self.widen_failed(index);
+                }
+            }
+        }
+    }
+
+    /// 範囲が広がったことを画面に知らせます。`root` は、未読の線を決めるスレッドの根です。
+    fn tell_widened(&mut self, index: usize, root: Option<&str>) {
+        let held = &self.channels[index];
+        let thread = root.filter(|root| held.find(root).is_some()).map(|root| {
+            let unread = held.first_unread(channel::ReadPlace::Thread(root));
+            (root.to_owned(), unread)
+        });
+        let channel = held.id.clone();
+        self.tell_channels(ChannelsEffect::RangeChanged {
+            channel,
+            widened: true,
+            thread,
+        });
+    }
+
+    /// 画面が頼んだ投稿を範囲に入れます。頼んでから届くまでに範囲に入っていれば、画面が待ち続けないよう、すぐに
+    /// 知らせます。
+    pub(in crate::core) fn bring_post(&mut self, index: usize, post: &str) {
+        match self.want_post(index, post) {
+            Ok(false) => {}
+            Ok(true) if self.channels[index].find(post).is_some() => {
+                self.tell_widened(index, Some(post));
+            }
+            Ok(true) | Err(_) => self.widen_failed(index),
+        }
+    }
+
+    /// 範囲を縮めるための要約の答えを反映し、縮めたら、画面に合わせ直しを頼みます。
+    pub(crate) fn range_built(
+        &mut self,
+        job: &BuildJob,
+        read: Result<Built, ReadError>,
+        ranges: &ShownRanges,
+    ) {
+        let trim = job.to.is_some();
+        let kept = match ranges.0.get(&job.channel) {
+            Some(range) => range.kept(trim),
+            None => {
+                // 画面が残す物をまだ伝えていない: 縮めずに捨て、次の回に作り直す。
+                if let Some(index) = self.channel_index(&job.channel) {
+                    self.channels[index].posts.take_edits();
+                    if trim {
+                        self.trim_wanted.insert(job.channel.clone());
+                        self.widened.insert(job.channel.clone());
+                    }
+                    self.trim_wake_after(Duration::ZERO);
+                }
+                return;
+            }
+        };
+        if self.window_built(job, read, &kept) {
+            self.tell_channels(ChannelsEffect::RangeChanged {
+                channel: job.channel.clone(),
+                widened: false,
+                thread: None,
+            });
+        }
+    }
+
+    /// 範囲を縮めるか、縮められるか見る物があるチャンネル（ID）。画面は、この分だけ残す物を伝えます。
+    pub(crate) fn resizing_channels(&self) -> impl Iterator<Item = &str> {
+        let channels = self.channels.iter().map(|channel| channel.id.as_str());
+        channels.filter(|&id| {
+            self.shrink_wanted.contains(id)
+                || self.widened.contains(id)
+                || self.trim_wanted.contains(id)
+                || self.window.building(id)
+        })
+    }
+
+    /// 範囲を広げる読み込みを待っているチャンネル（ID）。
+    pub(crate) fn widening_channels(&self) -> impl Iterator<Item = &str> {
+        let channels = self.channels.iter().map(|channel| channel.id.as_str());
+        channels.filter(|id| self.window.widening(id))
+    }
+
     /// チャンネル `id` の、範囲に入れたい投稿の待ちを外します。
     pub(crate) fn forget_wants(&mut self, id: &str) {
         self.window_wants.retain(|(want, _)| want != id);
@@ -165,12 +406,12 @@ impl Core {
     }
 
     /// 読み足して広がったチャンネル（`widened`）のうち、遠い所を捨てられるか見る物を `trim_wanted` に移し
-    /// ます。見なくなったチャンネルは、すぐに見ます。見ているチャンネルは、一番下に戻ったとき（`channel_view`）か、
+    /// ます。見なくなったチャンネルは、すぐに見ます。見ているチャンネルは、一番下に戻ったとき（`note_back_to_bottom`）か、
     /// 読み足してから `TRIM_AFTER` が経ったときに見ます。要約を作れなかった・依頼できなかったチャンネルは、見ている・
     /// 見ていないによらず、依頼し直してよい時刻（`trim_retry`。`TRIM_RETRY` 後）まで見ず、その時刻に見ます。
     ///
-    /// 次に見る時刻までの待ち時間を返します（待つ物が無ければ `None`）。描き直しは画面が毎フレーム依頼します。`shown` は表示中の
-    /// チャンネル（フォーカスによらない）、`phone` は読み足した物のうちスマホが開いているチャンネル。
+    /// 次に見る時刻までの待ち時間を返します（待つ物が無ければ `None`）。描き直しは `sync_ranges` が毎回頼みます。`shown` は
+    /// 表示中のチャンネル（フォーカスによらない）、`phone` は読み足した物のうちスマホが開いているチャンネル。
     pub(crate) fn collect_trims(
         &mut self,
         shown: Option<&str>,
@@ -546,7 +787,7 @@ impl Core {
         }
     }
 
-    /// 範囲を広げる読みの答え（`finish_window_jobs`）。
+    /// 範囲を広げる読みの答え（`sync_ranges`）。
     /// `shown` は表示中のチャンネル（フォーカスによらない）、`phone` はスマホがこのチャンネルを開いているか。
     pub(crate) fn window_widened(
         &mut self,

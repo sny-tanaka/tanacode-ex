@@ -4,6 +4,7 @@ mod thread;
 
 use super::public::Public;
 use super::*;
+use crate::background::JobState;
 use crate::channel::{self, Member};
 use crate::scheduled::{By, State};
 
@@ -753,6 +754,7 @@ fn screen(shown: Shown) -> Screen {
         focused: true,
         bottom: ReadBottom::default(),
         open: OpenConversations::default(),
+        ranges: Default::default(),
         close: None,
     }
 }
@@ -1115,7 +1117,7 @@ fn 失われる作業のある_worktree_は残し_片付けたら控えができ
     let (index, path) = invite_with_worktree(&mut core, repo.path());
     let key = core.agents[index].key.clone();
     std::fs::write(path.join("README.md"), "# 書きかけ\n").unwrap();
-    // アーカイブだけでは消さない。
+    // アーカイブした直後は消さない。
     assert!(core.archive_agent(index, &mut Shown::default()));
     assert_eq!(core.archived_worktree(&key), Some(path.clone()));
     // 片付けられない worktree は、書きかけごと残して、わけを知らせる。
@@ -1158,6 +1160,130 @@ fn 失われる作業のある_worktree_は残し_片付けたら控えができ
     assert!(!core.agents[index].archived && core.agents[index].workspace.is_none());
     assert!(core.cleanup_failures.is_empty());
     assert!(stored(dir.path()).members.contains(&key));
+}
+
+/// `now` の時点で、自動で消す予定を進める。
+fn tick_at(core: &mut Core, now: f64) {
+    let shown = Shown {
+        now,
+        ..Shown::default()
+    };
+    core.tick(&shown, 0);
+}
+
+#[test]
+fn アーカイブした_worktree_は_時間が過ぎて裏のコマンドが終わってから消す() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut core, _) = core_with_agent(dir.path());
+    let (index, path) = invite_with_worktree(&mut core, repo.path());
+    let key = core.agents[index].key.clone();
+    std::fs::write(path.join("README.md"), "# 書きかけ\n").unwrap();
+    let (job, _stop) = core.background.insert_for_test(
+        &key,
+        "sleep 100",
+        None,
+        JobState::Running,
+        "",
+        std::time::Duration::ZERO,
+    );
+    // 元に戻すと、予定も取り消す。
+    assert!(core.archive_agent(index, &mut Shown::default()));
+    tick_at(&mut core, 0.0);
+    assert!(core.restore_agent(&key));
+    tick_at(&mut core, 100.0);
+    assert!(path.exists() && core.cleaning_worktrees.is_empty());
+    // もう一度アーカイブすると、時間は数え直す。
+    assert!(core.archive_agent(index, &mut Shown::default()));
+    tick_at(&mut core, 100.0);
+    tick_at(&mut core, 129.0);
+    assert!(core.cleaning_worktrees.is_empty());
+    // 時間が過ぎても、裏のコマンドが動いている間は消さない。
+    tick_at(&mut core, 131.0);
+    assert!(core.cleaning_worktrees.is_empty());
+    core.background
+        .finish_for_test(&job, JobState::Exited(Some(0)));
+    core.take_effects();
+    tick_at(&mut core, 133.0);
+    assert!(core.take_effects().contains(&Effect::ArchiveUndoExpired {
+        agent: key.clone(),
+        channel: None,
+    }));
+    finish_cleanup(&mut core);
+    assert!(!path.exists());
+    let refs = crate::worktree::BACKUP_REFS;
+    let backup = git(repo.path(), &["for-each-ref", "--format=%(refname)", refs]);
+    assert_eq!(
+        git(repo.path(), &["show", &format!("{backup}:README.md")]),
+        "# 書きかけ"
+    );
+}
+
+#[test]
+fn チャンネルごとアーカイブしても_worktree_を消し_戻せば消さない() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut core, _) = core_with_agent(dir.path());
+    let (index, path) = invite_with_worktree(&mut core, repo.path());
+    let key = core.agents[index].key.clone();
+    let channel = core.channels[0].id.clone();
+    assert!(core.archive_channel(0, &mut Shown::default()));
+    tick_at(&mut core, 0.0);
+    assert!(core.restore_channel(&channel).is_ok());
+    tick_at(&mut core, 31.0);
+    assert!(core.cleaning_worktrees.is_empty() && path.exists());
+    // 最後のチャンネルをアーカイブして、開いているチャンネルが無くても消す。
+    assert!(core.archive_channel(0, &mut Shown::default()));
+    tick_at(&mut core, 40.0);
+    core.take_effects();
+    tick_at(&mut core, 71.0);
+    assert!(core.take_effects().contains(&Effect::ArchiveUndoExpired {
+        agent: key,
+        channel: Some(channel),
+    }));
+    finish_cleanup(&mut core);
+    assert!(!path.exists());
+}
+
+#[test]
+fn 自動で消せなかった_worktree_はやり直さない() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut core, _) = core_with_agent(dir.path());
+    let (index, path) = invite_with_worktree(&mut core, repo.path());
+    let at = path.to_str().unwrap().to_owned();
+    git(repo.path(), &["worktree", "lock", &at]);
+    assert!(core.archive_agent(index, &mut Shown::default()));
+    tick_at(&mut core, 0.0);
+    tick_at(&mut core, 31.0);
+    finish_cleanup(&mut core);
+    assert!(path.exists());
+    git(repo.path(), &["worktree", "unlock", &at]);
+    tick_at(&mut core, 100.0);
+    assert!(core.cleaning_worktrees.is_empty() && path.exists());
+}
+
+#[test]
+fn ほかのチャンネルが使っている_worktree_は自動で消さない() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut core, _) = core_with_agent(dir.path());
+    let (index, path) = invite_with_worktree(&mut core, repo.path());
+    core.channels[0].workspace = Some(path.clone());
+    core.save_channel(0);
+    assert!(core.archive_agent(index, &mut Shown::default()));
+    tick_at(&mut core, 0.0);
+    tick_at(&mut core, 31.0);
+    finish_cleanup(&mut core);
+    assert!(path.exists());
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! 描かずに進める処理の順番。
 //!
-//! [`Core::step`] が、次の順に 1 回ずつ進めます。
+//! [`Core::step`] が、次の順に 1 回ずつ進めます。1 の前に、投稿の範囲を広げる・縮める仕事の答えを反映します
+//! （[`Core::sync_ranges`]。未読の線を、既読が進む前の状態で決めるため）。
 //!
 //! 1. 届いた物の反映（引き取り待ちの依頼 → 回答の配達 → 受け箱 → 出来事）
 //! 2. スマホからの操作（届いた順に 1 件ずつ）、回答の配達、スマホへの公開
@@ -34,8 +35,10 @@ impl Core {
             focused,
             bottom,
             open,
+            ranges,
             close,
         } = screen;
+        self.sync_ranges(&ranges, &bottom, &shown);
         self.viewing.bottom = bottom;
         // 見えなくなったことは、届いた物を通知や既読に反映する前に伝える。戻ったことは `focus_changed` で伝える。
         self.viewing.focused &= focused;
@@ -46,11 +49,16 @@ impl Core {
         self.resend_connected(&shown);
         let quit = close.map(|unsaved| self.request_quit(shown.now, &unsaved));
         self.tick(&shown, secs);
+        let now = shown.now;
         // エージェントが作業の途中で加えた予約も、変わった回に画面へ出す。
         self.refresh_schedule_cache();
         // 人へのメンションが届いた。ほかのアプリを使っていれば、Dock のアイコンで知らせる。
         if std::mem::take(&mut self.attention) && !self.viewing.focused {
             self.effects.push(Effect::Attention);
+        }
+        // 読めなかった会話は、読み直してよくなる時刻にもう一度進める。
+        if let Some(wait) = self.read_retry_in(now) {
+            self.wake_after(wait);
         }
         self.awake = self.remote_app.watched() || self.update_waits_for_any();
         Stepped {
@@ -164,6 +172,7 @@ impl Core {
             return;
         }
         self.close_after_cleanup(shown.now);
+        self.auto_cleanup_tick(shown.now);
         self.recheck_claude_version(shown.now);
         self.prune_archives_when_due(shown.now);
         // 最初のチャンネルを作るまでは、エージェントも予約も無い。

@@ -73,7 +73,8 @@ fn 会話は出している物だけを公開し_行が変わらず印と時刻�
         }
     }
     app.select_agent(1);
-    // 開いたその場で公開する。
+    // 開くと、次に公開したときに出る。
+    app.update_public();
     assert_eq!(published(&app, 1).unwrap().rows.len(), 2);
     assert!(published(&app, 2).is_none());
     let mut harness = frames(app);
@@ -420,6 +421,7 @@ fn 圧縮を始められないときは_わけを知らせる() {
     let commands = |agent: &str| {
         [TalkCommand::Compact, TalkCommand::Reset].map(|of| Command::Talk(of(agent.to_owned())))
     };
+    app.update_public();
     // まだ会話が無ければ、何もしない。いないエージェントも同じ。
     for command in commands(&key).into_iter().chain(commands("無い")) {
         app.request(command);
@@ -427,6 +429,7 @@ fn 圧縮を始められないときは_わけを知らせる() {
     assert!(app.core.take_effects().is_empty());
     app.core.agents[1].set_history(vec![runtime::Message::User("前の話".to_owned())]);
     app.core.agents[1].busy = true;
+    app.update_public();
     let refusal = app.core.compact_refusal(1).unwrap();
     for command in commands(&key) {
         app.request(command);
@@ -477,6 +480,7 @@ fn 行に付ける_id_は_画面に出した行だけに付き_先に付いた�
     assert_eq!(app.core.take_effects(), [Effect::Talk(named)]);
     // 無くなった行の分は、同じ位置に来た別の行にも付けない。
     app.core.agents[1].remove_item(0);
+    app.update_public();
     app.request(name(rows[0], "c"));
     assert_eq!(ids(&app), [Some("a".to_owned()), None]);
 }
@@ -501,6 +505,7 @@ fn 書いている途中の返事の引用は_続きが届いた後でも前に�
     }
     let head = [ChatItem::User("前の話".to_owned())];
     app.core.agents[1].items.prepend(head.into_iter());
+    app.update_public();
     app.request(Command::Talk(TalkCommand::NameItem {
         agent: key.clone(),
         row: old.serials[0],
@@ -545,6 +550,7 @@ fn タブの操作は_エージェントの_id_で届き_いない相手には�
     app.select_agent(1);
     let key = app.core.agents[1].key.clone();
     app.core.agents[1].workspace = None;
+    app.update_public();
     let mut send = |command: TalkCommand| {
         app.request(Command::Talk(command));
         app.core.take_effects()

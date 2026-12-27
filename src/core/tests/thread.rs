@@ -300,6 +300,28 @@ fn 時間を決めて起こされたら_その時刻までは進めない() {
     });
 }
 
+/// 画面からもエージェントからも何も届かなくても、消す時刻に起きる。
+#[test]
+fn アーカイブしたら_worktree_を消す時刻を期限に入れる() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut core, _) = core_with_agent(dir.path());
+    let (index, _path) = invite_with_worktree(&mut core, repo.path());
+    assert!(core.archive_agent(index, &mut Shown::default()));
+    let (mut runner, _) = runner(core, Repaint::default());
+    let limit = Duration::from_secs_f64(crate::core::worktrees::AUTO_CLEANUP_DELAY_SECS);
+    let latest = |now: Instant| now + limit + Duration::from_secs(1);
+    // 次に進めても、時刻は残る。
+    for _ in 0..2 {
+        runner.wake_at = None;
+        runner.step(None);
+        let at = runner.wake_at.expect("消す時刻");
+        assert!(at <= latest(Instant::now()));
+    }
+}
+
 #[test]
 fn 投稿を読めなかった後は_読み直す時刻に_1_度だけ起こし_回り続けない() {
     let dir = tempfile::tempdir().unwrap();

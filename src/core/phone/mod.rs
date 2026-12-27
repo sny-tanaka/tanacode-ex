@@ -182,7 +182,7 @@ impl Core {
                 None => return,
             },
         };
-        self.post_files.get_mut().refresh();
+        self.post_files.lock().refresh();
         self.effects.push(Effect::FilesChanged { folder, change });
     }
 

@@ -420,7 +420,7 @@ impl Core {
             "members": members,
             "working": busy,
             "asks": asks,
-            "translates": self.translations.borrow().available(),
+            "translates": self.translations.lock().available(),
             "scheduled": self.phone_scheduled_posts(index, root),
         })
     }

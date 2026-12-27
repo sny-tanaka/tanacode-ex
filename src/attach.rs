@@ -350,7 +350,7 @@ impl TanacodeApp {
             match saved {
                 Ok(name) => {
                     // 作業フォルダの中に保存したかもしれない。
-                    self.core.post_files.get_mut().refresh();
+                    self.core.post_files.lock().refresh();
                     self.notify_ok(self.public.l.t("attached_saved").replace("{name}", &name));
                 }
                 Err(error) => self.notify_failure("attached_save_failed", error),
@@ -459,7 +459,7 @@ impl TanacodeApp {
     /// 種類は押したときに調べ直します。
     fn open_linked(&mut self, path: &Path) {
         if !self.openable_or_warn(path) {
-            self.core.post_files.get_mut().refresh();
+            self.core.post_files.lock().refresh();
             return;
         }
         // リンクの名前でなく、開かれるファイルそのもので決める。
@@ -484,7 +484,7 @@ impl TanacodeApp {
         };
         if !self.openable_or_warn(&path) {
             // 覚えた中身も捨てて、カードを「見つかりません」にする。
-            self.core.attached_shown.borrow_mut().remove(stored);
+            self.core.attached_shown.lock().remove(stored);
             return;
         }
         match click {

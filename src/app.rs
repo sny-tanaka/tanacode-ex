@@ -1867,7 +1867,7 @@ impl TanacodeApp {
         app.remote_form.port = app.core.settings.remote_port.to_string();
         app.apply_remote();
         app.core.post_files =
-            std::cell::RefCell::new(crate::post_files::Store::new(repaint_of(ctx)));
+            crate::shared::Shared::new(crate::post_files::Store::new(repaint_of(ctx)));
         app.core.load_translations(is_ja);
         if !app.core.channels.is_empty() {
             // 最後に動きのあったチャンネルを開く。
@@ -3549,7 +3549,7 @@ impl TanacodeApp {
                 if self.openable_or_warn(&path) {
                     self.open_file_link(&path, line);
                 } else {
-                    self.core.post_files.get_mut().refresh();
+                    self.core.post_files.lock().refresh();
                 }
             }
             PostAction::NameThread(root) => self.start_naming_thread(root),
@@ -12600,11 +12600,11 @@ impl TanacodeApp {
             Action::Created(path) => {
                 self.editor.open(root, &path);
                 self.tab = WorkbenchTab::Editor;
-                self.core.post_files.get_mut().refresh();
+                self.core.post_files.lock().refresh();
             }
             Action::Renamed(from, to) => {
                 self.editor.renamed(root, &from, &to);
-                self.core.post_files.get_mut().refresh();
+                self.core.post_files.lock().refresh();
             }
             Action::Trash(path) => self.trash_confirm = Some(path),
         }
@@ -12614,7 +12614,7 @@ impl TanacodeApp {
     fn trashed(&mut self, path: &Path) {
         self.editor.removed(path);
         self.explorer.trashed(path);
-        self.core.post_files.get_mut().refresh();
+        self.core.post_files.lock().refresh();
     }
 
     fn trash_dialog(&mut self, ui: &mut Ui) {
@@ -14251,7 +14251,7 @@ impl TanacodeApp {
         if reload {
             self.explorer.refresh();
             self.editor.reload();
-            self.core.post_files.get_mut().refresh();
+            self.core.post_files.lock().refresh();
             self.claude_settings.forget();
         }
         if choose {
@@ -18198,7 +18198,7 @@ impl TanacodeApp {
     fn translate_section(&mut self, ui: &mut Ui) {
         ui.add_space(tokens::SP_8);
         section_title(ui, self.public.l.t("translate_section"));
-        let available = self.core.translations.get_mut().available();
+        let available = self.core.translations.lock().available();
         let mut on = self.core.settings.auto_translate;
         let detail = if available {
             self.public.l.t("auto_translate_detail")
@@ -18210,7 +18210,7 @@ impl TanacodeApp {
         });
         if on != self.core.settings.auto_translate {
             self.core.settings.auto_translate = on;
-            self.core.translations.get_mut().set_auto(on);
+            self.core.translations.lock().set_auto(on);
             self.save_settings();
         }
     }
@@ -18495,7 +18495,10 @@ impl TanacodeApp {
                 (&agent.key, &agent.name, &agent.channel, connection)
             })
             .collect();
-        let translations = self.core.translations.borrow();
+        let translations = {
+            let translations = self.core.translations.lock();
+            (translations.available(), translations.auto())
+        };
         let epoch = virtual_rows::key((
             (
                 // 画面の言語（この画面の文言で見分ける。言語の覚えはアプリ全体で 1 つなので使わない）。
@@ -18513,9 +18516,8 @@ impl TanacodeApp {
                 .iter()
                 .map(|stamp| stamp.name.clone())
                 .collect::<Vec<_>>(),
-            (translations.available(), translations.auto()),
+            translations,
         ));
-        drop(translations);
         if epoch != self.row_heights_epoch {
             self.row_heights.clear();
             self.row_heights_epoch = epoch;
@@ -18591,7 +18593,7 @@ impl TanacodeApp {
         self.escape = composer::EscapeOwner::of(ui.ctx(), self.last_focused, composing);
         self.draw_click_shield(ui.ctx());
         // 訳は、描いた回数で見えなくなった物を取り消すので、描くときだけ進める。
-        self.core.translations.get_mut().next_frame();
+        self.core.translations.lock().next_frame();
         self.forget_row_heights(ui);
         self.sync_tabs();
         if self.core.channels.is_empty() {
@@ -19641,7 +19643,7 @@ fn chat_item_key(
     (item, quoting): (&ChatItem, bool),
     live: bool,
     (open_groups, open_tools): (&HashSet<usize>, &HashSet<String>),
-    translations: &std::cell::RefCell<crate::translate::Translations>,
+    translations: &crate::shared::Shared<crate::translate::Translations>,
 ) -> (u64, bool) {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -19654,7 +19656,7 @@ fn chat_item_key(
         }
         ChatItem::Assistant { label, text } => {
             // 書いている途中の応答には訳す操作を出さない（`offers` を見ない）。
-            let translation = (!live).then(|| translations.borrow_mut().layout_key(text));
+            let translation = (!live).then(|| translations.lock().layout_key(text));
             (1u8, label, body(text), translation).hash(&mut hasher);
             live
         }
@@ -19725,7 +19727,7 @@ fn post_row_key(
         channel::PlaceUnread,
         Option<&str>,
     )>,
-    translations: &std::cell::RefCell<crate::translate::Translations>,
+    translations: &crate::shared::Shared<crate::translate::Translations>,
     editing: bool,
 ) -> u64 {
     let reactions: Vec<(&str, &[Member])> = post
@@ -19736,7 +19738,7 @@ fn post_row_key(
     // カードは種類ごとに出す物が多いので、中身を丸ごと入れる（投稿のうちカードの付いた物は少ない）。
     let card = post.card.as_ref().map(|card| format!("{card:?}"));
     // 消した投稿は本文を出さない（訳も出さない）。
-    let translation = (!post.deleted()).then(|| translations.borrow_mut().layout_key(&post.text));
+    let translation = (!post.deleted()).then(|| translations.lock().layout_key(&post.text));
     let thread = thread.map(|(fold, unread, name)| {
         (
             name,
@@ -19988,9 +19990,9 @@ impl TanacodeApp {
     /// エクスプローラー、エディタ、投稿のファイルのリンクを、出している場所と作業フォルダに合わせます（`advance` から毎回呼ぶ）。
     pub(crate) fn follow_workspace(&mut self) {
         if self.scm.take_files_changed() {
-            self.core.post_files.get_mut().refresh();
+            self.core.post_files.lock().refresh();
         }
-        self.core.post_files.get_mut().poll(home_dir);
+        self.core.post_files.lock().poll(home_dir);
         if !self.core.channels.is_empty() {
             // エクスプローラーとエディタは、見ているチャンネルかセッションのフォルダを見る（`workbench_folder`）。
             let workspace = self.workbench_folder();
@@ -20075,7 +20077,7 @@ impl Agent {
         (ui, now): (&mut Ui, f64),
         l: &L10n,
         (translations, sent_textures, row_heights, attached, quoting): (
-            &std::cell::RefCell<crate::translate::Translations>,
+            &crate::shared::Shared<crate::translate::Translations>,
             &conversation::SentImages,
             &virtual_rows::Registry,
             attach::Look<'_>,
@@ -20286,14 +20288,15 @@ impl Agent {
                                         ui.spacing_mut().item_spacing.y = tokens::SP_4;
                                         // 日本語でない応答には、翻訳の操作を出す（書いている途中の応答は、書き終わってから訳す）。
                                         let offers = !(*busy && index + 1 == items.len())
-                                            && translations.borrow_mut().offers(text);
+                                            && translations.lock().offers(text);
                                         // 見出しは同じ依頼の中で 1 回だけ（訳す操作が要るときは、その応答にも出す）。
                                         let click = if !offers && reply_head_shown(items, index) {
                                             None
                                         } else {
-                                            let state = translations.borrow();
-                                            let mark =
-                                                conversation::TranslateMark::of(&state, text);
+                                            let mark = conversation::TranslateMark::of(
+                                                &translations.lock(),
+                                                text,
+                                            );
                                             conversation::reply_head(
                                                 ui,
                                                 l,
@@ -20303,7 +20306,7 @@ impl Agent {
                                         };
                                         if let Some(click) = click {
                                             conversation::apply_translate_click(
-                                                &mut translations.borrow_mut(),
+                                                &mut translations.lock(),
                                                 text,
                                                 click,
                                             );
@@ -24853,13 +24856,13 @@ mod tests {
         let english = "《5》 I fixed the typo in the second paragraph.".to_owned();
         app.core.channels[0].posts[5].text = english.clone();
         app.core.translations =
-            std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
+            crate::shared::Shared::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts.iter().map(|_| "訳".to_owned()).collect(),
                 }),
             )));
         {
-            let mut translations = app.core.translations.borrow_mut();
+            let mut translations = app.core.translations.lock();
             translations.set_auto(true);
             translations.preload([(
                 english.clone(),
@@ -24871,7 +24874,7 @@ mod tests {
         harness.run_steps(6);
         // 見えない所で、訳から原文に戻す（その行の高さだけが変わる）
         assert_heights_follow(&mut harness, 5, |app| {
-            app.core.translations.borrow_mut().toggle_original(&english);
+            app.core.translations.lock().toggle_original(&english);
         });
     }
 
@@ -32040,7 +32043,7 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
         app.core.translations =
-            std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
+            crate::shared::Shared::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts
                         .iter()
@@ -32089,7 +32092,7 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         app.core.translations =
-            std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
+            crate::shared::Shared::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts
                         .iter()
@@ -32122,12 +32125,7 @@ mod tests {
         );
         // 自動で訳すと、本文の代わりに訳を出し、「原文を見る」で戻せる。
         harness.state_mut().core.settings.auto_translate = true;
-        harness
-            .state_mut()
-            .core
-            .translations
-            .get_mut()
-            .set_auto(true);
+        harness.state_mut().core.translations.lock().set_auto(true);
         for _ in crate::test_wait::tries() {
             harness.state_mut().on_core(Core::receive_translations);
             harness.run_steps(1);
@@ -37224,7 +37222,7 @@ mod tests {
     fn settle_paths(harness: &mut Harness<'static, TanacodeApp>) {
         let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
         harness.run_steps(2);
-        while !harness.state().core.post_files.borrow().idle() {
+        while !harness.state().core.post_files.lock().idle() {
             assert!(
                 std::time::Instant::now() < limit,
                 "パスの確かめが終わらない"
@@ -37337,7 +37335,7 @@ mod tests {
         // チャンネルのフォルダにも無ければ、追加したフォルダの物を、どのフォルダかを添えて開く
         std::fs::remove_file(&path).unwrap();
         harness.state_mut().editor.close_all();
-        harness.state_mut().core.post_files.get_mut().refresh();
+        harness.state_mut().core.post_files.lock().refresh();
         settle_paths(&mut harness);
         let spots = hand_spots(&mut harness, text);
         assert_eq!(spots.len(), 1, "{spots:?}");
@@ -37456,7 +37454,7 @@ mod tests {
             "引用の箱が出ていない"
         );
         // 引用した人（チャンネルのフォルダ）の分は確かめず、元の投稿の 1 つだけ
-        assert_eq!(harness.state().core.post_files.borrow().checked, 1);
+        assert_eq!(harness.state().core.post_files.lock().checked, 1);
         let path = dir.path().join("src/main.rs");
         let tip = format!("{}:1", path.display());
         for column in 0..2 {
@@ -37503,11 +37501,11 @@ mod tests {
         harness.step();
         let before = harness.state().row_heights.total(&list);
         settle_paths(&mut harness);
-        let checked = harness.state().core.post_files.borrow().checked;
+        let checked = harness.state().core.post_files.lock().checked;
         assert!((1..40).contains(&checked), "{checked}");
         assert_eq!(harness.state().row_heights.total(&list), before);
         harness.run_steps(20);
-        assert_eq!(harness.state().core.post_files.borrow().checked, checked);
+        assert_eq!(harness.state().core.post_files.lock().checked, checked);
     }
 
     #[test]
@@ -42462,10 +42460,10 @@ mod tests {
                 .is_none()
         );
         // 描くだけなら、もうディスクを確かめない。
-        let checked = harness.state().core.post_files.borrow().checked;
+        let checked = harness.state().core.post_files.lock().checked;
         assert_eq!(checked, names.len());
         harness.run_steps(5);
-        assert_eq!(harness.state().core.post_files.borrow().checked, checked);
+        assert_eq!(harness.state().core.post_files.lock().checked, checked);
 
         let mut press = |key: &str, name: &str| {
             harness.get_by_label(&label(key, name)).click();
@@ -42731,8 +42729,8 @@ mod tests {
         assert!(shown(&app).iter().all(|file| file["note"] == ""));
         let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
         while {
-            app.core.post_files.get_mut().poll(|| None);
-            !app.core.post_files.borrow().idle()
+            app.core.post_files.lock().poll(|| None);
+            !app.core.post_files.lock().idle()
         } {
             assert!(std::time::Instant::now() < limit);
             std::thread::sleep(Duration::from_millis(1));
@@ -42751,11 +42749,11 @@ mod tests {
         }
         // 同じ名前で撮り直した画像は、違う値を付けて送る。あとからできた画像も出す。
         let settle = |app: &mut TanacodeApp| {
-            app.core.post_files.get_mut().refresh();
+            app.core.post_files.lock().refresh();
             shown(app);
             crate::test_wait::until("ファイルの確認", || {
-                app.core.post_files.get_mut().poll(|| None);
-                app.core.post_files.borrow().idle()
+                app.core.post_files.lock().poll(|| None);
+                app.core.post_files.lock().idle()
             });
             shown(app)
         };
@@ -45045,7 +45043,7 @@ mod tests {
             assert!(bar_has_stamp(&harness), "まだリンクでないので、畳まない");
             let key = open_bar_window(&mut harness, stamps);
             std::fs::write(dir.path().join("src/zz.rs"), "x\n").unwrap();
-            harness.state_mut().core.post_files.borrow_mut().refresh();
+            harness.state_mut().core.post_files.lock().refresh();
             settle_paths(&mut harness);
             harness.run_steps(5);
             assert_eq!(labels_at(&harness, key).len(), 1, "{stamps}");
@@ -45127,7 +45125,7 @@ mod tests {
             let mut harness = harness(app);
             harness.run_steps(5);
             settle_paths(&mut harness);
-            let checked = harness.state().core.post_files.borrow().checked;
+            let checked = harness.state().core.post_files.lock().checked;
             // 同じパスは 1 回（行番号は除く）。1 対 1 は、描くときに見る今までの道のまま。
             assert_eq!(checked, if place == "一対一" { 0 } else { 2 }, "{place}");
             let path = dir.path().join("src/main.rs");
@@ -45140,7 +45138,7 @@ mod tests {
                 assert_eq!(opened, Some(path.as_path()), "{place} {cell}");
             }
             assert!(hand_spots(&mut harness, "src/none.rs").is_empty());
-            assert_eq!(harness.state().core.post_files.borrow().checked, checked);
+            assert_eq!(harness.state().core.post_files.lock().checked, checked);
             // 押すまでの間に消えたら、開かずに知らせる。
             let spot = hand_spots(&mut harness, "src/main.rs:1")[0];
             harness.state_mut().editor.close_all();
@@ -47048,14 +47046,14 @@ mod tests {
                 }),
             ));
             translations.set_auto(auto);
-            app.core.translations = std::cell::RefCell::new(translations);
+            app.core.translations = crate::shared::Shared::new(translations);
             app.core.channels[0].post(Member::User, body.to_owned(), None, vec![]);
             app.select_channel(0);
             let mut harness = frame_harness(app);
             harness.input_mut().time = Some(10.0);
             harness.run_steps(3);
             if !auto {
-                harness.state_mut().core.translations.get_mut().toggle(body);
+                harness.state_mut().core.translations.lock().toggle(body);
             }
             for _ in crate::test_wait::tries() {
                 harness.run_steps(2);
@@ -51630,7 +51628,7 @@ mod tests {
         let second = "The second English post, written by an agent.";
         let third = "The third English post, which I will delete.";
         {
-            let translations = app.core.translations.get_mut();
+            let mut translations = app.core.translations.lock();
             translations.set_auto(true);
             translations.preload(
                 [first, second, third].map(|text| (text.to_owned(), format!("訳:{text}"))),
@@ -51638,7 +51636,7 @@ mod tests {
         }
         // 覚えた訳を出しているか。
         let shown = |app: &mut TanacodeApp, text: &str| {
-            let translations = app.core.translations.get_mut();
+            let mut translations = app.core.translations.lock();
             translations.request(text);
             matches!(
                 translations.shown(text),
@@ -53422,7 +53420,7 @@ mod tests {
         let ask = json!({ "kind": "talk_translate", "agent": key, "row": "r", "retry": false });
         assert_eq!(phone_screen(&mut app, ask.clone())["state"], "gone");
         app.core.translations =
-            std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
+            crate::shared::Shared::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts.iter().map(|_| "訳した文".to_owned()).collect(),
                 }),
@@ -53457,7 +53455,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mut app = open_store(dir.path(), data.path());
         app.core.translations =
-            std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
+            crate::shared::Shared::new(crate::translate::Translations::with_runner(Some(
                 std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                     texts: texts.iter().map(|_| "訳した文".to_owned()).collect(),
                 }),
@@ -53498,14 +53496,14 @@ mod tests {
         let text = "This post is written in English.";
         translations.set_auto(true);
         translations.request(text);
-        app.core.translations = std::cell::RefCell::new(translations);
+        app.core.translations = crate::shared::Shared::new(translations);
         for _ in 0..10 {
             hidden_logic(&mut app, false);
         }
-        assert!(app.core.translations.borrow().state(text).is_some());
+        assert!(app.core.translations.lock().state(text).is_some());
         let mut harness = harness(app);
         harness.run_steps(5);
-        let state = harness.state().core.translations.borrow();
+        let state = harness.state().core.translations.lock();
         assert!(state.state(text).is_none());
         drop(release);
     }
@@ -59407,6 +59405,8 @@ mod tests {
         }
         harness.run_steps(3);
         harness.get_by_label(&harness.state().core.l.tn("jump_to_latest_new", 1));
+    }
+
     #[test]
     fn 開いている_id_がまだ無くても_ほかの場所を見ていることにしない() {
         let dir = workspace();
@@ -59428,8 +59428,6 @@ mod tests {
         // まだどれも選んでいなければ、一覧の最初の物を出している。
         app.view = OpenView::Channel(None);
         assert_eq!(app.shown_now().screen.unwrap().channel, first);
-    }
-
     }
 
     #[test]

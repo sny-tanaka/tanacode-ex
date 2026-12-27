@@ -110,7 +110,7 @@ impl Core {
             ),
         ] }),
         );
-        let translates = self.translations.borrow().available();
+        let translates = self.translations.lock().available();
         sections.push(
             json!({ "id": "translate", "title": t("translate_section"), "rows": [
             switch(
@@ -370,9 +370,9 @@ impl Core {
             }
             "usage_resume" => self.set_usage_resume(on?),
             "auto_translate" => {
-                let on = on.filter(|_| self.translations.borrow().available())?;
+                let on = on.filter(|_| self.translations.lock().available())?;
                 self.settings.auto_translate = on;
-                self.translations.get_mut().set_auto(on);
+                self.translations.lock().set_auto(on);
                 let _ = self.save_settings();
             }
             "auto_compact" => {

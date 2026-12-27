@@ -573,7 +573,7 @@ impl Core {
 
     /// 消した投稿の原文の訳を、画面の覚えとデータベースから消します。
     pub(crate) fn forget_translation(&mut self, text: &str) {
-        self.translations.get_mut().forget(text);
+        self.translations.lock().forget(text);
         if let Some(db) = self.db.as_mut()
             && let Err(error) = db.delete_translation(text)
         {

@@ -138,6 +138,7 @@ mod search;
 mod search_view;
 mod session_scope;
 mod settings;
+mod shared;
 mod shell_path;
 mod shell_script;
 mod shortcuts;

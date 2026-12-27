@@ -646,7 +646,7 @@ fn 公開する内容は_共有の状態が変わった後も見本と同じ() {
         texts: texts.iter().map(|_| "訳した文".to_owned()).collect(),
     });
     app.core.translations =
-        std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(runner)));
+        crate::shared::Shared::new(crate::translate::Translations::with_runner(Some(runner)));
     app.core.agents[1].items.push(ChatItem::Assistant {
         label: String::new(),
         text: "This sample reply is written in English.".to_owned(),

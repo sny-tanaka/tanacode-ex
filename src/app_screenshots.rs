@@ -1895,7 +1895,7 @@ fn screenshots_direct_quote() {
         "14g-direct-quote-translate",
         |app, _| {
             app.core.translations =
-                std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
+                crate::shared::Shared::new(crate::translate::Translations::with_runner(Some(
                     std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                         texts: texts.to_vec(),
                     }),

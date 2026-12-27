@@ -33,10 +33,10 @@ pub(crate) fn card_line(l: &L10n, shown: &Shown) -> String {
 /// 置き場 `dir` のファイルの、画面に出す中身（1 度読んだら `seen` に覚える。置き場の物は書き換わらない）。
 pub(crate) fn shown_in(
     dir: Option<&Path>,
-    seen: &std::cell::RefCell<HashMap<String, Shown>>,
+    seen: &crate::shared::Shared<HashMap<String, Shown>>,
     stored: &str,
 ) -> Shown {
-    if let Some(shown) = seen.borrow().get(stored) {
+    if let Some(shown) = seen.lock().get(stored) {
         return *shown;
     }
     let shown = match dir {
@@ -52,7 +52,7 @@ pub(crate) fn shown_in(
         _ if post_file::is_file(stored) => Shown::MISSING,
         _ => Shown::PICTURE,
     };
-    seen.borrow_mut().insert(stored.to_owned(), shown);
+    seen.lock().insert(stored.to_owned(), shown);
     shown
 }
 
@@ -110,7 +110,7 @@ impl Core {
     pub(crate) fn shown(&self, item: &Attached) -> Shown {
         match item {
             Attached::Stored(name) => self.attached(name),
-            Attached::Linked(path) => self.post_files.borrow_mut().linked(path),
+            Attached::Linked(path) => self.post_files.lock().linked(path),
         }
     }
 

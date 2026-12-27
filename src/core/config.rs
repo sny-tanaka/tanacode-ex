@@ -463,7 +463,7 @@ impl Core {
         self.l = L10n::load(is_ja);
         crate::locale::set_japanese(is_ja);
         // 訳すのは画面が日本語のときだけ（訳す先は日本語）。
-        self.translations.get_mut().set_enabled(is_ja);
+        self.translations.lock().set_enabled(is_ja);
         self.effects.push(Effect::LanguageChanged);
         written
     }

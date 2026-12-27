@@ -506,13 +506,13 @@ pub(crate) struct Core {
     /// エージェントごとのウォークスルー。
     pub walkthroughs: crate::walkthrough::Walkthroughs,
     /// 会話と投稿の訳文。描きながら頼むので、読むだけの所からも変えられるようにする。
-    pub translations: std::cell::RefCell<crate::translate::Translations>,
+    pub translations: crate::shared::Shared<crate::translate::Translations>,
     /// 読めなかったプラグインと、CLI への依頼。
     pub plugins: plugins::Plugins,
     /// 投稿の本文と、付いたファイルのパスが実在するかの覚え。描きながら頼むので、読むだけの所からも変えられるようにする。
-    pub post_files: std::cell::RefCell<crate::post_files::Store>,
+    pub post_files: crate::shared::Shared<crate::post_files::Store>,
     /// 保存先のファイルの、画面に出す中身（名前ごと。初めて出すときに調べる）。
-    pub attached_shown: std::cell::RefCell<HashMap<String, crate::post_file::Shown>>,
+    pub attached_shown: crate::shared::Shared<HashMap<String, crate::post_file::Shown>>,
     /// 停止を押して、終わるのを待っているバックグラウンドのコマンドの ID。
     pub task_stopping: HashSet<String>,
     /// スマホの待ち受け（API サーバー）とのやり取り。
@@ -702,7 +702,7 @@ impl Core {
             walkthroughs: Default::default(),
             plugins: Default::default(),
             // 使うかは画面の言葉で決まる（`load_translations`）。
-            translations: std::cell::RefCell::new(crate::translate::Translations::new(false)),
+            translations: crate::shared::Shared::new(crate::translate::Translations::new(false)),
             post_files: Default::default(),
             attached_shown: Default::default(),
             task_stopping: HashSet::new(),

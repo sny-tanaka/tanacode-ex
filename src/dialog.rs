@@ -118,6 +118,7 @@ pub(crate) struct Dialog<'a> {
     dirty: bool,
     steps: Option<(usize, usize)>,
     focus_close: bool,
+    without_close: bool,
 }
 
 impl<'a> Dialog<'a> {
@@ -136,6 +137,7 @@ impl<'a> Dialog<'a> {
             dirty: false,
             steps: None,
             focus_close: false,
+            without_close: false,
         }
     }
 
@@ -152,6 +154,7 @@ impl<'a> Dialog<'a> {
             dirty: false,
             steps: None,
             focus_close: false,
+            without_close: false,
         }
     }
 
@@ -170,6 +173,12 @@ impl<'a> Dialog<'a> {
     /// 開いた直後のフォーカスを × に置きます（危ない決定の確認で、Enter の押し間違いで消さない）。
     pub(crate) fn focus_close(mut self) -> Self {
         self.focus_close = true;
+        self
+    }
+
+    /// × を出しません（閉じても続けられないとき）。
+    pub(crate) fn without_close(mut self) -> Self {
+        self.without_close = true;
         self
     }
 
@@ -223,7 +232,7 @@ impl<'a> Dialog<'a> {
                         ui,
                         icon,
                         title,
-                        self.close_label,
+                        (!self.without_close).then_some(self.close_label),
                         self.steps,
                         self.focus_close && opening,
                     );
@@ -381,11 +390,12 @@ impl DialogUi<'_> {
 }
 
 /// 見出しの帯（高さ 48・内側 左 16 右 8・アイコン 18 → 題 15/600 → 段の印 → ×）。× が押されたら真。
+/// `close_label` が無ければ × を出しません。
 fn header(
     ui: &mut Ui,
     icon: Icon,
     title: &str,
-    close_label: &str,
+    close_label: Option<&str>,
     steps: Option<(usize, usize)>,
     focus_close: bool,
 ) -> bool {
@@ -456,15 +466,18 @@ fn header(
         galley,
         theme::TEXT_HEADING,
     );
-    let close = ui
-        .scope_builder(UiBuilder::new().max_rect(close_rect), |ui| {
-            icon_button(ui, Icon::Close, ButtonStyle::Ghost, close_label, true)
+    let close = close_label.map(|label| {
+        ui.scope_builder(UiBuilder::new().max_rect(close_rect), |ui| {
+            icon_button(ui, Icon::Close, ButtonStyle::Ghost, label, true)
         })
-        .inner;
-    // 見出しの × にトーストを重ねない（窓が低く、トーストをダイアログの上の端に重ねて出すとき）。
-    crate::toast::keep_out(ui.ctx(), close.rect);
-    if focus_close {
-        close.request_focus();
+        .inner
+    });
+    if let Some(close) = &close {
+        // 見出しの × にトーストを重ねない（窓が低く、トーストをダイアログの上の端に重ねて出すとき）。
+        crate::toast::keep_out(ui.ctx(), close.rect);
+        if focus_close {
+            close.request_focus();
+        }
     }
     ui.painter().hline(
         rect.x_range(),
@@ -472,7 +485,7 @@ fn header(
         Stroke::new(1.0, theme::BORDER_STRONG),
     );
     ui.add_space(LINE);
-    close.clicked()
+    close.is_some_and(|close| close.clicked())
 }
 
 /// 決まった四角に絵（アバターなど）を描く関数。

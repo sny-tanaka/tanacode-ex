@@ -12,8 +12,8 @@ use crate::core::usage::{
 };
 use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Clock,
-    Command, Core, Effect, Failure, LastSave, MasterSwapBlock, NoticeTarget, OpenConversations,
-    QuitAnswer, SYNC_TICK, ScheduleChange, Screen, ScreenCore, SecretCard, Shown, ShownList,
+    Command, Core, CoreSide, Effect, Failure, LastSave, MasterSwapBlock, NoticeTarget,
+    OpenConversations, QuitAnswer, SYNC_TICK, ScheduleChange, Screen, SecretCard, Shown, ShownList,
     Stored, ToolRow, ToolState, ViewedPlace, WorkflowView, aside_title, background_news_text,
     body_preview, command_detail, entry, first_line, head_hidden, local_parts, master_note_text,
     one_line, os_locales, permission_title_key, persona_tools, post_clock, settings_workspace,
@@ -50,6 +50,7 @@ use crate::scheduled::By;
 #[cfg(test)]
 use crate::store::{Delivery, DeliveryReason};
 use crate::virtual_rows::{self, VirtualRows};
+use crate::wake::{Sleeper, install_for};
 use crate::{
     ProviderKind,
     avatar::{self, Avatar},
@@ -1166,7 +1167,11 @@ struct AddAgents {
 
 pub(crate) struct TanacodeApp {
     /// 画面から切り離したデータと処理。最初に手放し、非同期の実行環境（`Core::rt`）をほかのフィールドより先に止める。
-    core: ScreenCore,
+    core: CoreSide,
+    /// 終了の途中の様子。
+    closing: closing::Closing,
+    /// 下書きを保存する順番（コアと同じ物）。
+    draft_order: crate::core::SaveOrder,
     /// コアが公開した状態。コアを直接読む所を、場所ごとにこちらへ替えていく（`crate::core::public`）。
     public: Arc<Public>,
     /// フレームの途中か（公開した状態が、コアより 1 フレーム古くてよい間）。
@@ -1606,7 +1611,23 @@ impl TanacodeApp {
         {
             app.notify_error(app.public.l.t("update_failed_last_time"));
         }
+        app.run_core_on_thread(crate::tools::stop_all_groups)
+            .expect("コアのスレッドを作成できません");
         app
+    }
+
+    /// コアを専用のスレッドに渡して動かし始めます。ここからは、画面がコアを直接使うことはできません。
+    fn run_core_on_thread(&mut self, stop_groups: fn()) -> std::io::Result<()> {
+        // 起動の処理で変わった物と、頼まれたことを先に反映する。
+        self.receive();
+        let screen = self.screen_at(self.screen_now(), true);
+        let public = Arc::clone(&self.public);
+        let repaint = repaint_of(&self.ctx);
+        self.core
+            .run_on_thread(public, screen, repaint, stop_groups)?;
+        // コアだけを起こす物では、画面を描き直さない。
+        self._wake_installed = wake_screen(&self.ctx, Sleeper::Screen);
+        Ok(())
     }
 
     /// 保存済みの設定から画面を組み立てます（通信はしません）。会話は保存しません。
@@ -1644,10 +1665,7 @@ impl TanacodeApp {
         provider::server_settings_changed(None, &settings.connections);
         // 裏から出来事が届いたら、画面を起こす（何もしていないときは決まった間隔で描き直さないため）。
         // 札は画面が持ち、画面を捨てたら外す。
-        let wake_installed = {
-            let ctx = ctx.clone();
-            crate::wake::install(move || ctx.request_repaint())
-        };
+        let wake_installed = wake_screen(ctx, Sleeper::Both);
         let l = L10n::load(is_ja);
         crate::locale::set_japanese(is_ja);
         // ツールが作った画像と PDF のうち、どの保存した会話も指していない古い物を裏で片付ける（データのフォルダが
@@ -1669,12 +1687,12 @@ impl TanacodeApp {
             });
         // メモは、データベースを開けたときだけファイルに置く（開けなければ、この起動の間だけ）。
         let terminals = crate::terminal::Terminals::default();
-        terminals.set_repaint(repaint_of(ctx));
+        terminals.set_repaint(repaint_both(ctx));
         let browsers = crate::browser::Browsers::new(data_dir.clone());
         browsers.set_credential_links(&settings.credential_links);
         browsers.set_hosts(&settings.browser_hosts);
         let background = crate::background::Background::default();
-        background.set_repaint(repaint_of(ctx));
+        background.set_repaint(repaint_both(ctx));
         // 裏の作業の出力は、データ領域の一時の置き場のファイルに書く（メモリには終わりだけ。前の起動の物は片付ける）。
         if let Some(dir) = data_dir.as_deref() {
             background.set_output_dir(crate::background::output_dir_in(dir));
@@ -1872,7 +1890,9 @@ impl TanacodeApp {
             shown_place: ShownPlace::default(),
             row_heights: virtual_rows::Registry::default(),
             row_heights_epoch: 0,
-            core: core.for_screen(),
+            draft_order: core.draft_order.clone(),
+            closing: closing::Closing::default(),
+            core: core.into(),
             public,
             #[cfg(all(test, debug_assertions))]
             drawing: false,
@@ -2061,7 +2081,7 @@ impl TanacodeApp {
         };
         app.notify_lost("attach_lost_on_quit", &lost_attachments);
         // コアが起動の処理で知らせたこと。
-        app.show_effects();
+        app.receive();
         let public = app.snapshot();
         app.remote_form.url = public.settings.remote_url.clone();
         app.remote_form.port = public.settings.remote_port.to_string();
@@ -2421,7 +2441,7 @@ impl TanacodeApp {
 
     /// コアに操作を頼みます。結果は、次のフレームの公開した状態か [`Effect`] で届きます。
     ///
-    /// 今は同じスレッドですぐに行いますが、コアが別のスレッドになっても同じ書き方で動くよう、結果をその場で読みません。
+    /// コアは別のスレッドで動くので、結果をその場では読めません。
     fn request(&mut self, command: Command) {
         // 操作の前に直接変えた分が、操作の結果に紛れないようにする。
         #[cfg(all(test, debug_assertions))]
@@ -2430,7 +2450,9 @@ impl TanacodeApp {
         self.core.request(command, shown);
         #[cfg(all(test, debug_assertions))]
         {
-            self.asked = Some(Public::of(&self.core));
+            if let CoreSide::Here(core) = &self.core {
+                self.asked = Some(Public::of(core));
+            }
         }
         self.ctx.request_repaint();
     }
@@ -2446,10 +2468,13 @@ impl TanacodeApp {
     /// 頼んだ操作だけによる違いは、本番でも次のフレームまで見えないので通します。
     #[cfg(all(test, debug_assertions))]
     fn check_public(&self) {
-        if !self.drawing && self.public.differs(&self.core).is_some() {
+        if let CoreSide::Here(core) = &self.core
+            && !self.drawing
+            && self.public.differs(core).is_some()
+        {
             let after = self.asked.as_ref().unwrap_or(&self.public);
             assert_eq!(
-                after.differs(&self.core),
+                after.differs(core),
                 None,
                 "公開する前に読みました（コアを直接変えたら update_public を呼ぶ）"
             );
@@ -2480,6 +2505,18 @@ impl TanacodeApp {
 
     fn shown_now(&self) -> Shown {
         self.shown_at(self.screen_now())
+    }
+
+    /// コアの処理を進めるために伝える、画面の今の様子。
+    fn screen_at(&self, now: f64, focused: bool) -> Screen {
+        Screen {
+            shown: self.shown_at(now),
+            focused,
+            bottom: self.read_bottom.clone(),
+            open: self.open_conversations(),
+            ranges: self.shown_ranges(),
+            close: None,
+        }
     }
 
     /// 中央に出していた物が、一覧から無くなったか。
@@ -2652,7 +2689,9 @@ impl TanacodeApp {
         self.on_core(|core| core.answer_card(index, post, reply));
     }
 
-    /// コアの処理が画面に頼んだことを、頼まれた順に行います。
+    /// コアの処理が画面に頼んだことを、頼まれた順に行います。製品では、閉じる要求への答えを捨てないよう、フレームの始めに
+    /// 1 回だけ `receive` で受け取ります。
+    #[cfg(test)]
     fn show_effects(&mut self) {
         self.receive();
     }
@@ -4017,6 +4056,7 @@ impl TanacodeApp {
     ///
     /// 入力欄に戻した画像の、保存先の写し（`returned_images`）は、文と添付をすべて書けたときに消します。
     fn save_drafts(&mut self) {
+        let number = self.draft_order.number();
         let (drafts, written, failed) = self.stored_drafts();
         self.draft_seen = (self.draft_signature(), None);
         // 書けない間は保存のたびに知らせず、書けるようになるまで 1 回だけ知らせる。
@@ -4026,6 +4066,7 @@ impl TanacodeApp {
         }
         let returned = std::mem::take(&mut self.returned_images);
         self.request(Command::Input(InputCommand::SaveDrafts {
+            number,
             drafts,
             returned,
             written,
@@ -4035,12 +4076,13 @@ impl TanacodeApp {
     /// 終了してよいときに、コアが自分の保存に続けて行う保存（下書きと見ていた場所）。閉じないこともあるので、下書きを
     /// 保存済みとは記録しません。
     fn last_save(&self) -> LastSave {
+        let number = self.draft_order.number();
         let (drafts, written, _) = self.stored_drafts();
         let returned = self.returned_images.clone();
         let place = self.last_place();
         Box::new(move |core| {
             // 失敗は `Effect` で知らせる。
-            let _ = core.save_drafts(&drafts, returned, written);
+            let _ = core.save_drafts(number, &drafts, returned, written);
             if let (Some(dir), Some(place)) = (&core.data_dir, place) {
                 place.save(dir);
             }
@@ -5441,14 +5483,7 @@ impl TanacodeApp {
             self.core.close(self.editor.unsaved(), save);
         }
         self.focused = focused;
-        self.core.look(Screen {
-            shown: self.shown_at(now),
-            focused,
-            bottom: self.read_bottom.clone(),
-            open: self.open_conversations(),
-            ranges: self.shown_ranges(),
-            close: None,
-        });
+        self.core.look(self.screen_at(now, focused));
         let (files_changed, quit) = self.receive();
         self.follow_core(files_changed);
         quit
@@ -11053,8 +11088,6 @@ impl TanacodeApp {
         let mut search = std::mem::take(&mut self.post_search);
         self.post_search_body(ui, &mut search);
         self.post_search = search;
-        // 検索できなかったことを知らせる。
-        self.show_effects();
     }
 
     fn post_search_body(&mut self, ui: &mut Ui, search: &mut crate::post_search::PostSearch) {
@@ -11812,8 +11845,9 @@ impl TanacodeApp {
             QuitAnswer::Ready => {
                 // 消えるのを待っていた「元に戻す」は、もう受けない。
                 self.toasts.drain_pending();
-                // 閉じる要求を送った後に、選んだファイルなどが欄に加わっていれば、その分も保存する。
-                if self.draft_signature() != self.draft_seen.0 {
+                // 閉じる要求を送った後に、選んだファイルなどが欄に加わっていれば、その分も保存する。答えを待つ間の
+                // フレームで変わったことに気づき、保存を待っている分もある。
+                if self.draft_seen.1.is_some() || self.draft_signature() != self.draft_seen.0 {
                     self.save_drafts();
                 }
             }
@@ -14036,157 +14070,160 @@ impl TanacodeApp {
             .corner_radius(tokens::radius(tokens::R_SM))
             .inner_margin(tokens::pad(tokens::SP_12, tokens::SP_12))
             .show(ui, |ui| {
-                hold_input(ui, waiting);
-                let inner = width - 2.0 * tokens::SP_12;
-                ui.set_width(inner);
-                ui.label(secondary(self.public.l.t(if form.editing.is_some() {
-                    "connection_edit"
-                } else {
-                    "connection_add"
-                })));
-                ui.add_space(tokens::SP_4);
-                field_label(ui, self.public.l.t("connection_kind"));
-                let mut kind = form.kind;
-                ui.add_enabled_ui(form.editing.is_none(), |ui| {
-                    let items = ProviderKind::ALL
-                        .into_iter()
-                        .map(|candidate| {
-                            SelectItem::new(
-                                candidate,
-                                Mark::Icon(kind_icon(candidate)),
-                                candidate.label(),
-                            )
-                        })
-                        .collect();
-                    Select::new("connection_kind", items)
-                        .width(inner)
-                        .show(ui, &mut kind);
-                });
-                form.kind = kind;
-                field_label(ui, self.public.l.t("connection_name"));
-                TextField::single(&mut form.name)
-                    .hint(form.kind.label())
-                    .width(inner)
-                    .show(ui);
-                if form.kind == ProviderKind::Compatible {
-                    field_label(ui, self.public.l.t("endpoint"));
-                    TextField::new(&mut form.base_url, FieldKind::Url)
-                        .hint("https://…/v1")
-                        .width(inner)
-                        .show(ui);
-                    note(ui, self.public.l.t("endpoint_help"));
-                    // サーバーを使うときだけ動かす（起動コマンドと、使わずに止めるまでの時間）。
-                    field_label(ui, self.public.l.t("server_command"));
-                    TextField::new(&mut form.server.command, FieldKind::Command)
-                        .hint("~/llm/start.sh")
-                        .width(inner)
-                        .show(ui);
-                    note(ui, self.public.l.t("server_command_help"));
-                    field_label(ui, self.public.l.t("server_idle"));
-                    let label = |minutes: u32| match minutes {
-                        0 => self.public.l.t("server_idle_off"),
-                        _ => self
-                            .public
-                            .l
-                            .t("live_idle_minutes")
-                            .replace("{minutes}", &minutes.to_string()),
-                    };
-                    let items = provider::SERVER_IDLE_CHOICES
-                        .into_iter()
-                        .map(|minutes| SelectItem::new(minutes, Mark::None, label(minutes)))
-                        .collect();
-                    let current = label(form.server.idle_minutes);
-                    Select::new("server_idle", items)
-                        .width(inner)
-                        .current_label(current)
-                        .show(ui, &mut form.server.idle_minutes);
-                    note(ui, self.public.l.t("server_idle_help"));
-                }
-                if form.kind.accepts_key() {
-                    field_label(ui, self.public.l.t("api_key"));
-                    let hint = if form.editing.is_some() {
-                        self.public.l.t("api_key_keep")
+                // 待つ間も「キャンセル」は押せるよう、欄だけを使えなくする。
+                ui.scope(|ui| {
+                    hold_input(ui, waiting);
+                    let inner = width - 2.0 * tokens::SP_12;
+                    ui.set_width(inner);
+                    ui.label(secondary(self.public.l.t(if form.editing.is_some() {
+                        "connection_edit"
                     } else {
-                        String::new()
-                    };
-                    TextField::single(&mut form.key)
-                        .password(true)
-                        .hint(hint)
+                        "connection_add"
+                    })));
+                    ui.add_space(tokens::SP_4);
+                    field_label(ui, self.public.l.t("connection_kind"));
+                    let mut kind = form.kind;
+                    ui.add_enabled_ui(form.editing.is_none(), |ui| {
+                        let items = ProviderKind::ALL
+                            .into_iter()
+                            .map(|candidate| {
+                                SelectItem::new(
+                                    candidate,
+                                    Mark::Icon(kind_icon(candidate)),
+                                    candidate.label(),
+                                )
+                            })
+                            .collect();
+                        Select::new("connection_kind", items)
+                            .width(inner)
+                            .show(ui, &mut kind);
+                    });
+                    form.kind = kind;
+                    field_label(ui, self.public.l.t("connection_name"));
+                    TextField::single(&mut form.name)
+                        .hint(form.kind.label())
                         .width(inner)
                         .show(ui);
-                    note(ui, self.public.l.t("billing"));
-                }
-                if form.kind == ProviderKind::Claude {
-                    field_label(ui, self.public.l.t("claude_dir"));
-                    ui.horizontal(|ui| {
-                        // 欄の幅はボタンの残り（決め打ちにすると、字の長いボタンで行がカードを押し広げる）。
-                        let pick = self.public.l.t("claude_dir_pick");
-                        let button = crate::icons::text_button_width(ui.ctx(), &pick);
-                        let room = inner - button.ceil() - ui.spacing().item_spacing.x;
-                        TextField::new(&mut form.claude_dir, FieldKind::Path)
-                            .hint("~/.claude")
-                            .width(room.max(80.0))
+                    if form.kind == ProviderKind::Compatible {
+                        field_label(ui, self.public.l.t("endpoint"));
+                        TextField::new(&mut form.base_url, FieldKind::Url)
+                            .hint("https://…/v1")
+                            .width(inner)
                             .show(ui);
-                        if icon_text_button(ui, Icon::Folder, &pick).clicked() {
-                            self.pick_field(picker::Form::Connection);
-                        }
-                    });
-                    note(ui, self.public.l.t("claude_dir_help"));
-                    // 接続の色（tanacode のプロファイルの色）。Claude の接続が 2 つ以上あると、一覧などに点で出る。
-                    field_label(ui, self.public.l.t("profile_color"));
-                    let choices: Vec<_> = crate::settings::ProfileColor::ALL
-                        .into_iter()
-                        .map(|color| {
-                            (
-                                color,
-                                tokens::profile_color(color),
-                                self.public.l.t(color.label_key()),
-                            )
-                        })
-                        .collect();
-                    if let Some(color) = widgets::color_choices(ui, &choices, form.color) {
-                        form.color = color;
+                        note(ui, self.public.l.t("endpoint_help"));
+                        // サーバーを使うときだけ動かす（起動コマンドと、使わずに止めるまでの時間）。
+                        field_label(ui, self.public.l.t("server_command"));
+                        TextField::new(&mut form.server.command, FieldKind::Command)
+                            .hint("~/llm/start.sh")
+                            .width(inner)
+                            .show(ui);
+                        note(ui, self.public.l.t("server_command_help"));
+                        field_label(ui, self.public.l.t("server_idle"));
+                        let label = |minutes: u32| match minutes {
+                            0 => self.public.l.t("server_idle_off"),
+                            _ => self
+                                .public
+                                .l
+                                .t("live_idle_minutes")
+                                .replace("{minutes}", &minutes.to_string()),
+                        };
+                        let items = provider::SERVER_IDLE_CHOICES
+                            .into_iter()
+                            .map(|minutes| SelectItem::new(minutes, Mark::None, label(minutes)))
+                            .collect();
+                        let current = label(form.server.idle_minutes);
+                        Select::new("server_idle", items)
+                            .width(inner)
+                            .current_label(current)
+                            .show(ui, &mut form.server.idle_minutes);
+                        note(ui, self.public.l.t("server_idle_help"));
                     }
-                    note(ui, self.public.l.t("profile_color_help"));
-                    // Remote Control（スマホ・claude.ai からこの接続のエージェントを使う）。説明は 1 行、詳しくはツールチップ。
-                    ui.horizontal(|ui| {
-                        Icon::Phone.show(ui, IconSize::Large, theme::TEXT_SECONDARY);
-                        field_label(ui, self.public.l.t("remote_control_title"));
-                    });
-                    widgets::check_with(
-                        ui,
-                        &mut form.remote_control,
-                        &self.public.l.t("remote_control"),
-                        &self.public.l.t("remote_control_help"),
-                    )
-                    .on_hover_text(self.public.l.t("remote_control_tip"));
-                }
-                if form.kind.uses_cli() {
-                    // CLI の側に登録してある MCP サーバーも使うか（Claude Code・Codex だけ）。
-                    ui.horizontal(|ui| {
-                        Icon::Plug.show(ui, IconSize::Large, theme::TEXT_SECONDARY);
-                        field_label(ui, self.public.l.t("cli_mcp_title"));
-                    });
-                    let (label, help, tip) = if form.kind == ProviderKind::Claude {
-                        (
-                            "cli_mcp_claude",
-                            "cli_mcp_claude_help",
-                            "cli_mcp_claude_tip",
+                    if form.kind.accepts_key() {
+                        field_label(ui, self.public.l.t("api_key"));
+                        let hint = if form.editing.is_some() {
+                            self.public.l.t("api_key_keep")
+                        } else {
+                            String::new()
+                        };
+                        TextField::single(&mut form.key)
+                            .password(true)
+                            .hint(hint)
+                            .width(inner)
+                            .show(ui);
+                        note(ui, self.public.l.t("billing"));
+                    }
+                    if form.kind == ProviderKind::Claude {
+                        field_label(ui, self.public.l.t("claude_dir"));
+                        ui.horizontal(|ui| {
+                            // 欄の幅はボタンの残り（決め打ちにすると、字の長いボタンで行がカードを押し広げる）。
+                            let pick = self.public.l.t("claude_dir_pick");
+                            let button = crate::icons::text_button_width(ui.ctx(), &pick);
+                            let room = inner - button.ceil() - ui.spacing().item_spacing.x;
+                            TextField::new(&mut form.claude_dir, FieldKind::Path)
+                                .hint("~/.claude")
+                                .width(room.max(80.0))
+                                .show(ui);
+                            if icon_text_button(ui, Icon::Folder, &pick).clicked() {
+                                self.pick_field(picker::Form::Connection);
+                            }
+                        });
+                        note(ui, self.public.l.t("claude_dir_help"));
+                        // 接続の色（tanacode のプロファイルの色）。Claude の接続が 2 つ以上あると、一覧などに点で出る。
+                        field_label(ui, self.public.l.t("profile_color"));
+                        let choices: Vec<_> = crate::settings::ProfileColor::ALL
+                            .into_iter()
+                            .map(|color| {
+                                (
+                                    color,
+                                    tokens::profile_color(color),
+                                    self.public.l.t(color.label_key()),
+                                )
+                            })
+                            .collect();
+                        if let Some(color) = widgets::color_choices(ui, &choices, form.color) {
+                            form.color = color;
+                        }
+                        note(ui, self.public.l.t("profile_color_help"));
+                        // Remote Control（スマホ・claude.ai からこの接続のエージェントを使う）。説明は 1 行、詳しくはツールチップ。
+                        ui.horizontal(|ui| {
+                            Icon::Phone.show(ui, IconSize::Large, theme::TEXT_SECONDARY);
+                            field_label(ui, self.public.l.t("remote_control_title"));
+                        });
+                        widgets::check_with(
+                            ui,
+                            &mut form.remote_control,
+                            &self.public.l.t("remote_control"),
+                            &self.public.l.t("remote_control_help"),
                         )
-                    } else {
-                        ("cli_mcp_codex", "cli_mcp_codex_help", "cli_mcp_codex_tip")
-                    };
-                    widgets::check_with(
-                        ui,
-                        &mut form.cli_mcp,
-                        &self.public.l.t(label),
-                        &self.public.l.t(help),
-                    )
-                    .on_hover_text(self.public.l.t(tip));
-                }
-                if let Some(error) = &form.error {
-                    ui.prose(RichText::new(error).color(theme::DANGER));
-                }
+                        .on_hover_text(self.public.l.t("remote_control_tip"));
+                    }
+                    if form.kind.uses_cli() {
+                        // CLI の側に登録してある MCP サーバーも使うか（Claude Code・Codex だけ）。
+                        ui.horizontal(|ui| {
+                            Icon::Plug.show(ui, IconSize::Large, theme::TEXT_SECONDARY);
+                            field_label(ui, self.public.l.t("cli_mcp_title"));
+                        });
+                        let (label, help, tip) = if form.kind == ProviderKind::Claude {
+                            (
+                                "cli_mcp_claude",
+                                "cli_mcp_claude_help",
+                                "cli_mcp_claude_tip",
+                            )
+                        } else {
+                            ("cli_mcp_codex", "cli_mcp_codex_help", "cli_mcp_codex_tip")
+                        };
+                        widgets::check_with(
+                            ui,
+                            &mut form.cli_mcp,
+                            &self.public.l.t(label),
+                            &self.public.l.t(help),
+                        )
+                        .on_hover_text(self.public.l.t(tip));
+                    }
+                    if let Some(error) = &form.error {
+                        ui.prose(RichText::new(error).color(theme::DANGER));
+                    }
+                });
                 ui.add_space(tokens::SP_4);
                 let remove_key = self.public.l.t("remove_key");
                 let cancel_label = self.public.l.t("edit_cancel");
@@ -14325,7 +14362,7 @@ impl TanacodeApp {
                 public.settings.remote_port,
                 crate::remote_app::Link::clone(&public.dialogs.remote_link),
                 |key| public.l.t(key),
-                Some(repaint_of(&self.ctx)),
+                Some(repaint_both(&self.ctx)),
             ));
             crate::remote_push::spawn_sender(
                 &public.runtime,
@@ -18825,12 +18862,34 @@ fn hold_input(ui: &mut Ui, waiting: bool) {
     }
 }
 
+/// 裏から届いた物があったら画面 `ctx` を起こします。返した値を手放すと外れます。
+fn wake_screen(ctx: &egui::Context, sleeper: Sleeper) -> crate::wake::Installed {
+    let repaint = repaint_of(ctx);
+    install_for(sleeper, move |wait| match wait {
+        Some(wait) => repaint.request_repaint_after(wait),
+        None => repaint.request_repaint(),
+    })
+}
+
 /// 画面 `ctx` の描き直しを頼む口。
 pub(crate) fn repaint_of(ctx: &egui::Context) -> crate::wake::Repaint {
     let ctx = ctx.clone();
     crate::wake::Repaint::new(move |wait| match wait {
         Some(wait) => ctx.request_repaint_after(wait),
         None => ctx.request_repaint(),
+    })
+}
+
+/// 画面 `ctx` の描き直しを頼み、コアも進めます。画面が直接読み、コアの処理か公開も必要な物に使います（コマンドの出力と
+/// 終わり、ターミナル、スマホの待ち受け）。
+pub(crate) fn repaint_both(ctx: &egui::Context) -> crate::wake::Repaint {
+    let screen = repaint_of(ctx);
+    crate::wake::Repaint::new(move |wait| {
+        match wait {
+            Some(wait) => screen.request_repaint_after(wait),
+            None => screen.request_repaint(),
+        }
+        crate::wake::wake_core_after(wait);
     })
 }
 
@@ -18880,12 +18939,15 @@ impl eframe::App for TanacodeApp {
     fn on_exit(&mut self) {
         let recorded = self.snapshot().dialogs.remote_link.stall.finish();
         self.save_profile_on_exit();
-        self.request(Command::Quit(QuitCommand::Shutdown));
-        self.show_effects();
+        self.stop_core();
         // ここまでに書き終えていなければ、少しだけ待つ。
         let _ = recorded.recv_timeout(std::time::Duration::from_millis(200));
         #[cfg(target_os = "macos")]
         crate::cef_host::quit();
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.hold_events(input);
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -18940,6 +19002,9 @@ impl TanacodeApp {
                 viewport.close_requested(),
             )
         });
+        if self.settle_crash(ctx, close_requested) {
+            return;
+        }
         let public = self.snapshot();
         if public.leaving {
             return;
@@ -18976,8 +19041,13 @@ impl TanacodeApp {
         if self.activation.take() {
             crate::single_instance::bring_to_front(ctx);
         }
-        // 閉じる前に、動いている会話も含めて残す。
-        if let Some(answer) = quit {
+        self.hold_close(ctx, close_requested);
+        // 閉じる前に、動いている会話も含めて残す。待たずに終了すると決めた後に届いた答えでは、閉じるのを取り消さない。
+        if let Some(answer) = quit.filter(|_| !self.closing.abandoned) {
+            // 答えを待つ間は閉じるのを取り消していたので、閉じてよければもう一度頼む。
+            if answer == QuitAnswer::Ready && !close_requested {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             self.answer_close(ctx, answer);
             // 閉じてよいかを確認するダイアログは、隠れたままでは見えない。
             if hidden && (self.quit_dialog || self.quit_busy_dialog) {
@@ -19041,6 +19111,9 @@ impl TanacodeApp {
 
     /// 表示中のフレームを描きます。`advance` のあとに呼ばれます。
     fn show(&mut self, ui: &mut Ui) {
+        if self.core_lost_view(ui) {
+            return;
+        }
         let public = self.snapshot();
         let _span = public.dialogs.remote_link.stall.show();
         self.open_dropped_files(ui.ctx());
@@ -38036,9 +38109,10 @@ mod tests {
             .iter()
             .map(|channel| channel.id.clone())
             .collect();
+        let core = &mut *app.core;
         let parts = read_drafts(
-            app.core.db.as_mut(),
-            app.core.post_images_dir.as_deref(),
+            core.db.as_mut(),
+            core.post_images_dir.as_deref(),
             Some(&channel_ids),
         );
         app.drafts = parts.drafts;
@@ -38348,9 +38422,9 @@ mod tests {
         let again = read_saved(Some(&mut db), Some(&live));
         assert!(again.is_open(&post));
         // 起動したとき、もう無い投稿の行（孤児）は片付ける。チャンネルを読めなければ片付けない
-        app.core
-            .saved
-            .save("gone-post", &app.core.channels[0].id.clone(), 0);
+        let core = &mut *app.core;
+        core.saved
+            .save("gone-post", &core.channels[0].id.clone(), 0);
         app.save_saved();
         assert_eq!(read_saved(Some(&mut db), None).all().len(), 2);
         assert_eq!(read_saved(Some(&mut db), Some(&live)).all().len(), 1);
@@ -38423,13 +38497,11 @@ mod tests {
         let user_post =
             app.core.channels[0].post(Member::User, "消す投稿".to_owned(), None, Vec::new());
         let now = store::now_secs();
-        app.core
-            .saved
-            .remind(&user_post, &app.core.channels[0].id.clone(), now, now);
-        app.core.channels[0]
-            .delete(&user_post, &Member::User)
-            .unwrap();
-        app.core.notices.clear();
+        let core = &mut *app.core;
+        core.saved
+            .remind(&user_post, &core.channels[0].id.clone(), now, now);
+        core.channels[0].delete(&user_post, &Member::User).unwrap();
+        core.notices.clear();
         app.saved_tick(now);
         assert!(app.core.notices.is_empty());
         // チャンネルを本当に消すと、その中の印も外す
@@ -38723,8 +38795,9 @@ mod tests {
         let mut app = drafts_app(dir.path(), data.path());
         app.save_channel(0);
         let root = app.core.channels[0].post(Member::User, "税率の件".to_owned(), None, Vec::new());
-        app.core.channels[0].post(
-            Member::Agent(app.core.agents[0].key.clone()),
+        let core = &mut *app.core;
+        core.channels[0].post(
+            Member::Agent(core.agents[0].key.clone()),
             "見ます".to_owned(),
             Some(root.clone()),
             Vec::new(),
@@ -39001,8 +39074,9 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         let root = app.core.channels[0].post(Member::User, "税率の件".to_owned(), None, Vec::new());
-        app.core.channels[0].post(
-            Member::Agent(app.core.agents[0].key.clone()),
+        let core = &mut *app.core;
+        core.channels[0].post(
+            Member::Agent(core.agents[0].key.clone()),
             "見ます".to_owned(),
             Some(root.clone()),
             Vec::new(),
@@ -45311,9 +45385,10 @@ mod tests {
         let (mut harness, [source, _], _dir) = quote_screen();
         let app = harness.state_mut();
         app.core.settings.user_name = "me".to_owned();
-        let changed = app.core.channels[0].edit(
+        let core = &mut *app.core;
+        let changed = core.channels[0].edit(
             &source,
-            &Member::Agent(app.core.agents[1].key.clone()),
+            &Member::Agent(core.agents[1].key.clone()),
             "@me 直した元".to_owned(),
         );
         assert_eq!(changed, Ok(true));
@@ -45495,11 +45570,12 @@ mod tests {
         let mut app = ollama_app(dir.path());
         app.invite_new_agent(0, None, Some("front".to_owned()));
         app.core.agents[1].busy = true;
-        app.core.archived_agents.insert(
+        let core = &mut *app.core;
+        core.archived_agents.insert(
             "gone-1".to_owned(),
             ArchivedAgent {
                 name: "gone".to_owned(),
-                channel: app.core.channels[0].id.clone(),
+                channel: core.channels[0].id.clone(),
                 icon: None,
                 departed: true,
                 left_at: store::now_secs(),
@@ -47521,9 +47597,8 @@ mod tests {
         shrink_to(&mut app.core.channels[0], first);
         if saved {
             let id = app.core.channels[0].id.clone();
-            app.core
-                .saved_posts
-                .insert(id, app.core.channels[0].posts.rev());
+            let core = &mut *app.core;
+            core.saved_posts.insert(id, core.channels[0].posts.rev());
         }
     }
 
@@ -49649,15 +49724,15 @@ mod tests {
         assert!(app.open_thread.is_none());
         // 送り口を外したので、次に送ると糸を立て直す。もう一度止まった形にする。
         app.core.window.stop_thread_for_test();
-        app.core
-            .window
+        let core = &mut *app.core;
+        core.window
             .pretend_sent_for_test(crate::post_window::Job::Widen(
                 crate::post_window::WidenJob {
                     channel: id.clone(),
                     from: 200,
                     to: 800,
-                    since: app.core.edit_seq,
-                    generation: app.core.window_generation,
+                    since: core.edit_seq,
+                    generation: core.window_generation,
                 },
             ));
         assert!(app.core.window.widening(&id));
@@ -60252,26 +60327,25 @@ mod tests {
         let index = app.core.agents.len() - 1;
         let key = app.core.agents[index].key.clone();
         // 動いている間に届いたメンションが、受け箱に残っている
-        app.core.agents[index]
-            .inbox
-            .push_back(crate::store::Delivery {
-                parts: Default::default(),
-                header: String::new(),
-                text: "見てください".to_owned(),
-                prompt: "見てください".to_owned(),
-                channel: app.core.channels[0].id.clone(),
-                post: "p".to_owned(),
-                images: Vec::new(),
-                after_update: false,
-                grant: None,
-                skill: None,
-                typed_shown: false,
-                mcp_prompt: None,
-                mcp_resources: Vec::new(),
-                read_posts: Vec::new(),
-                quotes: Vec::new(),
-                reason: DeliveryReason::Mention,
-            });
+        let core = &mut *app.core;
+        core.agents[index].inbox.push_back(crate::store::Delivery {
+            parts: Default::default(),
+            header: String::new(),
+            text: "見てください".to_owned(),
+            prompt: "見てください".to_owned(),
+            channel: core.channels[0].id.clone(),
+            post: "p".to_owned(),
+            images: Vec::new(),
+            after_update: false,
+            grant: None,
+            skill: None,
+            typed_shown: false,
+            mcp_prompt: None,
+            mcp_resources: Vec::new(),
+            read_posts: Vec::new(),
+            quotes: Vec::new(),
+            reason: DeliveryReason::Mention,
+        });
         app.archive_agent(index);
         drop(app);
         let mut app = open_store(dir.path(), data.path());
@@ -62360,6 +62434,10 @@ mod composer;
 /// 人が添えるファイル（入力欄で持つ形・添える道・送るときの置き方・カード）。
 #[path = "attach.rs"]
 mod attach;
+
+/// 終了の間と、コアが動いていないときの画面。
+#[path = "closing.rs"]
+mod closing;
 
 /// ファイルやフォルダの選択（画面のスレッドを止めないシート）。
 #[path = "picker.rs"]

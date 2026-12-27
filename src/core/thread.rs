@@ -145,7 +145,7 @@ impl CoreThread {
             common: Arc::clone(&common),
         };
         Ok(Self {
-            _wake: install_for(Sleeper::Core, move || waker.wake()),
+            _wake: install_for(Sleeper::Core, move |wait| waker.wake(wait)),
             inbox,
             common,
             ended,
@@ -190,6 +190,21 @@ impl CoreThread {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_effects(&self) -> bool {
+        !self.common.update().effects.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn answered(&self) -> bool {
+        self.common.update().quit.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pretend_waited(&mut self, waited: Duration) {
+        self.closing = self.closing.and_then(|since| since.checked_sub(waited));
+    }
+
     /// コアが panic で止まったか。
     pub(crate) fn crashed(&self) -> bool {
         self.common.crashed.load(Ordering::SeqCst)
@@ -202,18 +217,6 @@ impl CoreThread {
             self.closing = None;
         }
         update
-    }
-
-    /// コアの起こし方。待ち時間を渡すと、その後に起こします。
-    pub(crate) fn waker(&self) -> Repaint {
-        let waker = Waker {
-            inbox: self.inbox.clone(),
-            common: Arc::clone(&self.common),
-        };
-        Repaint::new(move |wait| match wait {
-            None => waker.wake(),
-            Some(wait) => drop(waker.inbox.send(Message::WakeAfter(wait))),
-        })
     }
 
     /// 送った物をすべて行ってから動いている物を止め、スレッドの終わりを `limit` まで待ちます。終わらなければ、残った
@@ -239,8 +242,10 @@ struct Waker {
 }
 
 impl Waker {
-    fn wake(&self) {
-        if !self.common.woken.swap(true, Ordering::SeqCst) {
+    fn wake(&self, wait: Option<Duration>) {
+        if let Some(wait) = wait {
+            let _ = self.inbox.send(Message::WakeAfter(wait));
+        } else if !self.common.woken.swap(true, Ordering::SeqCst) {
             let _ = self.inbox.send(Message::Wake);
         }
     }
@@ -274,7 +279,7 @@ impl Timeline {
 
 /// スレッドで動く側。
 pub(super) struct Runner {
-    core: Core,
+    pub core: Core,
     public: Arc<Public>,
     clock: Timeline,
     /// 画面の最後の様子。
@@ -312,7 +317,8 @@ impl Runner {
             let mut next = self.receive(messages);
             let mut close = None;
             // 待つ時間を頼まれただけなら、その時刻まで進めない（コマンドの出力のたびに 1 周しない）。
-            let mut due = next.is_none();
+            // その時刻を過ぎていれば、頼まれ続けていても進める。
+            let mut due = next.is_none() || self.wake_at.is_some_and(|at| at <= Instant::now());
             for _ in 0..MESSAGES_PER_STEP {
                 let message = next.take().map_or_else(|| messages.try_recv(), Ok);
                 due |= matches!(&message, Ok(message) if !matches!(message, Message::WakeAfter(_)));
@@ -381,7 +387,12 @@ impl Runner {
                 self.retrying = true;
                 self.wake_after(wait);
             }
-            None => self.retrying = false,
+            // 先に読み直せた。画面はまだ、読めなかったままの内容を出している。
+            None => {
+                if std::mem::take(&mut self.retrying) {
+                    self.repaint.request_repaint();
+                }
+            }
         }
     }
 

@@ -4,7 +4,8 @@ use crate::{
     attachment::MAX_IMAGES,
     channel::PostQuote,
     core::{
-        Attachment, Core, Effect, Failure, QueueEnd, ScheduleChange, Shown, Written, of_delivery,
+        Attachment, Core, Effect, Failure, NotSaved, QueueEnd, ScheduleChange, Shown, Written,
+        of_delivery,
     },
     judge::{TextPart, UserText},
     remote_app::QueueAction,
@@ -12,6 +13,9 @@ use crate::{
     store::{self, Delivery},
 };
 use std::{collections::HashSet, path::PathBuf};
+
+/// 画面が自分で下書きを保存している間、終わるのを待つ上限。
+const DRAFT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// 並びが動いた直後や次の作業が始まった直後に、続けて押した 2 回目を受けない時間（秒）。
 pub(crate) const CLICK_SHIELD_SECS: f64 = 0.8;
@@ -22,6 +26,8 @@ pub(crate) enum InputCommand {
     SendScheduled { id: String },
     /// 下書きを保存する（前の物は、すべて置き換える）。
     SaveDrafts {
+        /// 内容を取り出した順番（`SaveOrder::number`）。
+        number: u64,
         drafts: Vec<crate::db::StoredDraft>,
         /// 入力欄に戻した画像の、保存先に残っている写しの名前。
         returned: Vec<String>,
@@ -229,10 +235,11 @@ impl Core {
                 at,
             } => self.stop_from_composer(&agent, &run, held, at),
             InputCommand::SaveDrafts {
+                number,
                 drafts,
                 returned,
                 written,
-            } => self.save_drafts(&drafts, returned, written)?,
+            } => self.save_drafts(number, &drafts, returned, written)?,
             InputCommand::SetFirstFolder(path) => {
                 // 選んでいる間に最初のチャンネルができたら、そのフォルダを変えない。
                 if self.channels.is_empty() {
@@ -350,15 +357,23 @@ impl Core {
     /// 書けなければ、書けるまで覚えておきます。
     pub(crate) fn save_drafts(
         &mut self,
+        number: u64,
         drafts: &[crate::db::StoredDraft],
         returned: Vec<String>,
         written: bool,
     ) -> Result<(), Failure> {
         self.returned_images.extend(returned);
-        if let Some(db) = self.db.as_mut()
-            && let Err(error) = db.save_drafts(drafts)
-        {
-            return Err(self.save_failed(error));
+        if let Some(db) = self.db.as_mut() {
+            let save = || db.save_drafts(drafts);
+            match self.draft_order.save(number, DRAFT_WAIT, save) {
+                Ok(()) => {}
+                // 画面が、もっと新しい内容を保存した。古い内容で画像を片付けない。
+                Err(NotSaved::Older) => return Ok(()),
+                Err(NotSaved::Busy) => {
+                    return Err(self.save_failed(self.l.t("core_drafts_busy")));
+                }
+                Err(NotSaved::Failed(error)) => return Err(self.save_failed(error)),
+            }
         }
         let now: HashSet<String> = drafts.iter().flat_map(|d| d.images.clone()).collect();
         let before = std::mem::replace(&mut self.draft_images, now);

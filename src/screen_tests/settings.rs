@@ -621,6 +621,51 @@ fn 保存の結果を待つ間は_続けて押しても_1_つだけ追加する(
     assert!(harness.state().connection_form.is_some());
 }
 
+#[test]
+fn 接続の保存の結果を待つ間も_キャンセルで閉じられ_失敗したら入力が残って直せる() {
+    for cancel in [true, false] {
+        let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut app = settings_app(dir.path(), data.path(), SettingsPage::Connections);
+        app.connection_form = Some(edit_form(None, "Local"));
+        let ticket = app.saves.begin(SaveForm::Connection);
+        let mut harness = harness(app);
+        if cancel {
+            click(&mut harness, "Cancel");
+            assert!(harness.state().connection_form.is_none());
+            continue;
+        }
+        let write = |harness: &mut Harness<'_, TanacodeApp>, text: &str| {
+            let role = egui::accesskit::Role::TextInput;
+            let mut fields = harness.get_all_by_role(role);
+            let field = fields.find(|field| field.value().as_deref() == Some("Local"));
+            field.unwrap().click();
+            drop(fields);
+            harness.run_steps(2);
+            harness.event(egui::Event::Text(text.to_owned()));
+            harness.run_steps(2);
+        };
+        let name = |harness: &Harness<'_, TanacodeApp>| {
+            let form = harness.state().connection_form.as_ref();
+            form.unwrap().name.clone()
+        };
+        write(&mut harness, "2");
+        assert_eq!(name(&harness), "Local");
+        harness
+            .state_mut()
+            .show_settings_effect(SettingsEffect::Saved {
+                ticket,
+                result: Err(SaveRefusal {
+                    gone: false,
+                    reason: "断られた".to_owned(),
+                }),
+            });
+        harness.run_steps(2);
+        assert_eq!(name(&harness), "Local");
+        write(&mut harness, "2");
+        assert_eq!(name(&harness).chars().count(), 6);
+    }
+}
+
 /// コアが別のスレッドで動くと、頼んでから変わった名前が見えるまでに何フレームも描くことがある。
 #[test]
 fn 設定の自分の名前は_保存の結果を待つ間は重ねて頼まない() {

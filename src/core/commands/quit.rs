@@ -25,8 +25,6 @@ pub(crate) enum QuitCommand {
     QuitWithoutUpdate,
     /// 作業中のエージェントをすぐに止める。
     StopNow,
-    /// ウィンドウが閉じたので、動いている物をすべて止める。
-    Shutdown,
 }
 
 impl Core {
@@ -40,7 +38,6 @@ impl Core {
             QuitCommand::CancelWait => self.cancel_update_wait(),
             QuitCommand::QuitWithoutUpdate => self.quit_without_update(),
             QuitCommand::StopNow => self.stop_now_for_update(),
-            QuitCommand::Shutdown => self.shutdown(),
         }
     }
 }

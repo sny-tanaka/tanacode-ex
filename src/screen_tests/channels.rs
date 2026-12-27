@@ -537,12 +537,13 @@ fn 頼んだ投稿がもう範囲に入っていれば_待つのをやめて_未
 #[test]
 fn 予約が変わったら_順番待ちの理由を同じフレームで新しくする() {
     let (mut app, [first, second], _dir) = app();
-    let agent = &mut app.core.agents[1];
+    let core = &mut *app.core;
+    let agent = &mut core.agents[1];
     agent.busy = true;
     agent.run_id = store::new_id();
     agent.cancel = Some(runtime::cancel_pair().0);
     let key = agent.key.clone();
-    agent.origin_post = Some((app.core.channels[0].id.clone(), second));
+    agent.origin_post = Some((core.channels[0].id.clone(), second));
     let text = "@a お願いします".to_owned();
     app.publish(0, Member::User, text, Some(first.clone()), 1.0);
     app.update_public();

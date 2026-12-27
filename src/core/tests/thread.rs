@@ -301,6 +301,46 @@ fn 時間を決めて起こされたら_その時刻までは進めない() {
 }
 
 #[test]
+fn 読めない会話の読み直しは期限に入れ_終了が決まった後は頼まない() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_with_agent(dir.path());
+    // 会話を読めないまま、まだ当てていない出来事が残っている。
+    core.agents[0].unapplied.push_back(UiEvent::Finished);
+    core.agents[0].read_retry = Some((1000.0, 1));
+    let (mut runner, _) = runner(core, Repaint::default());
+    runner.step(None);
+    assert!(runner.wake_at.is_some());
+    runner.wake_at = None;
+    // もう過ぎた時刻が残っていても、終了が決まれば回り続けない。
+    runner.core.agents[0].read_retry = Some((0.0, 1));
+    runner.core.quit.leaving = true;
+    runner.step(None);
+    assert_eq!(runner.wake_at, None);
+}
+
+/// 画面からもエージェントからも何も届かなくても、消す時刻に起きる。
+#[test]
+fn アーカイブしたら_worktree_を消す時刻を期限に入れる() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut core, _) = core_with_agent(dir.path());
+    let (index, _path) = invite_with_worktree(&mut core, repo.path());
+    assert!(core.archive_agent(index, &mut Shown::default()));
+    let (mut runner, _) = runner(core, Repaint::default());
+    let limit = Duration::from_secs_f64(crate::core::worktrees::AUTO_CLEANUP_DELAY_SECS);
+    let latest = |now: Instant| now + limit + Duration::from_secs(1);
+    // 次に進めても、時刻は残る。
+    for _ in 0..2 {
+        runner.wake_at = None;
+        runner.step(None);
+        let at = runner.wake_at.expect("消す時刻");
+        assert!(at <= latest(Instant::now()));
+    }
+}
+
+#[test]
 fn 投稿を読めなかった後は_読み直す時刻に_1_度だけ起こし_回り続けない() {
     let dir = tempfile::tempdir().unwrap();
     let (mut core, _) = core_with_channel(dir.path());
@@ -337,14 +377,13 @@ fn 時間を決めて起こすと_その後に届いた物を進める() {
     let dir = tempfile::tempdir().unwrap();
     let (core, _) = core_with_channel(dir.path());
     let link = core.remote_app.link();
-    let mac = Mac::start(core);
+    let _mac = Mac::start(core);
     // 起こさずに送る。
     let message = serde_json::json!({ "kind": "settings_open" });
     let (sender, mut answer) = tokio::sync::oneshot::channel();
     let command = ra::parse_screen_command(&message, Answer::to(sender)).unwrap();
     link.commands.send(command).unwrap();
-    let waker = mac.core.waker();
-    waker.request_repaint_after(Duration::from_millis(20));
+    crate::wake::wake_core_after(Some(Duration::from_millis(20)));
     until("返事", || {
         answer.try_recv().is_ok_and(|told| told["state"] == "ready")
     });
@@ -609,12 +648,21 @@ fn スレッドの停止の本体() {
     until("コマンドの開始", || {
         std::fs::read_to_string(dir.join("command")).is_ok_and(|pid| !pid.trim().is_empty())
     });
+    let order = core.draft_order.clone();
     let mut mac = Mac::with_groups(core, crate::tools::stop_all_groups);
     assert_eq!(mac.answer(), QuitAnswer::Ready);
-    // 終了が決まった後に頼んだ保存も、止める前に済ませる。
-    mac.rename(&key, "last");
+    // 終了が決まった後は、新しい操作は行わず、下書きの保存だけを止める前に済ませる。
+    mac.rename(&key, "late");
+    let save = InputCommand::SaveDrafts {
+        number: order.number(),
+        drafts: vec![draft("最後")],
+        returned: Vec::new(),
+        written: true,
+    };
+    mac.core.request(Command::Input(save), Shown::default());
     assert_eq!(mac.core.stop(LIMIT), Stopped::Done);
     assert!(!live.is_open());
     let db = Db::open(&db::path_in(&dir)).unwrap();
-    assert_eq!(db.agent(&key).unwrap().unwrap().name, "last");
+    assert_ne!(db.agent(&key).unwrap().unwrap().name, "late");
+    assert_eq!(db.load_drafts().unwrap()[0].text, "最後");
 }

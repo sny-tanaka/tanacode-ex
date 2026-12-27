@@ -58,7 +58,7 @@ impl TanacodeApp {
                 };
                 let source = crate::remote_contents::watch_target(Some(&place), path)
                     .ok()
-                    .and_then(|path| crate::editor::read_text(&path));
+                    .and_then(|path| crate::review::read_text(&path));
                 let Some(source) = source.filter(|source| *end <= source.lines().count()) else {
                     return json!({ "state": "refused", "reason": self.core.l.t("phone_comment_changed") });
                 };
@@ -159,7 +159,7 @@ impl TanacodeApp {
             .collect();
         let (from, lines) = excerpt(&root.join(&step.path), step);
         let diff = (step.view == View::Diff).then(|| {
-            crate::walkthrough_view::step_diff(root, step).map_or(Value::Null, |patch| {
+            crate::walkthrough::step_diff(root, step).map_or(Value::Null, |patch| {
                 let lines: Vec<Value> = patch
                     .lines
                     .iter()
@@ -199,7 +199,7 @@ impl TanacodeApp {
 fn excerpt(path: &Path, step: &Step) -> (usize, Vec<String>) {
     let from = step.start.saturating_sub(AROUND).max(1);
     let count = (step.end + AROUND + 1).saturating_sub(from).min(MAX_LINES);
-    let text = crate::editor::read_text(path).unwrap_or_default();
+    let text = crate::review::read_text(path).unwrap_or_default();
     let lines = text.lines().skip(from - 1).take(count);
     (from, lines.map(str::to_owned).collect())
 }

@@ -192,7 +192,70 @@ pub(crate) enum WorktreesDone {
     },
 }
 
+/// アーカイブのウィンドウに出すもの。チャンネルと、チャンネルごとのエージェントは別々の窓にします。
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum ArchiveKind {
+    Channels,
+    /// そのチャンネル（ID）のエージェント。
+    Agents(String),
+}
+
+/// アーカイブしたエージェントとチャンネル（ID と名前、新しく閉じた順）。
+#[derive(Default)]
+pub(crate) struct Archived {
+    pub agents: Vec<(String, String)>,
+    pub channels: Vec<(String, String)>,
+    /// 片付けられる worktree のあるエージェント（キー）。一覧を作るときに一度だけ調べる（描くたびにフォルダや DB を見ない）。
+    pub worktrees: HashSet<String>,
+}
+
 impl Core {
+    /// アーカイブしたチャンネルか、チャンネル（ID）のエージェントを、データベースから読んで並べます（新しく閉じた順）。
+    pub(crate) fn archived(&self, kind: &ArchiveKind) -> Archived {
+        let mut agents: Vec<(u64, String, String)> = match kind {
+            ArchiveKind::Channels => Vec::new(),
+            ArchiveKind::Agents(channel) => self
+                .db
+                .as_ref()
+                .and_then(|db| db.load_agents().ok())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|stored| match self.agent_index(&stored.id) {
+                    Some(index) => {
+                        self.agents[index].archived && self.agents[index].channel == *channel
+                    }
+                    None => stored.archived && stored.channel == *channel,
+                })
+                .map(|stored| {
+                    let name = self
+                        .agent_index(&stored.id)
+                        .map(|index| self.agents[index].name.clone())
+                        .unwrap_or(stored.name);
+                    (stored.updated_at, stored.id, name)
+                })
+                .collect(),
+        };
+        let mut channels: Vec<(u64, String, String)> = match kind {
+            ArchiveKind::Agents(_) => Vec::new(),
+            ArchiveKind::Channels => self.closed_archived_channels(),
+        };
+        agents.sort_by_key(|item| std::cmp::Reverse(item.0));
+        channels.sort_by_key(|item| std::cmp::Reverse(item.0));
+        let strip = |list: Vec<(u64, String, String)>| {
+            list.into_iter().map(|(_, id, name)| (id, name)).collect()
+        };
+        let worktrees = agents
+            .iter()
+            .filter(|(_, key, _)| self.archived_worktree(key).is_some())
+            .map(|(_, key, _)| key.clone())
+            .collect();
+        Archived {
+            agents: strip(agents),
+            channels: strip(channels),
+            worktrees,
+        }
+    }
+
     /// 今の「古いアーカイブを消す」の設定（このバージョンの知らない設定は、消さないものとして扱う）。
     pub(crate) fn archive_retention(&self) -> archive_retention::Retention {
         self.settings

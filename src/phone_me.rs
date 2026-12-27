@@ -1,11 +1,12 @@
 //! スマホの「自分」の画面（ステータス・名前とアイコン・自作のスタンプ）と「残高」の画面（利用枠）。
 //!
 //! - 返事を待つ依頼（`remote_app::MeRequest`）です。変える道と検証は、Mac の左下のメニューとプロフィールの画面と同じ物を使います。
-//! - 画像はスマホで小さくした物が届き、Mac の取り込み（`avatar::import_bytes`。正方形に切り抜いて PNG で置く）を通します。
+//! - 画像はスマホで小さくした物が届き、Mac の取り込み（`crate::face_image::import_bytes`。正方形に切り抜いて PNG で置く）を通します。
 //!
 //! `app` の子のモジュールです。
 
 use super::*;
+use crate::core::usage::{Hue, UsageAccount, ring_time};
 use crate::remote_app::{MeDeed, MeRequest};
 use base64::Engine;
 use serde_json::{Value, json};
@@ -14,19 +15,11 @@ fn refused(field: &str, reason: String) -> Value {
     json!({ "state": "refused", "field": field, "reason": reason })
 }
 
-/// 利用枠の段階の、スマホの画面での名前（`app.css` の `.usage-cell` のクラス）。
-fn level_id(level: status_ui::GaugeLevel) -> &'static str {
-    match level {
-        status_ui::GaugeLevel::Normal => "normal",
-        status_ui::GaugeLevel::Near => "near",
-        status_ui::GaugeLevel::Full => "full",
-    }
-}
-
 /// 接続の種類ごとの輪の色（Mac の左下と同じ値）。`app.js` が CSS の変数にする。
 fn hue_for_phone(kind: ProviderKind) -> Value {
-    let hue = usage_cards::ring_hue(kind);
-    json!({ "stops": hue.stops.map(css_hex), "text": css_hex(hue.text) })
+    let hue = Hue::of(kind);
+    let css = |[red, green, blue]: [u8; 3]| format!("#{red:02x}{green:02x}{blue:02x}");
+    json!({ "stops": hue.stops.map(css), "text": css(hue.text) })
 }
 
 /// 届いた画像を `dir` に取り込みます。
@@ -34,7 +27,7 @@ fn import_image(data: &str, dir: &Path) -> Result<String, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(|error| error.to_string())?;
-    avatar::import_bytes(&bytes, dir)
+    crate::face_image::import_bytes(&bytes, dir)
 }
 
 impl TanacodeApp {
@@ -181,6 +174,7 @@ impl TanacodeApp {
     fn usages_for_phone(&self) -> Value {
         let now = store::now_secs();
         let accounts: Vec<Value> = self
+            .core
             .usage_accounts()
             .iter()
             .map(|account| usage_for_phone(&self.core.l, account, now))
@@ -190,7 +184,7 @@ impl TanacodeApp {
 }
 
 /// 利用枠のある接続 1 つ。
-fn usage_for_phone(l: &L10n, account: &usage_cards::UsageAccount, now: u64) -> Value {
+fn usage_for_phone(l: &L10n, account: &UsageAccount, now: u64) -> Value {
     let limits = account
         .limits
         .as_ref()
@@ -204,9 +198,9 @@ fn usage_for_phone(l: &L10n, account: &usage_cards::UsageAccount, now: u64) -> V
                 "name": usage_label(l, &limit.window),
                 "short": usage_short_label(l, &limit.window),
                 "percent": percent.round(),
-                "level": level_id(usage_level(percent)),
+                "level": usage_level(percent).id(),
                 "reset": usage_reset_text(l, limit, now),
-                "time": usage_cards::ring_time(l, limit, now),
+                "time": ring_time(l, limit, now),
             })
         })
         .collect();
@@ -236,7 +230,7 @@ mod tests {
 
     #[test]
     fn 残高の輪の段階は_80_と_100_で変わる() {
-        let level = |percent| level_id(usage_level(percent));
+        let level = |percent| usage_level(percent).id();
         assert_eq!(
             [0.0, 79.9, 80.0, 99.9, 100.0].map(level),
             ["normal", "normal", "near", "near", "full"]
@@ -281,7 +275,7 @@ mod tests {
     #[test]
     fn 残高の返事には_枠がある接続だけ輪の色を付ける() {
         use crate::usage_limit::{Limit, Limits, Window};
-        let account = |limits| usage_cards::UsageAccount {
+        let account = |limits| UsageAccount {
             name: "Work".to_owned(),
             kind: ProviderKind::Codex,
             dot: None,

@@ -139,6 +139,7 @@ impl TanacodeApp {
 
     fn archived_channels_for_phone(&self) -> Value {
         let channels: Vec<Value> = self
+            .core
             .archived(&ArchiveKind::Channels)
             .channels
             .into_iter()

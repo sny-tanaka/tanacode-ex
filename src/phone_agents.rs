@@ -106,7 +106,9 @@ impl TanacodeApp {
 
     /// チャンネルのアーカイブしたエージェント（新しくアーカイブした順）と、その顔。
     pub(super) fn archived_members(&self, channel: usize) -> Value {
-        let archived = self.archived(&ArchiveKind::Agents(self.core.channels[channel].id.clone()));
+        let archived = self
+            .core
+            .archived(&ArchiveKind::Agents(self.core.channels[channel].id.clone()));
         let mut faces = serde_json::Map::new();
         let agents: Vec<Value> = archived
             .agents
@@ -138,6 +140,7 @@ impl TanacodeApp {
     pub(super) fn clean_member_worktree(&mut self, channel: usize, key: &str) -> Value {
         let id = self.core.channels[channel].id.clone();
         if !self
+            .core
             .archived(&ArchiveKind::Agents(id))
             .worktrees
             .contains(key)
@@ -157,6 +160,7 @@ impl TanacodeApp {
     pub(super) fn restore_member(&mut self, channel: usize, key: &str) -> Value {
         let id = self.core.channels[channel].id.clone();
         let listed = self
+            .core
             .archived(&ArchiveKind::Agents(id))
             .agents
             .iter()

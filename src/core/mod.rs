@@ -11,9 +11,11 @@ mod answers;
 mod archive;
 mod asks;
 mod attached;
+mod channels;
 mod clock;
 mod config;
 mod conversations;
+mod definitions;
 mod delivery;
 mod events;
 mod exports;
@@ -42,6 +44,7 @@ pub(crate) mod tasks;
 mod texts;
 mod timers;
 mod translations;
+pub(crate) mod usage;
 mod viewing;
 mod window;
 mod worktrees;
@@ -58,10 +61,12 @@ pub(crate) use agent_tools::PostSources;
 pub(crate) use answers::CardReply;
 #[cfg(test)]
 pub(crate) use answers::declines;
+pub(crate) use archive::{ArchiveKind, Archived};
 #[cfg(test)]
 pub(crate) use archive::{PruneWait, gate_allows_delete};
 pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
 pub(crate) use attached::{card_line, info_line, shown_in};
+pub(crate) use channels::ChannelDraft;
 pub(crate) use clock::{Clock, SYNC_TICK};
 #[cfg(test)]
 pub(crate) use config::RestartReply;
@@ -69,6 +74,9 @@ pub(crate) use config::os_locales;
 #[cfg(test)]
 pub(crate) use conversations::{
     READ_RETRY_FIRST, READ_RETRY_MAX, RELEASE_CONVERSATION_AFTER, read_retry_wait,
+};
+pub(crate) use definitions::{
+    InviteChoice, PersonaImport, agent_settings, template_avatar, template_base_name,
 };
 #[cfg(test)]
 pub(crate) use delivery::{
@@ -78,7 +86,7 @@ pub(crate) use delivery::{SKILL_HEAD, of_delivery, unmentioned_note};
 #[cfg(test)]
 pub(crate) use events::answers_without_conversation;
 pub(crate) use exports::ExportDialog;
-pub(crate) use imports::PhoneImport;
+pub(crate) use imports::{PhoneImport, import_folder};
 pub(crate) use members::{
     ArchiveCause, Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,
 };
@@ -111,6 +119,7 @@ pub(crate) use quotes::{People, QuoteView, Rows, for_phone, row_name};
 pub(crate) use resumes::usage_limit_notice;
 pub(crate) use schedule::ScheduleChange;
 pub(crate) use sending::{Attachment, Called, Hold, Outgoing, Placed, QUEUE_HEAD};
+pub(crate) use settings::StampDraft;
 pub(crate) use start::{MAX_TITLE_CHARS, find_persona};
 #[cfg(test)]
 pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};

@@ -6,6 +6,9 @@
 use crate::core::flow::workflow_groups;
 use crate::core::tasks::TASK_TICK;
 use crate::core::tasks::flow_state;
+use crate::core::usage::{
+    USAGE_CLOCK_AFTER_SECS, usage_label, usage_level, usage_reset_text, usage_short_label,
+};
 use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
     Core, Effect, Failure, Followers, Invited, KeptPosts, MAX_TITLE_CHARS, MasterSwapBlock,
@@ -17,7 +20,9 @@ use crate::core::{
     short_tokens, work_end_words,
 };
 use crate::core::{
-    Called, ExportDialog, Hold, ScreenCommand, elicitation_problem, failure_reason, localized_text,
+    ArchiveKind, Archived, Called, ChannelDraft, ExportDialog, Hold, InviteChoice, PersonaImport,
+    ScreenCommand, StampDraft, agent_settings, elicitation_problem, failure_reason, import_folder,
+    localized_text, template_avatar, template_base_name,
 };
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
@@ -879,23 +884,6 @@ struct ThreadNaming {
     focused: bool,
 }
 
-/// アーカイブの窓に出すもの。チャンネルと、チャンネルごとのエージェントは別々の窓にします。
-#[derive(Clone, PartialEq, Eq)]
-enum ArchiveKind {
-    Channels,
-    /// そのチャンネル（ID）のエージェント。
-    Agents(String),
-}
-
-/// アーカイブしたエージェントとチャンネル（ID と名前、新しく閉じた順）。
-#[derive(Default)]
-struct Archived {
-    agents: Vec<(String, String)>,
-    channels: Vec<(String, String)>,
-    /// 片付けられる worktree のあるエージェント（キー）。一覧を作るときに一度だけ調べる（描くたびにフォルダや DB を見ない）。
-    worktrees: HashSet<String>,
-}
-
 /// アーカイブの一覧の行で押されたこと。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ArchiveRowAction {
@@ -920,22 +908,6 @@ impl MemberLink {
             && !channel::continues_name(rest)
             && self.since.is_none_or(|since| at > since)
     }
-}
-
-/// チャンネルを作るダイアログの書きかけ。
-#[derive(Clone, Debug, Default)]
-struct ChannelDraft {
-    name: String,
-    /// チャンネルの作業フォルダ（必須）。
-    workspace: Option<PathBuf>,
-    /// チャンネルマスターを作るテンプレの ID（必須。選ぶまで窓の次へ進めない）。
-    master: Option<String>,
-    /// ほかに参加させるエージェント。テンプレの ID ごとの人数（同じテンプレから何人でも）。
-    members: Vec<(String, usize)>,
-    /// 作れなかった理由（文言のキー）。
-    problem: Option<&'static str>,
-    /// Slack と同じく 2 段で作る。false は名前・フォルダ・マスター、true はエージェントの追加。
-    adding: bool,
 }
 
 /// エージェント定義を作る・直す窓（設定・「エージェントを追加」の窓・⌘K から開く）。
@@ -985,14 +957,6 @@ struct KeptDrafts {
     channel: Option<ChannelDraft>,
 }
 
-/// エージェントの下書きに取り込める、ファイルの定義 1 つ。
-#[derive(Clone, Debug)]
-struct PersonaImport {
-    /// 読んだフォルダ（`~/.claude/agents` のように、ホームは `~` で表す）。
-    folder: String,
-    persona: crate::persona::Persona,
-}
-
 /// チャンネルにエージェントを足す窓（Slack の「メンバーを追加」）。
 #[derive(Clone, Debug, Default)]
 struct AddAgents {
@@ -1006,15 +970,6 @@ struct AddAgents {
     personas: Vec<Persona>,
     /// 足せなかった理由（窓の中に出す。下の帯はダイアログに隠れて見えないため）。
     error: Option<String>,
-}
-
-/// 足しかけの自作スタンプ。
-#[derive(Default)]
-struct StampDraft {
-    /// 取り込んだ画像（`stamps/` の中のファイル名）。
-    image: Option<String>,
-    name: String,
-    meaning: String,
 }
 
 pub(crate) struct TanacodeApp {
@@ -1361,15 +1316,6 @@ pub(crate) struct TanacodeApp {
     logo: HashMap<u32, egui::TextureHandle>,
     /// 文字のロゴ（assets/logo-text.png。背景は透明）。出す高さ（画面の画素）ごとに 1 枚作ります。
     logo_text: HashMap<u32, egui::TextureHandle>,
-}
-
-/// 取り込む会話の作業フォルダの表示（ホームの下は `~` で始める）。
-fn import_folder(cwd: &Path, home: Option<&Path>) -> String {
-    match home.and_then(|home| cwd.strip_prefix(home).ok()) {
-        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
-        Some(rest) => format!("~/{}", rest.to_string_lossy()),
-        None => cwd.to_string_lossy().into_owned(),
-    }
 }
 
 impl TanacodeApp {
@@ -2695,7 +2641,7 @@ impl TanacodeApp {
     /// 開いているアーカイブの一覧を読み直します（消した行と、片付けた行のボタンを外す）。
     fn reread_archive_list(&mut self) {
         if let Some((kind, _)) = self.archive_window.take() {
-            let list = self.archived(&kind);
+            let list = self.core.archived(&kind);
             self.archive_window = Some((kind, list));
         }
     }
@@ -3648,55 +3594,6 @@ impl TanacodeApp {
                     position: index,
                 },
             );
-        }
-    }
-
-    /// アーカイブしたチャンネルか、チャンネル（ID）のエージェントを、データベースから読んで並べます（新しく閉じた順）。
-    fn archived(&self, kind: &ArchiveKind) -> Archived {
-        let mut agents: Vec<(u64, String, String)> = match kind {
-            ArchiveKind::Channels => Vec::new(),
-            ArchiveKind::Agents(channel) => self
-                .core
-                .db
-                .as_ref()
-                .and_then(|db| db.load_agents().ok())
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|stored| match self.core.agent_index(&stored.id) {
-                    Some(index) => {
-                        self.core.agents[index].archived
-                            && self.core.agents[index].channel == *channel
-                    }
-                    None => stored.archived && stored.channel == *channel,
-                })
-                .map(|stored| {
-                    let name = self
-                        .core
-                        .agent_index(&stored.id)
-                        .map(|index| self.core.agents[index].name.clone())
-                        .unwrap_or(stored.name);
-                    (stored.updated_at, stored.id, name)
-                })
-                .collect(),
-        };
-        let mut channels: Vec<(u64, String, String)> = match kind {
-            ArchiveKind::Agents(_) => Vec::new(),
-            ArchiveKind::Channels => self.core.closed_archived_channels(),
-        };
-        agents.sort_by_key(|item| std::cmp::Reverse(item.0));
-        channels.sort_by_key(|item| std::cmp::Reverse(item.0));
-        let strip = |list: Vec<(u64, String, String)>| {
-            list.into_iter().map(|(_, id, name)| (id, name)).collect()
-        };
-        let worktrees = agents
-            .iter()
-            .filter(|(_, key, _)| self.core.archived_worktree(key).is_some())
-            .map(|(_, key, _)| key.clone())
-            .collect();
-        Archived {
-            agents: strip(agents),
-            channels: strip(channels),
-            worktrees,
         }
     }
 
@@ -7636,7 +7533,7 @@ impl TanacodeApp {
                 self.archive_window = if self.archive_window_is(&kind) {
                     None
                 } else {
-                    let list = self.archived(&kind);
+                    let list = self.core.archived(&kind);
                     Some((kind, list))
                 };
             }
@@ -12481,7 +12378,7 @@ impl TanacodeApp {
             } else {
                 // アーカイブしたチャンネルは開けないので、戻せるアーカイブの窓を開く。
                 let kind = ArchiveKind::Channels;
-                let list = self.archived(&kind);
+                let list = self.core.archived(&kind);
                 self.archive_window = Some((kind, list));
             }
         }
@@ -20034,17 +19931,17 @@ impl TanacodeApp {
         let mut list = list;
         if let Some(key) = cleanup_worktree {
             self.cleanup_worktree(&key);
-            list = self.archived(&kind);
+            list = self.core.archived(&kind);
         }
         if let Some(id) = restore_channel
             && self.restore_channel(&id)
         {
-            list = self.archived(&kind);
+            list = self.core.archived(&kind);
         }
         if let Some(key) = restore_agent
             && self.restore_agent(&key)
         {
-            list = self.archived(&kind);
+            list = self.core.archived(&kind);
         }
         if open {
             self.archive_window = Some((kind, list));
@@ -20316,20 +20213,6 @@ fn repaint_of(ctx: &egui::Context) -> crate::wake::Repaint {
 /// 失敗を、エージェントなどへの返事に入れる 1 行にします。
 fn failure_line(text: &str, detail: &str) -> String {
     format!("{text}: {detail}")
-}
-
-/// テンプレの名前にする、エージェントの名前のもと。番号の付いた名前（`reviewer-2`）なら番号を外します。
-fn template_base_name(name: &str) -> String {
-    match name.rsplit_once('-') {
-        Some((base, number))
-            if !base.is_empty()
-                && !number.is_empty()
-                && number.chars().all(|c| c.is_ascii_digit()) =>
-        {
-            base.to_owned()
-        }
-        _ => name.to_owned(),
-    }
 }
 
 /// エフォートの説明の文言のキー（接続の種類ごと。どこに何を送るかと、モデルで段階が違うこと）。
@@ -21419,39 +21302,6 @@ impl PickerStrings {
             refresh: &self.refresh,
         }
     }
-}
-
-/// エージェントの今の設定を、エージェント定義の形にした物（編集の画面の中身。ID はエージェントの鍵）。
-fn agent_settings(agent: &Agent) -> StoredTemplate {
-    let (connection_id, model) = agent.connection.clone().unzip();
-    StoredTemplate {
-        id: agent.key.clone(),
-        name: agent.name.clone(),
-        persona: agent.persona.clone(),
-        persona_prompt: agent.persona_prompt.clone(),
-        icon: agent.icon.as_ref().map(Avatar::id),
-        connection_id,
-        model,
-        builtins_off: agent.builtins.off(),
-        context_size: agent.context_size,
-        effort: agent.effort.clone(),
-        created_at: agent.created_at,
-        updated_at: agent.updated_at,
-    }
-}
-
-/// 定義のアイコン（選んでいなければ ID から決めたもの）と、画像が読めないときに代わりに出す同梱のアイコンの番号。
-fn template_avatar(template: &StoredTemplate) -> (Avatar, usize) {
-    let fallback = match Avatar::default_for(&template.id) {
-        Avatar::Template(index) => index,
-        Avatar::Image(_) => 0,
-    };
-    let chosen = template
-        .icon
-        .as_deref()
-        .and_then(Avatar::from_id)
-        .unwrap_or(Avatar::Template(fallback));
-    (chosen, fallback)
 }
 
 /// 接続の種類の印（CLI のエージェント・雲の API・この Mac のモデル・互換の URL）。
@@ -23279,15 +23129,6 @@ fn new_agent_button(ui: &mut Ui, width: f32, label: &str) -> bool {
         .clicked()
 }
 
-/// メンバーを招く欄で選んだもの。
-#[derive(Clone)]
-enum InviteChoice {
-    /// 人格（`invite_personas` の位置）から作るエージェント。
-    Persona(usize),
-    /// テンプレ（ID）から作るエージェント。
-    Template(String),
-}
-
 /// 一覧で押されたもの。描き終えてから反映します。
 #[derive(Clone)]
 enum ListAction {
@@ -23333,9 +23174,7 @@ enum ListAction {
 const USAGE_FILES_SECS: f64 = 60.0;
 /// 設定の「接続」のカードの、利用枠の 1 つの枠（「名前と割合・戻るまで」の行と、その下のゲージ）の高さ。
 const USAGE_METER_HEIGHT: f32 = 28.0;
-/// 利用枠のゲージの黄（手前）と赤（使い切った）の割合。
-const USAGE_NEAR: f32 = 80.0;
-const USAGE_FULL: f32 = 100.0;
+
 /// CPU とメモリのゲージの黄と赤の割合。
 const STAT_NEAR: f32 = 70.0;
 const STAT_FULL: f32 = 90.0;
@@ -23344,38 +23183,6 @@ const CONTEXT_NEAR: f32 = 15.0;
 /// 設定の「接続」のカードで、利用枠のゲージを伸ばす幅の上限。
 const USAGE_DETAIL_WIDTH: f32 = 360.0;
 
-/// 利用枠の名前（設定の「接続」）。
-fn usage_label(l: &L10n, window: &crate::usage_limit::Window) -> String {
-    use crate::usage_limit::Window;
-    match window {
-        Window::FiveHour => l.t("usage_five_hour"),
-        Window::Week => l.t("usage_week"),
-        Window::WeekModel(model) => l.t("usage_week_model").replace("{model}", model),
-        Window::Minutes(minutes) => usage_minutes(l, *minutes),
-        Window::Named {
-            name,
-            minutes: Some(minutes),
-        } => l
-            .t("usage_named")
-            .replace("{window}", &usage_minutes(l, *minutes))
-            .replace("{name}", name),
-        Window::Named { name, .. } => name.clone(),
-    }
-}
-
-fn usage_minutes(l: &L10n, minutes: u64) -> String {
-    if minutes.is_multiple_of(1440) {
-        l.tn("usage_days", (minutes / 1440) as usize)
-    } else {
-        l.tn("usage_hours", minutes.div_ceil(60) as usize)
-    }
-}
-
-/// 利用枠のゲージの色の段（8 割から黄、使い切ったら赤）。
-fn usage_level(percent: f32) -> status_ui::GaugeLevel {
-    status_ui::GaugeLevel::of(percent, USAGE_NEAR, USAGE_FULL)
-}
-
 /// コンテキストのゲージの色の段。自動の圧縮の 15 ポイント手前から黄、圧縮に達したら赤（自動の圧縮が切なら、ふつうのまま）。
 fn context_level(percent: usize, auto: u8) -> status_ui::GaugeLevel {
     if auto == 0 {
@@ -23383,30 +23190,6 @@ fn context_level(percent: usize, auto: u8) -> status_ui::GaugeLevel {
     }
     let auto = f32::from(auto);
     status_ui::GaugeLevel::of(percent as f32, auto - CONTEXT_NEAR, auto)
-}
-
-/// 利用枠の短い名前（左下の輪の下）。モデル別の枠は、サーバーが付けたモデルの名前だけにする。
-fn usage_short_label(l: &L10n, window: &crate::usage_limit::Window) -> String {
-    use crate::usage_limit::Window;
-    match window {
-        Window::FiveHour => l.t("usage_five_hour_short"),
-        Window::Week => l.t("usage_week_short"),
-        Window::WeekModel(name) => name.clone(),
-        Window::Named {
-            name,
-            minutes: Some(minutes),
-        } => format!(
-            "{name} {}",
-            usage_short_label(l, &Window::Minutes(*minutes))
-        ),
-        Window::Named { name, .. } => name.clone(),
-        Window::Minutes(minutes) if minutes.is_multiple_of(1440) => l
-            .t("usage_days_short")
-            .replace("{n}", &(minutes / 1440).to_string()),
-        Window::Minutes(minutes) => l
-            .t("usage_hours_short")
-            .replace("{n}", &minutes.div_ceil(60).to_string()),
-    }
 }
 
 /// 利用枠の 1 つの枠を描きます。上の行の左に「名前 割合」、右に戻るまでの時間、下に横幅いっぱいのゲージ。
@@ -23467,34 +23250,6 @@ fn paint_usage_meter(ui: &Ui, rect: Rect, label: &str, percent: f32, reset: &str
         level,
     );
 }
-
-/// 枠が戻るまで: 1 日より先なら時刻、それより近ければ残りの時間。
-fn usage_reset_text(l: &L10n, limit: &crate::usage_limit::Limit, now: u64) -> String {
-    let Some(at) = limit.resets_at else {
-        return String::new();
-    };
-    if at <= now {
-        return l.t("usage_reset_done");
-    }
-    let rest = at - now;
-    if rest >= USAGE_CLOCK_AFTER_SECS {
-        return l
-            .t("usage_resets_at")
-            .replace("{time}", &post_clock(at, now));
-    }
-    let minutes = rest.div_ceil(60);
-    let time = if minutes >= 60 {
-        l.t("usage_hm")
-            .replace("{h}", &(minutes / 60).to_string())
-            .replace("{m}", &(minutes % 60).to_string())
-    } else {
-        l.tn("usage_m", minutes as usize)
-    };
-    l.t("usage_resets_in").replace("{time}", &time)
-}
-
-/// 戻るまでがこれ以上なら、残りの時間ではなく戻る時刻で出す（秒。1 日）。
-const USAGE_CLOCK_AFTER_SECS: u64 = 24 * 3600;
 
 /// 利用枠の「あと n 分」の字（`usage_reset_text`）と棒（`percent_at`）が、次に変わるまでの秒数。戻る時刻が無い・
 /// もう過ぎたなら `None`（もう変わらない）。
@@ -25706,7 +25461,8 @@ mod tests {
             now,
         );
         assert!(
-            app.usage_accounts()
+            app.core
+                .usage_accounts()
                 .iter()
                 .any(|account| account.limits.is_some())
         );
@@ -55610,7 +55366,7 @@ mod tests {
         // アーカイブの一覧で、片付けられる worktree のある行にだけボタンを出す。
         let channel = app.core.channels[0].id.clone();
         let kind = ArchiveKind::Agents(channel);
-        let list = app.archived(&kind);
+        let list = app.core.archived(&kind);
         assert!(list.worktrees.contains(&key));
         app.archive_window = Some((kind.clone(), list));
         let cleanup = app.core.l.t("worktree_cleanup");
@@ -61041,6 +60797,7 @@ mod tests {
         app.archive_channel_with_undo(1);
         let undo = app.toasts.take_pending(|_| true);
         let a = app
+            .core
             .archived(&ArchiveKind::Channels)
             .channels
             .first()
@@ -61786,7 +61543,8 @@ mod tests {
 
     /// アーカイブしたチャンネルの ID（開いていないもの）。
     fn archived_ids(app: &TanacodeApp) -> Vec<String> {
-        app.archived(&ArchiveKind::Channels)
+        app.core
+            .archived(&ArchiveKind::Channels)
             .channels
             .into_iter()
             .map(|(id, _)| id)
@@ -61820,11 +61578,11 @@ mod tests {
         // 既定は消さない
         assert_eq!(app.core.settings.archive_retention, Some(Retention::Never));
         app.prune_archives(now + 365 * DAY);
-        assert_eq!(app.archived(&ArchiveKind::Channels).channels.len(), 2);
+        assert_eq!(app.core.archived(&ArchiveKind::Channels).channels.len(), 2);
         // 30 日にして、まだ 30 日たっていなければ消さない
         app.core.settings.archive_retention = Some(Retention::Days30);
         app.prune_archives(now + 29 * DAY);
-        assert_eq!(app.archived(&ArchiveKind::Channels).channels.len(), 2);
+        assert_eq!(app.core.archived(&ArchiveKind::Channels).channels.len(), 2);
         assert!(app.toasts.texts().is_empty());
         // 片方を後から動かした（戻して閉じ直した）ことにする: 最後に動いた時刻が新しいものは残る
         app.core
@@ -61852,7 +61610,7 @@ mod tests {
         // このバージョンの知らない設定は、消さないものとして扱う
         app.core.settings.archive_retention = None;
         app.prune_archives(now + 365 * DAY);
-        assert_eq!(app.archived(&ArchiveKind::Channels).channels.len(), 1);
+        assert_eq!(app.core.archived(&ArchiveKind::Channels).channels.len(), 1);
     }
 
     #[test]
@@ -61865,7 +61623,7 @@ mod tests {
         app.archive_channel(second);
         app.core.settings.archive_retention = Some(Retention::Days7);
         app.prune_archives(store::now_secs() + 365 * DAY);
-        assert_eq!(app.archived(&ArchiveKind::Channels).channels.len(), 1);
+        assert_eq!(app.core.archived(&ArchiveKind::Channels).channels.len(), 1);
         assert!(app.toasts.texts().is_empty());
     }
 
@@ -62038,7 +61796,7 @@ mod tests {
         assert!(app.core.agents[0].archived && app.core.agents[2].archived);
         drop(app);
         let mut app = open_store(dir.path(), data.path());
-        let list = app.archived(&ArchiveKind::Channels);
+        let list = app.core.archived(&ArchiveKind::Channels);
         assert_eq!(list.channels, vec![(old.clone(), "general".to_owned())]);
         assert!(list.agents.is_empty());
         // 閉じたチャンネルのエージェントだけを戻すことはできない。
@@ -62055,10 +61813,11 @@ mod tests {
         assert!(!app.restore_channel(&old));
         // 先に 1 人で閉じたエージェントは、そのチャンネルのアーカイブに並ぶ。
         assert!(app.core.archived_agent_count(&old) > 0);
-        let list = app.archived(&ArchiveKind::Agents(old.clone()));
+        let list = app.core.archived(&ArchiveKind::Agents(old.clone()));
         assert_eq!(list.agents, vec![(reviewer.clone(), "reviewer".to_owned())]);
         assert!(
-            app.archived(&ArchiveKind::Agents(app.core.channels[0].id.clone()))
+            app.core
+                .archived(&ArchiveKind::Agents(app.core.channels[0].id.clone()))
                 .agents
                 .is_empty()
         );
@@ -62074,7 +61833,12 @@ mod tests {
         assert_eq!(app.core.agents[restored].name, "reviewer");
         assert!(app.core.channels[index].members.contains(&reviewer));
         assert_eq!(app.core.archived_agent_count(&old), 0);
-        assert!(app.archived(&ArchiveKind::Channels).channels.is_empty());
+        assert!(
+            app.core
+                .archived(&ArchiveKind::Channels)
+                .channels
+                .is_empty()
+        );
         // 戻したものは、開き直しても一覧にある。
         drop(app);
         let app = open_store(dir.path(), data.path());

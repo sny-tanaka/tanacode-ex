@@ -146,3 +146,12 @@ impl Core {
         (chosen.unwrap_or(Avatar::Template(fallback)), fallback)
     }
 }
+
+/// 足しかけの自作スタンプ。
+#[derive(Default)]
+pub(crate) struct StampDraft {
+    /// 取り込んだ画像（`stamps/` の中のファイル名）。
+    pub image: Option<String>,
+    pub name: String,
+    pub meaning: String,
+}

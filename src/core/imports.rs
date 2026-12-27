@@ -346,3 +346,12 @@ impl Core {
         Ok(index)
     }
 }
+
+/// 取り込む会話の作業フォルダの表示（ホームの下は `~` で始める）。
+pub(crate) fn import_folder(cwd: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    match home.and_then(|home| cwd.strip_prefix(home).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.to_string_lossy()),
+        None => cwd.to_string_lossy().into_owned(),
+    }
+}

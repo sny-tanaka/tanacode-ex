@@ -4,6 +4,7 @@
 //! （入力欄の枠・エディタの選択中タブの上辺・チャットの見出しの印・スピナー・「作業中…」の文字）。
 //! それ以外の場所は単色です。例外は利用枠の輪（`RingHue`）だけで、作業中の表示と間違えないよう、橙を使わず動かしません。
 
+use crate::core::usage::Hue;
 use crate::{theme, tokens};
 use eframe::egui::{
     self, Color32, FontId, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2,
@@ -46,7 +47,7 @@ pub(crate) fn grad_short(t: f32) -> Color32 {
     mix(GRAD_A, GRAD_C, t)
 }
 
-/// 利用枠の輪の色の組。スマホの「残高」にも、ここの値を渡します（`phone_me.rs`）。
+/// 利用枠の輪の色の組。値は `core::usage::Hue` にあり、スマホの「残高」と同じです。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RingHue {
     /// 使った部分の始まり・真ん中・終わりの色。
@@ -55,29 +56,21 @@ pub(crate) struct RingHue {
     pub(crate) text: Color32,
 }
 
-// ロゴ（`assets/logo-text.svg`・`assets/icon.svg`）に合わせた青緑・青・紫・桃。`WARN` と `DANGER` に似た橙と赤は使いません。
-const LOGO_TEAL: Color32 = Color32::from_rgb(0x6b, 0xe8, 0xe9);
-const LOGO_BLUE: Color32 = Color32::from_rgb(0x55, 0xaa, 0xf3);
-const LOGO_PERIWINKLE: Color32 = Color32::from_rgb(0x8f, 0xa2, 0xee);
-const LOGO_PURPLE: Color32 = Color32::from_rgb(0xb7, 0x8d, 0xf5);
-const LOGO_PINK: Color32 = Color32::from_rgb(0xe5, 0x6f, 0xcc);
-
 impl RingHue {
-    /// Claude Code: 青緑 → 青 → 紫。
-    pub(crate) const CLAUDE: Self = Self {
-        stops: [LOGO_TEAL, LOGO_BLUE, LOGO_PURPLE],
-        text: LOGO_TEAL,
-    };
-    /// Codex: 青 → 紫 → 桃。
-    pub(crate) const CODEX: Self = Self {
-        stops: [LOGO_PERIWINKLE, LOGO_PURPLE, LOGO_PINK],
-        text: LOGO_PURPLE,
-    };
-    /// そのほかの接続: 青緑 → 青 → 青紫（今は利用枠の届く接続が無い）。
-    pub(crate) const OTHER: Self = Self {
-        stops: [LOGO_TEAL, LOGO_BLUE, LOGO_PERIWINKLE],
-        text: LOGO_BLUE,
-    };
+    pub(crate) const CLAUDE: Self = Self::of(Hue::CLAUDE);
+    pub(crate) const CODEX: Self = Self::of(Hue::CODEX);
+    pub(crate) const OTHER: Self = Self::of(Hue::OTHER);
+
+    const fn of(hue: Hue) -> Self {
+        const fn color([red, green, blue]: [u8; 3]) -> Color32 {
+            Color32::from_rgb(red, green, blue)
+        }
+        let [start, middle, end] = hue.stops;
+        Self {
+            stops: [color(start), color(middle), color(end)],
+            text: color(hue.text),
+        }
+    }
 
     /// 使った部分の、始まりから終わりまでの `along`（0〜1）の位置の色。
     pub(crate) fn at(self, along: f32) -> Color32 {

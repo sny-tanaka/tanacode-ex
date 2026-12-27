@@ -2805,7 +2805,13 @@ fn screenshots() {
         let connection = app.core.settings.connections[0].id.clone();
         let channel = app.core.channels[0].id.clone();
         app.on_core(|core| {
-            core.create_imported_agent(&connection, &channel, &found, imported, true)
+            core.create_imported_agent(
+                &connection,
+                &channel,
+                &found,
+                imported,
+                Some(&mut Default::default()),
+            )
         })
         .unwrap();
         // 取り込みの知らせのトーストは、会話を隠さないよう消しておく。

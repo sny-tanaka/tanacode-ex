@@ -595,12 +595,27 @@ fn working_core(
     (core, requests)
 }
 
-/// 画面を作らずに、届いた物と時刻で進む物を 1 回ずつ進めます。
+/// 何も出していない画面の、`now` 秒の様子。
+fn at(now: f64) -> Shown {
+    Shown {
+        now,
+        ..Shown::default()
+    }
+}
+
+/// 前面にあるウィンドウが渡す物。
+fn screen(shown: Shown) -> Screen {
+    Screen {
+        shown,
+        focused: true,
+        open: OpenConversations::default(),
+        close: None,
+    }
+}
+
+/// 画面を作らずに、描かずに進める処理を 1 回進めます。
 fn step(core: &mut Core) {
-    let mut shown = Shown::default();
-    core.receive(&mut shown);
-    core.settle(0.0, true, None, &OpenConversations::default());
-    core.tick(&shown, crate::store::now_secs());
+    core.step(screen(Shown::default()), crate::store::now_secs());
     let failures = core.take_effects();
     assert!(
         !failures
@@ -867,7 +882,7 @@ fn チャンネルのアーカイブでも_全員の_cli_と_monitor_を止め_�
     core.take_effects();
     // 1 人でも作業中なら、だれの物も止めない。
     core.agents[member].busy = true;
-    assert!(!core.archive_channel(0));
+    assert!(!core.archive_channel(0, &mut Shown::default()));
     core.agents[member].busy = false;
     for (index, (monitor, _)) in jobs.iter().enumerate() {
         assert!(!core.agents[index].archived && core.agents[index].live.is_open());
@@ -877,7 +892,7 @@ fn チャンネルのアーカイブでも_全員の_cli_と_monitor_を止め_�
     core.agents[0].workspace = Some(dir.path().to_owned());
     let dropped = [0, member].map(|index| asks_plugin_command(&mut core, index));
 
-    assert!(core.archive_channel(0));
+    assert!(core.archive_channel(0, &mut Shown::default()));
     for (index, (monitor, command)) in jobs.iter().enumerate() {
         let agent = &core.agents[index];
         assert!(agent.archived && !agent.resume_offer && !agent.live.is_open());
@@ -891,15 +906,7 @@ fn チャンネルのアーカイブでも_全員の_cli_と_monitor_を止め_�
     let [first, second] = dropped;
     assert_eq!(
         core.take_effects(),
-        [
-            Effect::ArchivesChanged,
-            first,
-            second,
-            Effect::ChannelClosed {
-                channel: channel.clone(),
-                position: 0
-            }
-        ]
+        [Effect::ArchivesChanged, first, second, Effect::ChannelsGone,]
     );
     // 戻すと、並びはそのままで、エージェントが自分で入れた予約だけが残る。
     assert!(core.channels.is_empty());
@@ -997,7 +1004,7 @@ fn 失われる作業のある_worktree_は残し_片付けたら控えができ
     );
     let effects = core.take_effects();
     assert!(
-        matches!(&effects[..], [Effect::FileLinksChanged, Effect::Success(text), Effect::ArchiveListChanged] if text.contains(&backup)),
+        matches!(&effects[..], [Effect::Success(text), Effect::ArchiveListChanged] if text.contains(&backup)),
         "{effects:?}"
     );
     // 終われば戻せる。片付けたフォルダは指さない。
@@ -1587,7 +1594,7 @@ fn スマホの一覧は_バックグラウンドのコマンドの開始と終�
         .fetch_add(1, Ordering::Relaxed);
     let key = core.agents[0].key.clone();
     let background = |core: &mut Core, now: f64| {
-        core.publish_to_phone(now, 0);
+        core.publish_to_phone(&at(now));
         let list = core.remote_app.link().snapshot.borrow().list.clone();
         let list: serde_json::Value = serde_json::from_str(&list).unwrap();
         list["channels"][0]["agents"][0]["background"] == true
@@ -1617,14 +1624,14 @@ fn スマホへの公開は_画面が無くても進み_間を空け_つなが�
     let (mut core, channel) = core_with_agent(dir.path());
     let link = core.remote_app.link();
     let published = |core: &Core| (**core.remote_app.link().snapshot.borrow()).clone();
-    core.publish_to_phone(0.0, 0);
+    core.publish_to_phone(&at(0.0));
     assert_eq!(published(&core), Snapshot::default());
     // つながったら、開いているチャンネルと一覧を出す。
     link.clients.fetch_add(1, Ordering::Relaxed);
     let place = PhonePlace::Channel(channel).key();
     link.viewing
         .update(1, |seen| seen.agent = Some(place.clone()));
-    core.publish_to_phone(10.0, 0);
+    core.publish_to_phone(&at(10.0));
     let first = published(&core);
     assert!(first.conversations.contains_key(&place) && !first.list.is_empty());
     core.take_wait();
@@ -1632,11 +1639,11 @@ fn スマホへの公開は_画面が無くても進み_間を空け_つなが�
     let post = new_post("新しい投稿", None);
     core.publish_with_images(0, Member::User, post, &Shown::default());
     let soon = 10.0 + REMOTE_PUBLISH_GAP / 2.0;
-    core.publish_to_phone(soon, 0);
+    core.publish_to_phone(&at(soon));
     assert_eq!(published(&core), first);
     let wait = core.take_wait().unwrap().as_secs_f64();
     assert!(wait <= REMOTE_PUBLISH_GAP / 2.0 + 0.001, "{wait}");
-    core.publish_to_phone(10.0 + REMOTE_PUBLISH_GAP, 0);
+    core.publish_to_phone(&at(10.0 + REMOTE_PUBLISH_GAP));
     assert!(
         published(&core).conversations[&place]
             .full()
@@ -1644,11 +1651,11 @@ fn スマホへの公開は_画面が無くても進み_間を空け_つなが�
     );
     // 切れたら、先に作った一覧を外し、その後は出さない。
     link.clients.store(0, Ordering::Relaxed);
-    core.publish_to_phone(20.0, 0);
+    core.publish_to_phone(&at(20.0));
     let left = published(&core);
     assert!(left.list_depths.is_empty());
     core.channels[0].name = "変えた名前".to_owned();
-    core.publish_to_phone(30.0, 0);
+    core.publish_to_phone(&at(30.0));
     assert_eq!(published(&core), left);
 }
 
@@ -1679,11 +1686,11 @@ fn スマホが開いた場所の前の投稿を読み足せなければ_待ち�
             .count()
     };
     core.take_effects();
-    core.publish_to_phone(10.0, 0);
+    core.publish_to_phone(&at(10.0));
     assert_eq!(core.window_wants, []);
     assert_eq!(failures(&mut core), 1);
     // すぐには依頼し直さない。
-    core.publish_to_phone(10.0 + REMOTE_PUBLISH_GAP, 0);
+    core.publish_to_phone(&at(10.0 + REMOTE_PUBLISH_GAP));
     assert_eq!(core.window_wants, []);
     assert_eq!(failures(&mut core), 0);
 }
@@ -1694,12 +1701,11 @@ fn スマホからの投稿と予約は_画面が無くても進み_送り直し
     let dir = tempfile::tempdir().unwrap();
     let (mut core, channel) = core_with_channel(dir.path());
     let place = format!("channel:{channel}");
-    let shown = Shown::default();
     let send = |core: &mut Core, token: &str| {
         let message = serde_json::json!({ "agent": place, "text": "画面なし", "token": token, "inserted": [] });
         let (sender, mut outcome) = tokio::sync::oneshot::channel();
         let request = ra::parse_request(&message).unwrap().answered_to(sender);
-        core.apply_remote_command(ra::Command::Send(request), &shown);
+        core.apply_remote_command(ra::Command::Send(request), &mut Shown::default());
         outcome.try_recv().unwrap()
     };
     for (token, posts) in [("a", 1), ("a", 1), ("b", 2)] {
@@ -1710,7 +1716,7 @@ fn スマホからの投稿と予約は_画面が無くても進み_送り直し
     let ask = |core: &mut Core, message: serde_json::Value| {
         let (sender, mut answer) = tokio::sync::oneshot::channel();
         let command = ra::parse_screen_command(&message, ra::Answer::to(sender)).unwrap();
-        core.apply_remote_command(command, &shown);
+        core.apply_remote_command(command, &mut Shown::default());
         answer.try_recv().unwrap()
     };
     let add = serde_json::json!({ "kind": "schedule_add", "agent": place, "text": "予約",
@@ -1727,7 +1733,7 @@ fn phone_state(core: &mut Core, message: serde_json::Value) -> serde_json::Value
     use crate::remote_app as ra;
     let (sender, mut answer) = tokio::sync::oneshot::channel();
     let command = ra::parse_screen_command(&message, ra::Answer::to(sender)).unwrap();
-    core.apply_remote_command(command, &Shown::default());
+    core.apply_remote_command(command, &mut Shown::default());
     answer.try_recv().unwrap()["state"].clone()
 }
 
@@ -1772,5 +1778,116 @@ fn スマホからのアーカイブでも_cli_と_monitor_を止め_再開の�
         assert_eq!(left.filter(|left| left.by != By::Background).count(), 0);
         assert_eq!(core.channels.is_empty(), whole);
         core.background.stop_agent(&key);
+    }
+}
+
+/// 段階 4 の終わりの条件。画面を作らず、`Core::step` だけで、スマホの一覧、送信、予約、終了が進む。
+#[test]
+fn 画面が無くても_step_だけでスマホの一覧と送信と予約と終了が進む() {
+    use crate::remote_app::{self as ra, PhonePlace};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, channel) = core_with_channel(dir.path());
+    let link = core.remote_app.link();
+    link.clients
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let place = PhonePlace::Channel(channel.clone()).key();
+    link.viewing
+        .update(1, |seen| seen.agent = Some(place.clone()));
+    let published = || link.snapshot.borrow().conversations[&place].full().clone();
+    let secs = crate::store::now_secs();
+    // 一覧と、開いているチャンネル。
+    core.step(screen(at(10.0)), secs);
+    assert!(link.snapshot.borrow().list.contains("general"));
+    assert!(!published().contains("画面なし"));
+    // 送信。同じ回のうちに、返事と公開まで済む（公開の間隔を待たない）。
+    let send = |text: &str| {
+        let message =
+            serde_json::json!({ "agent": place, "text": text, "token": text, "inserted": [] });
+        let (sender, outcome) = tokio::sync::oneshot::channel();
+        let request = ra::parse_request(&message).unwrap().answered_to(sender);
+        link.commands.send(ra::Command::Send(request)).unwrap();
+        outcome
+    };
+    let mut sent = send("画面なし");
+    core.step(screen(at(10.1)), secs);
+    assert_eq!(sent.try_recv().unwrap(), ra::SendOutcome::Started);
+    assert!(published().contains("画面なし"));
+    // 予約は、時刻が来たら投稿になる。
+    let due = secs + 60;
+    let message = serde_json::json!({ "kind": "schedule_add", "agent": place, "text": "時刻の投稿",
+        "inserted": [], "at": due });
+    let (sender, mut added) = tokio::sync::oneshot::channel();
+    let command = ra::parse_screen_command(&message, ra::Answer::to(sender)).unwrap();
+    link.commands.send(command).unwrap();
+    core.step(screen(at(11.0)), secs);
+    assert_eq!(added.try_recv().unwrap()["state"], "done");
+    assert_eq!(core.channels[0].posts.len(), 1);
+    core.step(screen(at(12.0)), due);
+    assert_eq!(core.channels[0].posts.len(), 2);
+    core.step(screen(at(13.0)), due);
+    assert!(published().contains("時刻の投稿"));
+    // 終了してよいと決めたら、その後に届いた操作は行わない。
+    let close = |now: f64| Screen {
+        close: Some(Default::default()),
+        ..screen(at(now))
+    };
+    assert_eq!(core.step(close(14.0), due).quit, Some(QuitAnswer::Ready));
+    let mut late = send("終了の後");
+    let stepped = core.step(close(15.0), due);
+    assert_eq!(stepped.quit, Some(QuitAnswer::Leaving));
+    assert!(late.try_recv().is_err());
+    assert_eq!(core.channels[0].posts.len(), 2);
+}
+
+/// `Core::step` の途中でチャンネルをアーカイブしても、続く既読と公開が、移った先の場所で決まる。
+#[test]
+fn チャンネルをアーカイブしたら_見ている場所もコアが移す() {
+    let place = |channel: &str| ViewedPlace {
+        channel: channel.to_owned(),
+        thread: None,
+    };
+    // 出している物、アーカイブするチャンネル、ウィンドウが前面にあるか、表示が移るか。
+    for (viewing, closing, focused, moves) in [
+        ("first", 0, true, true),
+        ("first", 0, false, true),
+        ("first", 1, true, false),
+        ("agent", 0, true, true),
+        ("inbox", 0, true, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, first) = core_with_agent(dir.path());
+        let second = Channel::new("second".to_owned(), "other".to_owned());
+        let ids = [first.clone(), second.id.clone()];
+        core.channels.push(second);
+        core.viewing.focused = focused;
+        let agent = core.agents[0].key.clone();
+        let screen = (viewing == "first").then(|| ViewedPlace {
+            thread: Some("root".to_owned()),
+            ..place(&first)
+        });
+        let mut shown = Shown {
+            place: screen.clone().filter(|_| focused),
+            screen,
+            conversation: (viewing == "agent").then_some(agent),
+            ..Shown::default()
+        };
+        let before = shown.screen.clone();
+        core.take_effects();
+        assert!(core.archive_channel(closing, &mut shown));
+        let case = format!("{viewing} {closing} {focused}");
+        let left = &ids[1 - closing];
+        let moved = Effect::ChannelShown {
+            channel: left.clone(),
+            unread: None,
+        };
+        assert_eq!(core.take_effects().contains(&moved), moves, "{case}");
+        let expected = if moves { Some(place(left)) } else { before };
+        assert_eq!(shown.screen, expected, "{case}");
+        assert_eq!(shown.place, expected.filter(|_| focused), "{case}");
+        assert_eq!(shown.conversation, None, "{case}");
+        // 最後の 1 つを閉じたら、最初の案内に戻る。
+        assert!(core.archive_channel(0, &mut shown));
+        assert!(core.take_effects().contains(&Effect::ChannelsGone));
+        assert_eq!((shown.screen, shown.place), (None, None), "{case}");
     }
 }

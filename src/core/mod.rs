@@ -136,7 +136,7 @@ pub(crate) use timers::background_news_text;
 pub(crate) use timers::{
     IdleFacts, IdleStep, WALL_CLOCK_CHECK, fit_notice, idle_deadline, idle_step,
 };
-pub(crate) use viewing::{OpenConversations, Shown, ViewedPlace, Viewing};
+pub(crate) use viewing::{OpenConversations, Screen, Shown, ViewedPlace, Viewing};
 pub(crate) use window::{KeptPosts, WantError, Widening, head_hidden};
 #[cfg(test)]
 pub(crate) use worktrees::{CleanupOutcome, InUseCheck, PrepareEvent};
@@ -220,7 +220,7 @@ pub(crate) enum Effect {
     ContextWindowChanged,
     /// 画面の言葉が変わったので、前の言葉で作った物を捨てる。
     LanguageChanged,
-    /// 見ていたエージェントをアーカイブしたので、チャンネル（ID）を出す。`unread` は、移ったときの最初の未読の投稿。
+    /// 見ていたエージェントかチャンネルをアーカイブしたので、チャンネル（ID）を出す。`unread` は、移ったときの最初の未読の投稿。
     ChannelShown {
         channel: String,
         unread: Option<String>,
@@ -237,8 +237,8 @@ pub(crate) enum Effect {
     BrowserAsked { agent: String },
     /// エージェントの MCP の接続が終わった。`wait` の番号で待っていた入力欄の文があれば、送り直す。
     McpConnected { agent: String, wait: Option<u64> },
-    /// アーカイブしたチャンネル（ID）を一覧から外したので、見ていたら表示を移す。`position` は、一覧の中の元の位置。
-    ChannelClosed { channel: String, position: usize },
+    /// 最後のチャンネルをアーカイブしたので、最初の案内を出す。
+    ChannelsGone,
     /// チャンネル（ID）をアーカイブしたことを、「元に戻す」付きのトーストで知らせる。`position` は、一覧の中の元の位置。
     ChannelArchived {
         channel: String,
@@ -290,8 +290,6 @@ pub(crate) enum Effect {
     ArchivesChanged,
     /// アーカイブの一覧に出す物が変わったので、開いていれば読み直す。
     ArchiveListChanged,
-    /// worktree を片付けたので、投稿のファイルのリンクを確かめ直す。
-    FileLinksChanged,
 }
 
 /// 失敗の内容。文にするのは、画面の言語を知っている側です。
@@ -392,7 +390,7 @@ pub(crate) struct Core {
     pub deleted_channels: HashSet<String>,
     /// DB を読めない・書けないので付けられなかった既読（エージェントの保存用 ID と投稿）。
     pub seen_unsaved: Vec<(String, PostsRead)>,
-    /// そのあとで DB に書けた（`db_written`）。次の `handle_events` で `seen_unsaved` を付け直す。
+    /// そのあとで DB に書けた（`db_written`）。次の `Core::step` で `seen_unsaved` を付け直す。
     pub seen_retry: bool,
     /// 「もう一度依頼」で始められなかった理由（投稿とエージェントの ID ごと）。投稿の下のボタンの後ろに出す。
     pub ask_refusals: HashMap<(String, String), String>,

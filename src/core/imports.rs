@@ -1,7 +1,7 @@
 //! 既存の会話（Claude Code の会話ログ）の取り込み。候補を探し、読んだ会話からエージェントを作ります。
 //! Mac のダイアログとスマホの画面が、別々に 1 つずつ開けます。
 
-use super::{ChatItem, Core, Effect, LOADED_AT, chat_item};
+use super::{ChatItem, Core, Effect, LOADED_AT, Shown, chat_item};
 use crate::{
     ProviderKind,
     db::Db,
@@ -134,12 +134,32 @@ impl Core {
         })
     }
 
-    /// もう取り込んだ会話なら、断るわけを返します（`select` なら、その会話を続けている今のエージェントを Mac の画面で選ぶ）。
-    pub(crate) fn refuse_known_import(&mut self, id: &str, select: bool) -> Option<String> {
+    /// 会話を開いたので、メモリに無ければ読み、未読を消します。
+    pub(crate) fn open_agent(&mut self, index: usize) {
+        self.failed_reads.remove(&self.agents[index].key);
+        self.read_conversation(index);
+        let agent = &mut self.agents[index];
+        agent.unread = false;
+        agent.latest += 1;
+    }
+
+    /// エージェントの会話を、Mac の画面に出します。
+    fn select_agent(&mut self, index: usize, shown: &mut Shown) {
+        self.open_agent(index);
+        let key = self.agents[index].key.clone();
+        shown.show_agent(&key);
+        self.effects.push(Effect::AgentSelected(key));
+    }
+
+    /// もう取り込んだ会話なら、断るわけを返します（`mac` があれば、その会話を続けている今のエージェントを Mac の画面で選ぶ）。
+    pub(crate) fn refuse_known_import(
+        &mut self,
+        id: &str,
+        mac: Option<&mut Shown>,
+    ) -> Option<String> {
         if let Some(index) = self.agent_with_claude_session(id) {
-            if select {
-                self.effects
-                    .push(Effect::AgentSelected(self.agents[index].key.clone()));
+            if let Some(shown) = mac {
+                self.select_agent(index, shown);
             }
             return Some(self.l.t("import_already"));
         }
@@ -149,11 +169,11 @@ impl Core {
     }
 
     /// 「取り込む」を押した。もう一度重なりを確かめてから、会話を裏で読み始めます。
-    pub(crate) fn begin_import(&mut self, dialog: &mut ImportDialog, select: bool) {
+    pub(crate) fn begin_import(&mut self, dialog: &mut ImportDialog, mac: Option<&mut Shown>) {
         let Some(found) = dialog.chosen().cloned() else {
             return;
         };
-        if let Some(reason) = self.refuse_known_import(&found.id, select) {
+        if let Some(reason) = self.refuse_known_import(&found.id, mac) {
             dialog.error = Some(reason);
             return;
         }
@@ -201,7 +221,7 @@ impl Core {
     }
 
     /// 裏の糸から届いた取り込みの結果を受け取ります（候補・読んだ会話）。
-    pub(crate) fn finish_imports(&mut self) {
+    pub(crate) fn finish_imports(&mut self, shown: &mut Shown) {
         while let Ok(event) = self.imports.events.1.try_recv() {
             match event {
                 ImportEvent::Found { generation, found } => {
@@ -232,7 +252,7 @@ impl Core {
                             &channel,
                             &found,
                             imported,
-                            !phone,
+                            (!phone).then_some(&mut *shown),
                         ),
                         Err(error) => Err(self.import_error_text(&error)),
                     };
@@ -271,9 +291,9 @@ impl Core {
         channel: &str,
         found: &provider::FoundConversation,
         imported: provider::ImportedConversation,
-        select: bool,
+        mut mac: Option<&mut Shown>,
     ) -> Result<usize, String> {
-        if let Some(reason) = self.refuse_known_import(&imported.session.id, select) {
+        if let Some(reason) = self.refuse_known_import(&imported.session.id, mac.as_deref_mut()) {
             return Err(reason);
         }
         let Some(channel_index) = self.channel_index(channel) else {
@@ -324,9 +344,8 @@ impl Core {
         agent.settle_running_tools(LOADED_AT);
         self.invite(channel_index, index);
         self.save_agent(index);
-        if select {
-            self.effects
-                .push(Effect::AgentSelected(self.agents[index].key.clone()));
+        if let Some(shown) = mac {
+            self.select_agent(index, shown);
         }
         self.succeed(self.l.t("import_done").replace("{title}", &title));
         if skipped > 0 {

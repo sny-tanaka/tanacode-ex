@@ -12,7 +12,7 @@ use crate::{
 use serde_json::{Value, json};
 
 impl Core {
-    pub(super) fn answer_agent_request(&mut self, request: &AgentRequest, shown: &Shown) {
+    pub(super) fn answer_agent_request(&mut self, request: &AgentRequest, shown: &mut Shown) {
         let value = match self.live_agent(&request.agent) {
             None => json!({ "state": "gone" }),
             Some(index) => match request.deed {
@@ -80,11 +80,11 @@ impl Core {
         }
     }
 
-    fn archive_from_phone(&mut self, index: usize, shown: &Shown) -> Value {
+    fn archive_from_phone(&mut self, index: usize, shown: &mut Shown) -> Value {
         if let Some(reason) = self.archive_block(index) {
             return json!({ "state": "refused", "reason": reason });
         }
-        self.archive_with_undo(index, ArchiveCause::Archive, &mut shown.clone());
+        self.archive_with_undo(index, ArchiveCause::Archive, shown);
         json!({ "state": "done" })
     }
 

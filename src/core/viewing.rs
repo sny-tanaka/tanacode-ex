@@ -31,12 +31,50 @@ impl ViewedPlace {
 pub(crate) struct Shown {
     /// 画面の時計の、今の時刻。
     pub now: f64,
-    /// 人が見ている場所（既読と、人への通知を決める）。
+    /// 人が見ている場所（既読と、人への通知を決める）。ウィンドウが前面に無ければ `None`。
     pub place: Option<ViewedPlace>,
+    /// 中央に出しているチャンネルとスレッド（フォーカスに関わらない）。
+    pub screen: Option<ViewedPlace>,
     /// 中央に出している会話（エージェントの ID）。未読の印を付けるかを決める。フォーカスは条件にしない。
     pub conversation: Option<String>,
     /// 選んでいるエージェント（ID）。チャンネルを出している間は、そのマスター。
     pub selected: Option<String>,
+}
+
+impl Shown {
+    /// チャンネル `channel`（マスターは `master`）の直下を出したことにします。
+    pub(super) fn show_channel(&mut self, channel: &str, master: &str, focused: bool) {
+        self.conversation = None;
+        self.selected = Some(master.to_owned());
+        self.screen = Some(ViewedPlace {
+            channel: channel.to_owned(),
+            thread: None,
+        });
+        self.focus(focused);
+    }
+
+    /// エージェント `agent` の会話を出したことにします。
+    pub(super) fn show_agent(&mut self, agent: &str) {
+        self.conversation = Some(agent.to_owned());
+        self.selected = Some(agent.to_owned());
+        self.screen = None;
+        self.place = None;
+    }
+
+    /// ウィンドウのフォーカスに合わせて、見ている場所を決めます。
+    pub(super) fn focus(&mut self, focused: bool) {
+        self.place = self.screen.clone().filter(|_| focused);
+    }
+}
+
+/// `Core::step` の 1 回ごとに、画面が渡す様子。
+pub(crate) struct Screen {
+    pub shown: Shown,
+    /// ウィンドウが前面にあるか。
+    pub focused: bool,
+    pub open: OpenConversations,
+    /// ウィンドウを閉じる要求が届いていれば、エディタで保存していないファイル。
+    pub close: Option<super::quit::Unsaved>,
 }
 
 /// 画面が使っている会話（エージェントの ID）。メモリから外さないよう、見回るたびに画面が作って渡します。
@@ -45,7 +83,7 @@ pub(crate) struct Shown {
 pub(crate) struct OpenConversations {
     /// 出している会話。メモリに無ければ読む。
     pub shown: Vec<String>,
-    /// 出してはいないが使っている会話（書き出すダイアログ、スマホ）。
+    /// 出してはいないが使っている会話（書き出すダイアログ）。スマホが開いている会話は、コアが加える。
     pub used: HashSet<String>,
 }
 

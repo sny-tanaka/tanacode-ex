@@ -99,8 +99,22 @@ impl Default for Phone {
 }
 
 impl Core {
+    /// スマホから届いた操作を、届いた順に 1 件ずつ行います。
+    pub(crate) fn serve_phone(&mut self, shown: &mut Shown) {
+        for (sent, command) in self.remote_app.take_timed_commands() {
+            self.apply_remote_command(command, shown);
+            self.remote_app
+                .stall()
+                .record(crate::stall::Wait::Command, sent.elapsed());
+            self.phone.published = f64::NEG_INFINITY;
+        }
+        // スマホの画面で答えた質問と確認も、すぐ届ける。
+        self.deliver_answers(shown);
+        self.publish_to_phone(shown);
+    }
+
     /// スマホからの操作を 1 つ行い、返事をします。
-    pub(crate) fn apply_remote_command(&mut self, command: ra::Command, shown: &Shown) {
+    pub(crate) fn apply_remote_command(&mut self, command: ra::Command, shown: &mut Shown) {
         use ra::Command;
         match command {
             Command::Missed(notice) => self.push_missed(notice),
@@ -172,8 +186,9 @@ impl Core {
         self.effects.push(Effect::FilesChanged { folder, change });
     }
 
-    /// スマホがつながっている間、一覧と会話を出します。`selected` は、Mac で選んでいるエージェントの位置です。
-    pub(crate) fn publish_to_phone(&mut self, now: f64, selected: usize) {
+    /// スマホがつながっている間、一覧と会話を出します。
+    pub(in crate::core) fn publish_to_phone(&mut self, shown: &Shown) {
+        let now = shown.now;
         if !self.remote_app.watched() {
             if self.forget_phone_lists() {
                 self.remote_app.forget_lists();
@@ -228,7 +243,9 @@ impl Core {
                 agent.offer_rows(depth);
             }
         }
-        let snapshot = self.remote_snapshot(selected);
+        let selected = shown.selected.as_deref();
+        let selected = selected.and_then(|key| self.agent_index(key));
+        let snapshot = self.remote_snapshot(selected.unwrap_or_default());
         self.remote_app
             .stall()
             .record(crate::stall::Wait::Snapshot, started.elapsed());
@@ -316,7 +333,7 @@ impl Core {
         let mut tools = HashMap::new();
         // 会話は、スマホが開いている物だけ作る（スマホが見るのはそれだけ）。裏に回った画面が開いている物も作る（待ち受けは
         // 裏の画面には送らないが、前に出たときに Mac の次のフレームを待たずに全部を送り、開いたツールの中身も引けるように）。
-        // メモリに読んである物だけ作り（外した会話は、スマホが開いたときに読む。`sync_remote_app`）、読めなかった会話は、
+        // メモリに読んである物だけ作り（外した会話は、スマホが開いたときに読む。`publish_to_phone`）、読めなかった会話は、
         // 待たせずに読めなかったことを出す。作らない会話は `pending` に入れ、待ち受けは無い会話として出さずに待つ。
         let opened = self.remote_app.opened_agents();
         let mut conversations = HashMap::new();

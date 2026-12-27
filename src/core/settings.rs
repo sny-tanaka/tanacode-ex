@@ -33,11 +33,16 @@ impl Core {
         {
             written = Err(self.save_failed(error));
         }
+        self.put_template(template);
+        written
+    }
+
+    /// エージェント定義を一覧に入れます（同じ ID なら置き換え。保存は呼ぶ側）。
+    pub(in crate::core) fn put_template(&mut self, template: StoredTemplate) {
         match self.templates.iter().position(|t| t.id == template.id) {
             Some(position) => self.templates[position] = template,
             None => self.templates.push(template),
         }
-        written
     }
 
     /// エージェント定義を削除します。作成したエージェントはそのまま残ります。

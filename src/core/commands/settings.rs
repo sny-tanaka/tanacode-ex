@@ -7,7 +7,7 @@ use crate::{
     channel::Member,
     core::{
         ChannelDraft, ChatItem, Core, Effect, Failure, InviteChoice, PendingCommand,
-        RecommendAction, SecretCard, Shown, agent_settings,
+        RecommendAction, SecretCard, Shown, agent_settings, config::upsert_connection,
     },
     import::ImportDialog,
     mcp,
@@ -683,7 +683,7 @@ impl Core {
         });
     }
 
-    /// エージェント定義を保存し、結果を返します。書けなくても、開いている間は新しい内容を使い、失敗を知らせます。
+    /// エージェント定義を保存し、結果を返します。書けなければ一覧を変えず、理由を返してダイアログに出します。
     fn submit_template(
         &mut self,
         ticket: u64,
@@ -701,15 +701,30 @@ impl Core {
             });
             return Ok(());
         }
-        let written = self.save_template(template);
-        if written.is_ok() && !new {
+        if let Some(db) = self.db.as_mut()
+            && let Err(error) = db.save_template(&template)
+        {
+            let refusal = self.write_refusal("definition_save_failed", error);
+            self.reply(SettingsEffect::Saved {
+                ticket,
+                result: Err(refusal),
+            });
+            return Ok(());
+        }
+        self.put_template(template);
+        if !new {
             self.succeed(self.l.t("saved"));
         }
         self.reply(SettingsEffect::Saved {
             ticket,
             result: Ok(()),
         });
-        written
+        Ok(())
+    }
+
+    /// 書き込みに失敗して保存しなかった理由。ダイアログの中に出すので、トーストでは知らせません。
+    fn write_refusal(&self, key: &str, error: impl std::fmt::Display) -> SaveRefusal {
+        SaveRefusal::from(format!("{}: {error}", self.l.t(key)))
     }
 
     /// 名前を `name` に変えるエージェントの位置。もういないか、使えない名前なら、理由を返します。
@@ -766,7 +781,7 @@ impl Core {
     }
 
     /// 接続の入力を保存します（キーはキーチェーンへ）。新しい接続で、既定がまだ無ければ既定にします。
-    /// 設定を書けなくても、開いている間は新しい内容を使い、失敗を知らせます。
+    /// 設定を書けなければ何も変えず、理由を返します。
     pub(crate) fn save_connection(&mut self, draft: &ConnectionDraft) -> Result<(), SaveRefusal> {
         // 削除された接続のキーをキーチェーンに残さないよう、何よりも先に確かめる。
         if let Some(id) = &draft.editing
@@ -798,11 +813,14 @@ impl Core {
         let editing = draft.editing.clone();
         let id = editing.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let key = draft.key.0.trim();
-        if draft.kind.accepts_key() && !key.is_empty() {
+        let new_key = Some(key).filter(|key| draft.kind.accepts_key() && !key.is_empty());
+        // 設定を書けなかったときに戻すため、置き換える前のキーを控える。
+        let previous_key = new_key.map(|_| provider::stored_key(&id));
+        if let Some(key) = new_key {
             provider::save_key(&id, key)
-                .map_err(|error| format!("{}: {error}", self.l.t("save_failed")))?;
+                .map_err(|error| self.write_refusal("connection_save_failed", error))?;
         }
-        self.put_connection(ConnectionProfile {
+        let profile = ConnectionProfile {
             id: id.clone(),
             name,
             kind: draft.kind,
@@ -822,11 +840,26 @@ impl Core {
             } else {
                 Default::default()
             },
-        });
-        if self.default_connection().is_none() || self.settings.provider.is_none() {
-            self.settings.provider = Some(id.clone());
+        };
+        // 書けてから反映する。先に反映すると、ダイアログを閉じた後も保存していない接続が使われる。
+        let mut next = self.settings.clone();
+        upsert_connection(&mut next.connections, profile.clone());
+        next.provider.get_or_insert_with(|| id.clone());
+        if let Some(db) = self.db.as_mut()
+            && let Err(error) = db.save_settings(&next)
+        {
+            // 戻せなくても、知らせるのは設定を書けなかった理由。
+            let _ = match previous_key {
+                Some(Ok(Some(previous))) => provider::save_key(&id, &previous),
+                Some(Ok(None)) => provider::remove_key(&id),
+                // 前のキーを読み取れなかったときは、新しいキーを残す。前のキーは上書きした後で戻せず、
+                // 削除するとこの接続のキーが無くなる。
+                Some(Err(_)) | None => Ok(()),
+            };
+            return Err(self.write_refusal("connection_save_failed", error));
         }
-        let _ = self.save_settings();
+        self.put_connection(profile);
+        self.settings.provider = next.provider;
         self.refresh_models_for(&id);
         self.apply_remote_control(&id);
         Ok(())

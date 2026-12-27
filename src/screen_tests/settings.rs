@@ -83,12 +83,6 @@ fn read_only(harness: &Harness<'_, TanacodeApp>, on: bool) {
     db.set_read_only_for_test(on);
 }
 
-fn has_save_error(harness: &Harness<'_, TanacodeApp>) -> bool {
-    let app = harness.state();
-    let failed = app.public.l.t("save_failed");
-    app.toasts.texts().iter().any(|text| *text == failed)
-}
-
 fn edit_form(id: Option<&str>, name: &str) -> ConnectionForm {
     ConnectionForm {
         editing: id.map(str::to_owned),
@@ -200,25 +194,6 @@ fn 使えない接続の入力は_理由を出して欄に残し_直すと保存
     assert_eq!(stored.connections[1].name, "Local");
     // 既定の接続は変わらない。
     assert_eq!(stored.provider.as_deref(), Some("compatible"));
-}
-
-#[test]
-fn 接続を書けなくても_変えた内容は開いている間残り_次の保存で書く() {
-    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let mut app = settings_app(dir.path(), data.path(), SettingsPage::Connections);
-    app.save_settings();
-    app.connection_form = Some(edit_form(Some("compatible"), "Renamed"));
-    let mut harness = harness(app);
-    read_only(&harness, true);
-    click(&mut harness, "Save");
-    assert!(has_save_error(&harness));
-    assert_eq!(harness.state().core.settings.connections[0].name, "Renamed");
-    assert_eq!(saved(data.path()).connections[0].name, "Example");
-    read_only(&harness, false);
-    harness.state_mut().save_settings();
-    let stored = saved(data.path());
-    assert_eq!(stored.connections.len(), 1);
-    assert_eq!(stored.connections[0].name, "Renamed");
 }
 
 #[test]
@@ -344,27 +319,6 @@ fn 自分の名前も_保存の結果を待ってダイアログを閉じる() {
     // 頼んだ直後ではなく、番号を付けて頼んだ保存の結果で閉じた。
     let next = harness.state_mut().saves.begin(SaveForm::Profile);
     assert_eq!(next, ticket + 2);
-}
-
-#[test]
-fn エージェント定義を書けなくても_変えた内容は開いている間残る() {
-    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let mut app = settings_app(dir.path(), data.path(), SettingsPage::Templates);
-    app.store_template(definition("before"));
-    app.open_agent_profile("definition");
-    app.agent_profile.as_mut().unwrap().editing = Some(StoredTemplate {
-        persona_prompt: "Review the code".to_owned(),
-        ..definition("before")
-    });
-    let mut harness = harness(app);
-    read_only(&harness, true);
-    harness.get_by_label("Save").click();
-    harness.run_steps(3);
-    assert!(has_save_error(&harness));
-    let kept = &harness.state().core.templates[0];
-    assert_eq!(kept.persona_prompt, "Review the code");
-    let db = Db::open(&db::path_in(data.path())).unwrap();
-    assert_eq!(db.load_templates().unwrap()[0].persona_prompt, "");
 }
 
 #[test]
@@ -512,7 +466,8 @@ fn エージェント定義を書けなければ_保存したとは知らせな�
     read_only(&harness, true);
     harness.get_by_label("Save").click();
     harness.run_steps(3);
-    assert!(has_save_error(&harness));
+    let profile = harness.state().agent_profile.as_ref().unwrap();
+    assert!(profile.error.is_some());
     assert!(!harness.state().toasts.texts().contains(&saved.as_str()));
     // 書けたときは知らせる。
     read_only(&harness, false);
@@ -636,6 +591,13 @@ fn 接続の保存の結果を待つ間も_キャンセルで閉じられ_失敗
         }
         let write = |harness: &mut Harness<'_, TanacodeApp>, text: &str| {
             let role = egui::accesskit::Role::TextInput;
+            let mut fields = harness.get_all_by_role(role);
+            let field = fields.find(|field| field.value().as_deref() == Some("Local"));
+            let field = field.unwrap();
+            // 保存できなかった理由まで送られた後は、名前の欄が見えていないことがある。
+            field.scroll_to_me();
+            drop(fields);
+            harness.run_steps(6);
             let mut fields = harness.get_all_by_role(role);
             let field = fields.find(|field| field.value().as_deref() == Some("Local"));
             field.unwrap().click();
@@ -919,4 +881,145 @@ fn キーのカードは_あとでを押したカードだけを外し_値を操
     let public = harness.state().snapshot();
     assert_eq!(public.agents[0].dialogs.secret_cards.len(), 1);
     assert!(!format!("{:?}", public.agents).contains("himitsu"));
+}
+
+fn set_read_only(app: &TanacodeApp, on: bool) {
+    app.core.db.as_ref().unwrap().set_read_only_for_test(on);
+}
+
+#[test]
+fn 接続を書けなければ入力を残して理由を出し_もう一度保存すると_1_つだけ追加する() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::Connections);
+    app.connection_form = Some(ConnectionForm {
+        kind: ProviderKind::OpenAI,
+        key: "sk-unwritten".to_owned(),
+        ..edit_form(None, "Work")
+    });
+    set_read_only(&app, true);
+    let mut harness = harness(app);
+    click(&mut harness, "Save");
+    let app = harness.state();
+    let form = app.connection_form.as_ref().unwrap();
+    assert_eq!((form.name.as_str(), &form.editing), ("Work", &None));
+    let error = form.error.as_deref().unwrap();
+    assert!(
+        error.starts_with("Couldn't save the connection: "),
+        "{error}"
+    );
+    assert!(!error.contains("sk-unwritten"), "{error}");
+    assert_eq!(app.core.settings.connections.len(), 1);
+    assert!(!provider::key_kept("sk-unwritten"));
+
+    set_read_only(harness.state(), false);
+    click(&mut harness, "Save");
+    assert!(harness.state().connection_form.is_none());
+    let connections = saved(data.path()).connections;
+    assert_eq!(connections.len(), 2);
+    assert_eq!(connections[1].name, "Work");
+    assert_eq!(harness.state().core.settings.connections.len(), 2);
+    provider::remove_key(&connections[1].id).unwrap();
+}
+
+#[test]
+fn 接続の変更を書けなければ_接続もキーも前のままにする() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::Connections);
+    let id = "unwritten-edit";
+    app.core.settings.connections[0].id = id.to_owned();
+    provider::save_key(id, "sk-before").unwrap();
+    app.update_public();
+    set_read_only(&app, true);
+    let form = ConnectionForm {
+        key: "sk-after".to_owned(),
+        ..edit_form(Some(id), "Renamed")
+    };
+    assert!(app.save_connection(&form).is_err());
+    assert_eq!(app.core.settings.connections[0].name, "Example");
+    assert_eq!(provider::saved_key(id).as_deref(), Some("sk-before"));
+    provider::remove_key(id).unwrap();
+}
+
+#[test]
+fn キーの無かった接続を書けなければ_入力したキーを残さない() {
+    for (id, before, after) in [
+        ("unwritten-no-key", None, None),
+        // 前のキーを読み取れないときは、削除せずに新しいキーを残す。
+        (
+            "unwritten-unreadable",
+            Some(provider::UNREADABLE_KEY),
+            Some("sk-new"),
+        ),
+    ] {
+        let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut app = settings_app(dir.path(), data.path(), SettingsPage::Connections);
+        app.core.settings.connections[0].id = id.to_owned();
+        if let Some(key) = before {
+            provider::save_key(id, key).unwrap();
+        }
+        app.update_public();
+        set_read_only(&app, true);
+        let form = ConnectionForm {
+            key: "sk-new".to_owned(),
+            ..edit_form(Some(id), "Renamed")
+        };
+        assert!(app.save_connection(&form).is_err());
+        assert_eq!(provider::saved_key(id).as_deref(), after);
+        if after.is_some() {
+            provider::remove_key(id).unwrap();
+        }
+    }
+}
+
+#[test]
+fn 定義を書けなければダイアログと入力を残し_もう一度保存すると_1_つだけ追加する() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::Templates);
+    app.agent_profile = Some(AgentProfile {
+        template: "definition".to_owned(),
+        draft: Some(definition("reviewer")),
+        ..AgentProfile::default()
+    });
+    set_read_only(&app, true);
+    let mut harness = harness(app);
+    click(&mut harness, "Create");
+    let app = harness.state();
+    assert!(app.core.templates.is_empty());
+    let profile = app.agent_profile.as_ref().unwrap();
+    assert_eq!(profile.draft.as_ref().unwrap().name, "reviewer");
+    let error = profile.error.as_deref().unwrap();
+    assert!(
+        error.starts_with("Couldn't save the agent definition: "),
+        "{error}"
+    );
+
+    set_read_only(harness.state(), false);
+    click(&mut harness, "Create");
+    assert!(harness.state().agent_profile.is_none());
+    assert_eq!(harness.state().core.templates.len(), 1);
+    let db = Db::open(&db::path_in(data.path())).unwrap();
+    assert_eq!(db.load_templates().unwrap().len(), 1);
+}
+
+#[test]
+fn 定義の変更を書けなければ一覧は前のままで_入力を残す() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::Templates);
+    app.request(save_definition(1, definition("before"), true));
+    app.update_public();
+    app.open_agent_profile("definition");
+    app.agent_profile.as_mut().unwrap().editing = Some(definition("after"));
+    set_read_only(&app, true);
+    let mut harness = harness(app);
+    click(&mut harness, "Save");
+    let app = harness.state();
+    assert_eq!(app.core.templates[0].name, "before");
+    let profile = app.agent_profile.as_ref().unwrap();
+    assert_eq!(profile.editing.as_ref().unwrap().name, "after");
+    assert!(profile.error.is_some());
+
+    set_read_only(harness.state(), false);
+    click(&mut harness, "Save");
+    assert!(harness.state().agent_profile.is_none());
+    assert_eq!(harness.state().core.templates[0].name, "after");
 }

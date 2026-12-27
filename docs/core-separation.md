@@ -364,7 +364,6 @@ PR は 7 つに分けます。スマホの処理が大きく、公開する内�
 | --- | --- | --- | --- |
 | 人を待っているときの文言 | `Agent::waiting_key` と `Agent::waiting_label`（`app.rs`） | `waiting_key`（`app.rs`） | C1（会話の待機の行だけが使う） |
 | エージェントの様子 | `Agent::activity`（`app.rs`） | `agent_activity`（`app.rs`） | C1（`Agent::waiting_key` だけが使う） |
-| スレッドの依頼で作業中か | `thread_workers` と `thread_work`（`app.rs`） | `AgentHead::works_in`（`public/lists.rs`） | B（`thread_work_rows` と `channel_end_events` が使う） |
 | 同上 | `started_in_thread`（`agent.rs`） | 同上 | 最後（B の後は、スマホだけが使う。共通の関数にまとめる） |
 | `agent_state`（位置で引く） | `app.rs` | `agent_activity` | 最後（D の置き換えの後） |
 

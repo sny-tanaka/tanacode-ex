@@ -1,12 +1,13 @@
 //! チャンネルとスレッド（段階 5 の B）が使う、公開する項目。
 
-use super::Public;
+use super::{AgentHead, Public};
 use crate::{
     channel::{Attached, Channel, Member, Post, PostQuote},
-    core::{Core, MentionNotice, QuoteView, TurnKind, WorkEndRow, path_in, shown_in},
+    core::{Agent, Core, MentionNotice, QuoteView, TurnKind, WorkEndRow, path_in, shown_in},
     post_file::Shown,
     scheduled::ScheduledPost,
     stamp::{self, Stamp},
+    store::DeliveryReason,
 };
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
@@ -54,9 +55,37 @@ agent_part! {
             turn: TurnKind,
         }
         made {
+            /// 順番を待っている依頼の元の投稿（チャンネルと投稿の ID）。
+            waiting_posts: Vec<(String, String)> = waiting_posts,
         }
         live {
         }
+    }
+}
+
+/// 順番を待っている依頼の元の投稿。人の 1 対 1 の依頼には無く、アーカイブしたエージェントの分は出しません。
+fn waiting_posts(agent: &Agent) -> Vec<(String, String)> {
+    let waiting = agent.waiting().filter(|_| !agent.archived);
+    waiting
+        .flat_map(|delivery| {
+            let posts = match &delivery.reason {
+                DeliveryReason::Mention
+                | DeliveryReason::Allowed(_)
+                | DeliveryReason::Answered(..) => std::slice::from_ref(&delivery.post),
+                DeliveryReason::Unmentioned { posts, .. } => posts,
+                DeliveryReason::Typed(_) => &[],
+            };
+            let channel = &delivery.channel;
+            posts.iter().map(|post| (channel.clone(), post.clone()))
+        })
+        .collect()
+}
+
+impl AgentHead {
+    /// `channel` のスレッド `root` の投稿から届いた依頼が、順番を待っているか。
+    pub(crate) fn waits_in(&self, channel: &Channel, root: &str) -> bool {
+        let mut posts = self.threads.waiting_posts.iter();
+        posts.any(|(id, post)| *id == channel.id && channel.root_of(post).as_deref() == Some(root))
     }
 }
 

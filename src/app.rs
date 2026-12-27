@@ -31,9 +31,7 @@ use crate::core::{
     SettingsCommand, SettingsEffect, ShownRange, ShownRanges, TalkCommand, TalkEffect,
     scheduled_root,
 };
-use crate::core::{
-    QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
-};
+use crate::core::{QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, wait_icon};
 // テストが、コアの処理を直接確かめるのに使う。
 #[cfg(test)]
 use crate::judge::UserText;
@@ -43,9 +41,11 @@ use crate::l10n::L10n;
 use crate::last_place::LastPlace;
 #[cfg(test)]
 use crate::review::ReviewComment;
+#[cfg(test)]
+use crate::runtime::Request;
 use crate::scheduled::By;
 #[cfg(test)]
-use crate::store::Delivery;
+use crate::store::{Delivery, DeliveryReason};
 use crate::virtual_rows::{self, VirtualRows};
 use crate::{
     ProviderKind,
@@ -78,7 +78,7 @@ use crate::{
     stamp::{self, Look, Stamp},
     status::UserStatus,
     status_ui::{self, Corner, Dot, Presence, SpinnerSize},
-    store::{self, DeliveryReason, NoticeKind, StoredAgent, StoredTemplate},
+    store::{self, NoticeKind, StoredAgent, StoredTemplate},
     theme,
     toast::{ToastEvent, ToastLabels, Toasts},
     tokens,
@@ -432,6 +432,37 @@ enum ThreadWorkState {
     },
     /// 受け箱で順番を待っている。
     Queued,
+}
+
+impl ThreadWork {
+    /// スレッド `root` の依頼の今の様子。作業中のエージェントを先に、受け箱で待っている依頼を後に並べます。
+    fn list(public: &Public, channel: &Channel, root: &str) -> Vec<Self> {
+        let agents = || public.agents.iter();
+        let working = agents().filter(|agent| agent.works_in(channel, root));
+        let working = working.map(|agent| {
+            let others: HashSet<String> = agent
+                .lists
+                .origin_bundle
+                .iter()
+                .filter_map(|post| channel.root_of(post))
+                .filter(|other| other != root)
+                .collect();
+            Self {
+                agent: agent.key.clone(),
+                state: ThreadWorkState::Working {
+                    shared: others.len(),
+                    run: agent.input.run_id.clone(),
+                    stopping: agent.stopping,
+                },
+            }
+        });
+        let queued = agents().filter(|agent| agent.waits_in(channel, root));
+        let queued = queued.map(|agent| Self {
+            agent: agent.key.clone(),
+            state: ThreadWorkState::Queued,
+        });
+        working.chain(queued).collect()
+    }
 }
 
 /// ステータスバーの CPU とメモリ（右から左に並べるので、メモリが先）。重ねると多く使っているプロセスを出します。
@@ -3122,19 +3153,19 @@ impl TanacodeApp {
     /// チャンネルの終わりの出来事: いま作業しているメンバー（作業を始めた）と、アーカイブしたこと。
     /// 開いているスレッドの作業は、スレッドの入力欄の上に出すので（`thread_work_rows`）、ここには出しません。
     fn channel_end_events(&self, public: &Public, ui: &mut Ui, channel: &Channel) {
-        let in_thread: Vec<usize> = self
+        let thread = self
             .shown_thread()
-            .filter(|_| self.open_channel() == Some(channel.id.as_str()))
-            .map(|(index, root)| self.thread_workers(index, &root).collect())
-            .unwrap_or_default();
-        for (_, agent) in public
+            .filter(|_| self.open_channel() == Some(channel.id.as_str()));
+        let in_thread = |agent: &crate::core::public::AgentHead| {
+            let root = thread.as_ref().map(|(_, root)| root);
+            root.is_some_and(|root| agent.works_in(channel, root))
+        };
+        for agent in public
             .agents
             .iter()
-            .enumerate()
-            .filter(|(index, _)| !in_thread.contains(index))
-            .filter(|(_, agent)| agent.busy && agent.channel == channel.id)
+            .filter(|agent| agent.busy && agent.channel == channel.id && !in_thread(agent))
             // マスターがメンバーの確認に答える短いターンは出さない（答えるたびに行が出て消える）。
-            .filter(|(_, agent)| agent.threads.turn != TurnKind::Answering)
+            .filter(|agent| agent.threads.turn != TurnKind::Answering)
         {
             let name = format!("@{}", agent.name);
             let event = conversation::ChannelEvent::Started { name: &name };
@@ -3148,76 +3179,11 @@ impl TanacodeApp {
         }
     }
 
-    /// チャンネル（位置）のスレッド `root` の依頼で、いま作業しているエージェント（位置）。
-    fn thread_workers<'a>(
-        &'a self,
-        channel: usize,
-        root: &'a str,
-    ) -> impl Iterator<Item = usize> + 'a {
-        let channel = &self.core.channels[channel];
-        (0..self.core.agents.len()).filter(move |&index| {
-            let agent = &self.core.agents[index];
-            agent.busy && agent.turn == TurnKind::Work && started_in_thread(agent, channel, root)
-        })
-    }
-
-    /// スレッドの依頼の今の様子。作業中のエージェントを先に、受け箱で待っている依頼を後に並べます。
-    fn thread_work(&self, index: usize, root: &str) -> Vec<ThreadWork> {
-        let channel = &self.core.channels[index];
-        let working = self.thread_workers(index, root).map(|at| {
-            let agent = &self.core.agents[at];
-            let others: HashSet<String> = agent
-                .origin_bundle
-                .iter()
-                .filter_map(|post| channel.root_of(post))
-                .filter(|other| other != root)
-                .collect();
-            ThreadWork {
-                agent: agent.key.clone(),
-                state: ThreadWorkState::Working {
-                    shared: others.len(),
-                    run: agent.run_id.clone(),
-                    stopping: agent.stopping(),
-                },
-            }
-        });
-        let here = |post: &str| channel.root_of(post).as_deref() == Some(root);
-        let queued = self
-            .core
-            .agents
-            .iter()
-            .filter(|agent| {
-                !agent.archived
-                    && agent.waiting().any(|delivery| {
-                        delivery.channel == channel.id
-                            && match &delivery.reason {
-                                DeliveryReason::Mention
-                                | DeliveryReason::Allowed(_)
-                                | DeliveryReason::Answered(..) => here(&delivery.post),
-                                DeliveryReason::Unmentioned { posts, .. } => {
-                                    posts.iter().any(|post| here(post))
-                                }
-                                DeliveryReason::Typed(_) => false,
-                            }
-                    })
-            })
-            .map(|agent| ThreadWork {
-                agent: agent.key.clone(),
-                state: ThreadWorkState::Queued,
-            });
-        working.chain(queued).collect()
-    }
-
     /// スレッドの入力欄の上の、作業中と順番待ちの行（チャンネルの終わりの行と同じ `event_row`）。作業中の行の右端で
     /// 停止できます。行が出た・並びが変わった直後（`CLICK_SHIELD_SECS`）の停止は、別の物を押そうとしたクリックが
     /// 動いた行に当たったものとして受けません。
     fn thread_work_rows(&mut self, ui: &mut Ui, channel: &Channel, root: &str, now: f64) {
-        let public = self.snapshot();
-        let mut channels = public.channels.iter();
-        let Some(index) = channels.position(|held| held.id == channel.id) else {
-            return;
-        };
-        let work = self.thread_work(index, root);
+        let work = ThreadWork::list(&self.snapshot(), channel, root);
         if !work.is_empty() {
             // 順番待ちの理由と、続けて始まる依頼の有無は、予約の控えも見る。
             self.refresh_schedule_cache();
@@ -8602,7 +8568,7 @@ impl TanacodeApp {
             .show(ui, |ui| {
                 self.post_composer(ui, &channel, Some(root), (drop_area, column), now)
             });
-        self.thread_cards(ui, index, root);
+        self.thread_cards(ui, &channel, root);
         let own_post = self.take_own_post(&ComposerKey::Thread(root.to_owned()));
         let mut action = None;
         let editing = self.editing_post.clone();
@@ -9078,26 +9044,26 @@ impl TanacodeApp {
 
     /// このスレッドに投稿した、人に頼むカード（エージェントごと）を、スレッドの入力欄の上に出します。
     /// セッション画面と同じカードで、どちらで答えても同じです。
-    fn thread_cards(&mut self, ui: &mut Ui, index: usize, root: &str) {
-        let here = CardPost {
-            channel: self.core.channels[index].id.clone(),
-            root: root.to_owned(),
-        };
-        let mine = |card: Option<&CardPost>| card == Some(&here);
-        let agents: Vec<usize> = (0..self.core.agents.len())
-            .filter(|&i| {
-                let agent = &self.core.agents[i];
-                (agent.pending_elicitation.is_some() && mine(agent.elicitation_post.as_ref()))
-                    || agent
-                        .browser_post
-                        .as_ref()
-                        .is_some_and(|(id, card)| agent.browser_ask == Some(*id) && card == &here)
-            })
+    fn thread_cards(&mut self, ui: &mut Ui, channel: &Channel, root: &str) {
+        let public = self.snapshot();
+        let here = |card: &CardPost| card.channel == channel.id && card.root == root;
+        // MCP の質問と、内蔵ブラウザで頼んでいる操作が、このスレッドに出ているか。
+        let cards = public.agents.iter().enumerate().map(|(index, agent)| {
+            let talk = &agent.talk;
+            let question =
+                talk.elicitation.is_some() && talk.elicitation_post.as_ref().is_some_and(here);
+            let browser = talk
+                .browser_post
+                .as_ref()
+                .is_some_and(|(id, card)| agent.browser_ask == Some(*id) && here(card));
+            (index, agent, question, browser)
+        });
+        let cards: Vec<_> = cards
+            .filter(|(_, _, question, browser)| *question || *browser)
             .collect();
-        if agents.is_empty() {
+        if cards.is_empty() {
             return;
         }
-        let l = self.public.l.clone();
         egui::Panel::bottom(("thread_cards", root))
             .resizable(false)
             .show_separator_line(false)
@@ -9110,43 +9076,27 @@ impl TanacodeApp {
                     .max_height(ui.ctx().content_rect().height() * 0.45)
                     .min_scrolled_height(ui.ctx().content_rect().height() * 0.45)
                     .show(ui, |ui| {
-                        for i in agents {
-                            let agent = &self.core.agents[i];
-                            let elicitation = agent.pending_elicitation.is_some()
-                                && mine(agent.elicitation_post.as_ref());
-                            let browser = agent
-                                .browser_post
-                                .as_ref()
-                                .filter(|(id, card)| {
-                                    agent.browser_ask == Some(*id) && card == &here
-                                })
-                                .is_some();
-                            // スレッドの MCP の質問は、見出しの「誰から」に頼んだエージェントの名前を出す。
-                            let who = format!("@{}", self.core.agents[i].name);
-                            if elicitation
-                                && let Some(url) = self.with_view(i, |agent, view| {
-                                    agent.elicitation_card(view, ui, &l, Some(&who))
-                                })
-                            {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                        for (index, agent, question, browser) in cards {
+                            if question {
+                                // 見出しの「誰から」に、頼んだエージェントの名前を出す。
+                                let who = format!("@{}", agent.name);
+                                self.mcp_question_card(ui, agent, Some(&who));
                             }
                             // ブラウザの頼みは、スレッドでは入力欄の上の帯（Banner。線は上）。
-                            if browser {
-                                let key = self.core.agents[i].key.clone();
-                                if let Some(ask) = self.core.browsers.ask(&key)
-                                    && self.browser_ask_bar(
-                                        ui,
-                                        &key,
-                                        &ask,
-                                        status_ui::BannerEdge::Top,
-                                        true,
-                                    )
-                                {
-                                    // チャンネルを開いたまま、右の枠をこのエージェントのブラウザにする。
-                                    self.read_conversation(i);
-                                    self.select(i);
-                                    self.tab = WorkbenchTab::Browser;
-                                }
+                            if browser
+                                && let Some(ask) = public.browsers.ask(&agent.key)
+                                && self.browser_ask_bar(
+                                    ui,
+                                    &agent.key,
+                                    &ask,
+                                    status_ui::BannerEdge::Top,
+                                    true,
+                                )
+                            {
+                                // チャンネルを開いたまま、右の枠をこのエージェントのブラウザにする。
+                                self.read_conversation(index);
+                                self.active = Some(agent.key.clone());
+                                self.tab = WorkbenchTab::Browser;
                             }
                         }
                     });
@@ -19905,33 +19855,6 @@ impl Agent {
         }
         clicked
     }
-
-    /// MCP サーバーからの質問のカード。URL の形でページを開くと決めたら、その URL を返します。
-    /// `who` は頼んだエージェント（`@名前`）。エージェントの会話の中では省きます。
-    fn elicitation_card(
-        &mut self,
-        view: &mut AgentView,
-        ui: &mut Ui,
-        l: &L10n,
-        who: Option<&str>,
-    ) -> Option<String> {
-        let stopping = self.stopping();
-        let pending = self.pending_elicitation.as_ref()?;
-        let card = pending.number;
-        let draft = view
-            .elicitation
-            .of(card, || ElicitationDraft::new(&pending.request));
-        let reply = stopping_guard(ui, stopping, |ui| {
-            conversation::elicitation_form(ui, l, &pending.request, draft, who)
-        });
-        ui.add_space(tokens::SP_8);
-        let reply = reply?;
-        let accepted = matches!(reply, elicitation::Reply::Accept(_));
-        match self.answer_elicitation(card, reply)? {
-            elicitation::Mode::Url { url, .. } if accepted => Some(url),
-            _ => None,
-        }
-    }
 }
 
 // ---- 部品 ----
@@ -23585,7 +23508,6 @@ mod tests {
     use crate::judge::TaskSource;
     use crate::part::Cited;
     use crate::remote_app::SendOutcome;
-    use crate::runtime::Request;
     use crate::runtime::{Message, ProviderSession};
     use crate::store::Entry;
     use crate::worktree;
@@ -37683,6 +37605,7 @@ mod tests {
                 .t("inbox_await_login")
                 .replace("{server}", "github")
         );
+        app.update_public();
         // 押すと、その会話を開く
         app.select_inbox();
         let item = inbox_items(&app).remove(0);
@@ -43226,6 +43149,7 @@ mod tests {
         app.handle_events(3.0);
         // 離席にしたときに動いていたエージェントは、戻ったときに手が空くのを待って報告する。
         app.core.agents[0].busy = true;
+        app.update_public();
         app.set_status(UserStatus::Away, None);
         app.set_status(UserStatus::Active, None);
         assert!(app.core.agents[0].report_pending);
@@ -43668,6 +43592,7 @@ mod tests {
             let mut app = open_store(dir.path(), data.path());
             let root =
                 app.core.channels[0].post(Member::User, "税率の件".to_owned(), None, Vec::new());
+            app.update_public();
             app.select_channel(0);
             match case {
                 "thread" => app.open_thread(root),

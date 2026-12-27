@@ -420,6 +420,7 @@ fn 圧縮を始められないときは_わけを知らせる() {
     let commands = |agent: &str| {
         [TalkCommand::Compact, TalkCommand::Reset].map(|of| Command::Talk(of(agent.to_owned())))
     };
+    app.update_public();
     // まだ会話が無ければ、何もしない。いないエージェントも同じ。
     for command in commands(&key).into_iter().chain(commands("無い")) {
         app.request(command);
@@ -427,6 +428,7 @@ fn 圧縮を始められないときは_わけを知らせる() {
     assert!(app.core.take_effects().is_empty());
     app.core.agents[1].set_history(vec![runtime::Message::User("前の話".to_owned())]);
     app.core.agents[1].busy = true;
+    app.update_public();
     let refusal = app.core.compact_refusal(1).unwrap();
     for command in commands(&key) {
         app.request(command);

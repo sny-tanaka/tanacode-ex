@@ -803,6 +803,11 @@ mod by_index {
             )
         }
 
+        /// スレッドの作業の行。今のコアから作った、公開する状態で確かめます。
+        pub(in crate::app) fn thread_work(&self, index: usize, root: &str) -> Vec<ThreadWork> {
+            ThreadWork::list(&Public::of(&self.core), &self.core.channels[index], root)
+        }
+
         pub(in crate::app) fn save_saved(&mut self) {
             self.on_core(Core::save_saved);
         }

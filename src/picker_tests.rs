@@ -273,6 +273,7 @@ fn アイコンとスタンプの画像は_開いているダイアログにだ�
     let member = Member::Agent(key(&app, 1));
     app.open_profile(member.clone());
     app.pick_field(Form::ProfileDialog);
+    app.update_public();
     answer(&mut app, std::slice::from_ref(&source));
     assert!(matches!(app.core.avatar_of(&member).0, Avatar::Image(_)));
     assert!(!matches!(
@@ -295,6 +296,7 @@ fn アイコンとスタンプの画像は_開いているダイアログにだ�
     // エージェント定義は、次に描くときに欄へ入れる。開き直したら入れない。
     app.new_template();
     app.pick_field(Form::Definition);
+    app.update_public();
     answer(&mut app, std::slice::from_ref(&source));
     assert!(app.definition_icon.is_some());
     app.new_template();

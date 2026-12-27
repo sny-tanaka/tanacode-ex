@@ -63,7 +63,7 @@ pub(crate) use agent_tools::PostSources;
 pub(crate) use answers::CardReply;
 #[cfg(test)]
 pub(crate) use answers::declines;
-pub(crate) use archive::{ArchiveKind, Archived};
+pub(crate) use archive::{ArchiveKind, Archived, retention_label, retention_lines};
 #[cfg(test)]
 pub(crate) use archive::{PruneWait, gate_allows_delete};
 pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
@@ -71,8 +71,9 @@ pub(crate) use attached::{card_line, info_line, shown_in};
 pub(crate) use channels::ChannelDraft;
 pub(crate) use clock::{Clock, SYNC_TICK};
 pub(crate) use commands::{
-    ChannelsCommand, ChannelsEffect, Command, InputCommand, InputEffect, ListsCommand, ListsEffect,
-    SettingsCommand, SettingsEffect, TalkEffect,
+    ChannelsCommand, ChannelsEffect, Command, ConnectionDraft, InputCommand, InputEffect,
+    ListsCommand, ListsEffect, SaveRefusal, Secret, SettingChange, SettingsCommand, SettingsEffect,
+    TalkEffect,
 };
 #[cfg(test)]
 pub(crate) use config::RestartReply;
@@ -107,8 +108,8 @@ pub(crate) use plugins::{
     CLAUDE_JSON, FolderCheck, MAX_CONCURRENT_LISTS, ProblemKey, find_offer, outcome_text,
 };
 pub(crate) use plugins::{
-    CliError, PendingCommand, ProblemLevel, RecommendAction, SectionPlace, failure_text,
-    plugin_sections, short_folder_name,
+    CliError, PendingCommand, PluginFolder, ProblemLevel, RecommendAction, Section, SectionPlace,
+    failure_text, plugin_sections, plugin_sections_of, short_folder_name,
 };
 pub(crate) use posts::{
     AddedPost, PostChangeError, PostImages, PrefixEdit, ThreadSummary, WorkEndRow,
@@ -517,15 +518,15 @@ pub(crate) struct Core {
     /// どのエージェントの物でもない出来事（モデルの一覧、CLI の状態など）の送り口と受け口。
     pub tx: crate::runtime::UiSender,
     pub rx: Receiver<crate::runtime::UiEvent>,
-    pub cli_status: HashMap<String, crate::provider::CliStatus>,
+    pub cli_status: Kept<HashMap<String, crate::provider::CliStatus>>,
     /// Claude Code CLI のバージョンの覚えと確かめ直し（バージョンの印の正本。接続を読み直している間も以前のバージョンを残す）。
     pub claude_version: crate::claude_version::Watch,
     /// 接続ごと（接続の ID）のモデルの一覧と、読めなかった訳。
-    pub models_by_connection: HashMap<String, Result<Vec<String>, String>>,
+    pub models_by_connection: Kept<HashMap<String, Result<Vec<String>, String>>>,
     /// 一覧を読みに行っている接続（同じ接続を重ねて読みに行かない）。
-    pub models_pending: HashSet<String>,
+    pub models_pending: Kept<HashSet<String>>,
     /// 起動コマンドのある接続のうち、サーバーが止まっていてモデルの一覧をまだ読んでいない物（失敗とは違う色で出す）。
-    pub servers_asleep: HashSet<String>,
+    pub servers_asleep: Kept<HashSet<String>>,
     /// 接続ごとの、最後に読めたモデルの一覧（起動コマンドのある接続のサーバーが止まっている間に使う。別のサーバーに変えたら
     /// 捨てる）。
     pub models_known: HashMap<String, Vec<String>>,
@@ -692,11 +693,11 @@ impl Core {
             outside_temp_dirs: crate::outside_reads::temp_dirs(),
             tx,
             rx,
-            cli_status: HashMap::new(),
+            cli_status: Kept::default(),
             claude_version: Default::default(),
-            models_by_connection: HashMap::new(),
-            models_pending: HashSet::new(),
-            servers_asleep: HashSet::new(),
+            models_by_connection: Kept::default(),
+            models_pending: Kept::default(),
+            servers_asleep: Kept::default(),
             models_known: HashMap::new(),
             updater: None,
             update_relaunch: false,

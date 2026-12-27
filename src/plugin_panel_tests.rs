@@ -1,6 +1,7 @@
 use super::*;
 use crate::core::{
     CLAUDE_JSON, FolderCheck, MAX_CONCURRENT_LISTS, ProblemKey, find_offer, outcome_text,
+    plugin_sections,
 };
 use crate::plugin_cli::{self, Action, Failure, LspOffer, RecommendationOff};
 use serde_json::json;

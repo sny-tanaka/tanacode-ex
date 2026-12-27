@@ -5,21 +5,20 @@
 //! - キー・URL・設定フォルダ・CLI のエラー出力は送りません（接続は名前と ID だけ）。キーの入力とログイン・リモート操作・アプリの更新は、Mac の
 //!   設定だけにあります。
 
-use crate::core::SettingsEffect;
 use crate::{
     ProviderKind,
     archive_retention::Retention,
     compact, context_window,
     core::{
-        CliError, Core, Effect, ProblemLevel, SectionPlace, Shown, plugin_sections,
-        short_folder_name,
+        CliError, Core, Effect, ProblemLevel, SectionPlace, SettingChange, SettingsEffect, Shown,
+        plugin_sections, short_folder_name,
     },
     permission,
     plugin_cli::Failure,
     provider,
     remote_app::{SettingsDeed, SettingsRequest},
     settings,
-    tool_groups::{self, ToolGroup},
+    tool_groups::ToolGroup,
 };
 use serde_json::{Value, json};
 
@@ -366,28 +365,23 @@ impl Core {
                 let _ = self.set_language(language.to_owned());
             }
             "notifications" => {
-                self.settings.notifications = on?;
-                let _ = self.save_settings();
+                let _ = self.change_setting(SettingChange::Notifications(on?), shown);
             }
             "usage_resume" => self.set_usage_resume(on?),
             "auto_translate" => {
                 let on = on.filter(|_| self.translations.lock().available())?;
-                self.settings.auto_translate = on;
-                self.translations.lock().set_auto(on);
-                let _ = self.save_settings();
+                let _ = self.change_setting(SettingChange::AutoTranslate(on), shown);
             }
             "auto_compact" => {
                 let percent = value.as_str()?.parse().ok()?;
                 compact::AUTO_PERCENTS.contains(&percent).then_some(())?;
-                self.settings.auto_compact = percent;
-                let _ = self.save_settings();
+                let _ = self.change_setting(SettingChange::AutoCompact(percent), shown);
             }
             "live_idle" => {
                 let minutes = value.as_str()?.parse().ok()?;
                 let known = &crate::provider::LIVE_IDLE_CHOICES;
                 known.contains(&minutes).then_some(())?;
-                self.settings.live_idle_minutes = minutes;
-                let _ = self.save_settings();
+                let _ = self.change_setting(SettingChange::LiveIdleMinutes(minutes), shown);
             }
             "context_window" => {
                 let window = match value {
@@ -397,10 +391,9 @@ impl Core {
                 if window.is_some_and(|window| !(1_000..=1_000_000_000).contains(&window)) {
                     return Some(refused(self.l.t("phone_context_window_range")));
                 }
-                self.settings.context_window = window;
+                let _ = self.change_setting(SettingChange::ContextWindow(window), shown);
                 self.effects
                     .push(Effect::Settings(SettingsEffect::ContextWindowChanged));
-                let _ = self.save_settings();
             }
             "archive_retention" => {
                 let retention = Retention::from_id(value.as_str()?)?;
@@ -413,9 +406,8 @@ impl Core {
                         let group = ToolGroup::ALL
                             .into_iter()
                             .find(|group| group.id() == name)?;
-                        if tool_groups::set(&mut self.settings.tool_groups_off, group, on?) {
-                            let _ = self.save_settings();
-                        }
+                        let change = SettingChange::ToolGroup { group, on: on? };
+                        let _ = self.change_setting(change, shown);
                     }
                     "always_allow" => {
                         let (tool, _, _) = permission::BUILTIN_TOOLS

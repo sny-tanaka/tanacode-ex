@@ -26,8 +26,9 @@ use crate::core::{
     template_avatar,
 };
 use crate::core::{
-    ChannelsCommand, ChannelsEffect, InputCommand, InputEffect, ListsCommand, ListsEffect,
-    ReadBottom, SettingsCommand, SettingsEffect, TalkEffect,
+    ChannelsCommand, ChannelsEffect, ConnectionDraft, InputCommand, InputEffect, ListsCommand,
+    ListsEffect, ReadBottom, SaveRefusal, Secret, SettingChange, SettingsCommand, SettingsEffect,
+    TalkEffect,
 };
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
@@ -38,6 +39,7 @@ use crate::jump_latest::JumpToLatest;
 use crate::l10n::L10n;
 use crate::last_place::LastPlace;
 use crate::review::ReviewComment;
+use crate::saves::{SaveForm, Saves};
 use crate::scheduled::By;
 use crate::virtual_rows::{self, VirtualRows};
 use crate::{
@@ -75,7 +77,7 @@ use crate::{
     theme,
     toast::{ToastEvent, ToastLabels, Toasts},
     tokens,
-    tool_groups::{self, ToolGroup},
+    tool_groups::ToolGroup,
     tools::{self, ToolKind, truncate_chars},
     widgets::{
         self, ChoiceKind, FieldKind, GridKind, Mark, ModelList, ModelPicker, PickerTexts, Segment,
@@ -747,6 +749,40 @@ struct ConnectionForm {
     error: Option<String>,
 }
 
+impl ConnectionForm {
+    /// 保存した接続を変更する欄。キーは出さない。
+    fn of(profile: &ConnectionProfile) -> Self {
+        Self {
+            editing: Some(profile.id.clone()),
+            name: profile.name.clone(),
+            kind: profile.kind,
+            base_url: profile.base_url.clone(),
+            key: String::new(),
+            claude_dir: profile.claude_dir.clone(),
+            color: profile.color,
+            remote_control: profile.remote_control,
+            cli_mcp: profile.cli_mcp,
+            server: profile.server.clone(),
+            error: None,
+        }
+    }
+
+    fn draft(&self) -> ConnectionDraft {
+        ConnectionDraft {
+            editing: self.editing.clone(),
+            name: self.name.clone(),
+            kind: self.kind,
+            base_url: self.base_url.clone(),
+            key: Secret(self.key.clone()),
+            claude_dir: self.claude_dir.clone(),
+            color: self.color,
+            remote_control: self.remote_control,
+            cli_mcp: self.cli_mcp,
+            server: self.server.clone(),
+        }
+    }
+}
+
 /// メモのタブで見ているもの。メモが書き換わるまで読み直しません。
 #[derive(Default)]
 struct MemoView {
@@ -1166,6 +1202,8 @@ pub(crate) struct TanacodeApp {
     remote_server: Option<crate::remote_server::RemoteServer>,
     /// 遠隔操作の設定の欄（保存するまでの入力）と、確認の数字の入力。
     remote_form: RemoteForm,
+    /// 結果を待っている、ダイアログの入力の保存。
+    saves: Saves,
     /// スマホの Markdown のプレビューに出す図。
     phone_diagrams: crate::diagram::Diagrams,
     /// 続けてのクリックを受け止める場所と、いつまでか（画面の時刻。`shield_click`）。
@@ -1745,6 +1783,7 @@ impl TanacodeApp {
             remote_auth,
             remote_server: None,
             remote_form: RemoteForm::default(),
+            saves: Saves::default(),
             phone_diagrams: crate::diagram::Diagrams::default(),
             click_shield: None,
             shield_focus: None,
@@ -2013,7 +2052,9 @@ impl TanacodeApp {
         ctx: &egui::Context,
         now: f64,
     ) -> Vec<crate::claude_settings::SettingsFile> {
-        let Some((profile, _)) = self.core.agent_connection(self.current()) else {
+        let public = self.snapshot();
+        let agent = self.current_agent().and_then(|key| public.agent(key));
+        let Some((profile, _)) = agent.and_then(|agent| public.agent_connection(agent)) else {
             return Vec::new();
         };
         // エクスプローラーの末尾に並べるので、エクスプローラーと同じフォルダを見る。
@@ -2023,12 +2064,10 @@ impl TanacodeApp {
         if profile.kind != ProviderKind::Claude {
             return Vec::new();
         }
-        let user = self
-            .core
-            .claude_settings_roots
-            .user_dir(&profile.claude_dir);
-        let managed = self.core.claude_settings_roots.managed.clone();
-        let handle = self.core.rt.handle().clone();
+        let roots = &public.dialogs.claude_settings_roots;
+        let user = roots.user_dir(&profile.claude_dir);
+        let managed = roots.managed.clone();
+        let handle = public.runtime.clone();
         let ctx = ctx.clone();
         self.claude_settings
             .files((workspace, user), now, move |(workspace, user)| {
@@ -2049,7 +2088,17 @@ impl TanacodeApp {
 
     /// 人が一覧の読み直しを押したとき。起動コマンドのある接続のサーバーが止まっていれば、起動して読みます。
     fn reload_models_for(&mut self, id: &str) {
-        self.core.load_models(id, true);
+        self.request(Command::Settings(SettingsCommand::LoadModels {
+            connection: id.to_owned(),
+            start_server: true,
+        }));
+    }
+
+    /// 接続のモデルの一覧を、まだ読んでいなければ読みます。
+    fn ensure_models(&mut self, id: &str) {
+        self.request(Command::Settings(SettingsCommand::EnsureModels {
+            connection: id.to_owned(),
+        }));
     }
 
     fn select_workspace(&mut self) {
@@ -2153,9 +2202,7 @@ impl TanacodeApp {
 
     fn save_claude_path(&mut self) {
         self.claude_path = self.claude_path.trim().to_owned();
-        self.core.settings.claude_path = self.claude_path.clone();
-        self.persist();
-        self.core.refresh_models();
+        self.change_setting(SettingChange::ClaudePath(self.claude_path.clone()));
     }
 
     /// メンバーのアイコンを描きます。
@@ -2292,6 +2339,11 @@ impl TanacodeApp {
                 "公開する前に読みました（コアを直接変えたら update_public を呼ぶ）"
             );
         }
+    }
+
+    /// 設定の 1 つの項目を変えるよう頼みます。
+    fn change_setting(&mut self, change: SettingChange) {
+        self.request(Command::Settings(SettingsCommand::Change(change)));
     }
 
     /// 画面の今の様子（作業を始めるときに渡す）。
@@ -2457,27 +2509,32 @@ impl TanacodeApp {
     }
 
     fn set_avatar(&mut self, member: &Member, avatar: Option<Avatar>) {
-        self.on_core(|core| core.set_avatar(member, avatar));
+        self.request(Command::Settings(SettingsCommand::SetAvatar {
+            member: member.clone(),
+            avatar,
+        }));
     }
 
     fn rename_user(&mut self, name: &str) -> bool {
-        self.on_core(|core| core.rename_user(name))
+        match self.snapshot().check_user_name(name) {
+            Ok(name) => {
+                self.request(Command::Settings(SettingsCommand::RenameUser { name }));
+                true
+            }
+            Err(problem) => {
+                self.notify_error(problem);
+                false
+            }
+        }
     }
 
     fn set_browser_hosts(&mut self, hosts: &[String]) -> Result<(), Vec<String>> {
         self.on_core(|core| core.set_browser_hosts(hosts))
     }
 
+    #[cfg(test)]
     fn set_usage_resume(&mut self, on: bool) {
         self.on_core(|core| core.set_usage_resume(on));
-    }
-
-    fn set_archive_retention(
-        &mut self,
-        chosen: Option<crate::archive_retention::Retention>,
-        now: f64,
-    ) {
-        self.on_core(|core| core.set_archive_retention(chosen, now));
     }
 
     // 依頼を始める処理（`Core` の同じ名前の関数）。失敗はその場で知らせる。
@@ -2512,10 +2569,6 @@ impl TanacodeApp {
 
     fn cancel_agent(&mut self, index: usize) {
         self.on_core(|core| core.cancel_agent(index));
-    }
-
-    fn set_always_allow(&mut self, tool: &str, on: bool) {
-        self.on_core(|core| core.set_always_allow(tool, on));
     }
 
     fn set_mcp_tool_offered(&mut self, tool: &str, offered: bool) {
@@ -2795,26 +2848,13 @@ impl TanacodeApp {
 
     /// エージェントが接続を追加した。ユーザーがキーを入れるかログインできるよう、設定の画面でその接続を開いておきます。
     fn show_added_connection(&mut self, id: &str) {
+        let public = self.snapshot();
         self.open_settings(SettingsPage::Connections);
-        let Some(profile) = self.core.connection_profile(id).cloned() else {
-            return;
-        };
-        let kind = profile.kind;
-        if kind.accepts_key() {
+        if let Some(profile) = public.connection_profile(id)
+            && profile.kind.accepts_key()
+        {
             self.picker.opened(picker::Form::Connection);
-            self.connection_form = Some(ConnectionForm {
-                editing: Some(profile.id.clone()),
-                name: profile.name.clone(),
-                kind,
-                base_url: profile.base_url.clone(),
-                key: String::new(),
-                claude_dir: profile.claude_dir.clone(),
-                color: profile.color,
-                remote_control: profile.remote_control,
-                cli_mcp: profile.cli_mcp,
-                server: profile.server.clone(),
-                error: None,
-            });
+            self.connection_form = Some(ConnectionForm::of(profile));
         }
     }
 
@@ -3036,7 +3076,7 @@ impl TanacodeApp {
 
     /// 画像をデータ領域に取り込みます。取り込めなければ、理由を知らせて `None` を返します。
     fn import_avatar_image(&mut self, source: &Path) -> Option<Avatar> {
-        let Some(dir) = self.core.avatars_dir.clone() else {
+        let Some(dir) = self.snapshot().avatars_dir.clone() else {
             self.notify_error(self.public.l.t("avatar_failed"));
             return None;
         };
@@ -14338,18 +14378,7 @@ impl TanacodeApp {
     fn open_settings(&mut self, page: SettingsPage) {
         if self.settings_page.is_none() {
             // 開いたときに、登録した接続がつながるかを確かめ直す。
-            let ids: Vec<String> = self
-                .core
-                .settings
-                .connections
-                .iter()
-                .map(|profile| profile.id.clone())
-                .collect();
-            for id in ids {
-                if !self.core.models_pending.contains(&id) {
-                    self.core.refresh_models_for(&id);
-                }
-            }
+            self.request(Command::Settings(SettingsCommand::CheckConnections));
         }
         self.settings_page = Some(page);
     }
@@ -14504,11 +14533,11 @@ impl TanacodeApp {
 
     /// 接続を消す確認（戻せない操作）。設定の窓の上に重ねて出します。
     fn remove_connection_confirm(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         let Some(id) = self.removing_connection.clone() else {
             return;
         };
-        let Some(name) = self
-            .core
+        let Some(name) = public
             .connection_profile(&id)
             .map(|profile| profile.name.clone())
         else {
@@ -14546,11 +14575,11 @@ impl TanacodeApp {
 
     /// 接続のキーをキーチェーンから消す確認（戻せない操作）。設定の窓の上に重ねて出します。
     fn remove_key_confirm(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         let Some(id) = self.removing_key.clone() else {
             return;
         };
-        let Some(name) = self
-            .core
+        let Some(name) = public
             .connection_profile(&id)
             .map(|profile| profile.name.clone())
         else {
@@ -14582,11 +14611,9 @@ impl TanacodeApp {
             self.removing_key = None;
         }
         if choice == Some(ConfirmChoice::Confirm) {
-            match provider::remove_key(&id) {
-                Ok(()) => self.notify_ok(self.public.l.t("key_removed")),
-                Err(error) => self.notify_failure("save_failed", error),
-            }
-            self.core.refresh_models_for(&id);
+            self.request(Command::Settings(SettingsCommand::RemoveKey {
+                connection: id,
+            }));
         }
     }
 
@@ -14637,33 +14664,33 @@ impl TanacodeApp {
 
     /// 設定の「接続」: 登録した接続の一覧（足す・直す・消す）と、既定の接続とモデル。
     fn connections_page(&mut self, ui: &mut Ui, width: f32) {
+        let public = self.snapshot();
         let note = |ui: &mut Ui, text: String| widgets::form_help(ui, &text);
         ui.add_space(tokens::SP_4);
         section_title(ui, self.public.l.t("settings_connections"));
         note(ui, self.public.l.t("connections_help"));
         ui.add_space(tokens::SP_4);
-        let default_id = self
-            .core
+        let default_id = public
             .default_connection()
             .map(|profile| profile.id.clone());
         let mut edit = None;
         let mut remove = None;
         let mut login = None;
-        if self.core.settings.connections.is_empty() {
+        if public.settings.connections.is_empty() {
             status_ui::EmptyState::new(Icon::Plug, &self.public.l.t("connections_empty_title"))
                 .body(&self.public.l.t("connections_empty"))
                 .show(ui);
         }
-        for profile in &self.core.settings.connections {
-            let state = if self.core.models_pending.contains(&profile.id) {
+        for profile in &public.settings.connections {
+            let state = if public.dialogs.models_pending.contains(&profile.id) {
                 (self.public.l.t("checking"), theme::TEXT_SECONDARY)
             } else {
-                match self.core.models_by_connection.get(&profile.id) {
+                match public.dialogs.models.get(&profile.id) {
                     Some(Ok(models)) => (
                         self.public.l.tn("connection_models", models.len()),
                         theme::TEXT_SECONDARY,
                     ),
-                    Some(Err(note)) if self.core.servers_asleep.contains(&profile.id) => {
+                    Some(Err(note)) if public.dialogs.servers_asleep.contains(&profile.id) => {
                         (note.clone(), theme::TEXT_SECONDARY)
                     }
                     Some(Err(error)) => (error.clone(), theme::DANGER),
@@ -14733,7 +14760,7 @@ impl TanacodeApp {
                                     RichText::new(detail).small().color(theme::TEXT_SECONDARY),
                                 );
                                 if profile.kind.uses_cli()
-                                    && let Some(status) = self.core.cli_status.get(&profile.id)
+                                    && let Some(status) = public.dialogs.cli_status.get(&profile.id)
                                     && status.path.is_some()
                                 {
                                     let (key, color) = cli_login_text(profile.kind, status);
@@ -14766,19 +14793,7 @@ impl TanacodeApp {
         }
         if let Some(profile) = edit {
             self.picker.opened(picker::Form::Connection);
-            self.connection_form = Some(ConnectionForm {
-                editing: Some(profile.id.clone()),
-                name: profile.name.clone(),
-                kind: profile.kind,
-                base_url: profile.base_url.clone(),
-                key: String::new(),
-                claude_dir: profile.claude_dir.clone(),
-                color: profile.color,
-                remote_control: profile.remote_control,
-                cli_mcp: profile.cli_mcp,
-                server: profile.server.clone(),
-                error: None,
-            });
+            self.connection_form = Some(ConnectionForm::of(&profile));
         }
         if remove.is_some() {
             self.removing_connection = remove;
@@ -14798,9 +14813,7 @@ impl TanacodeApp {
                     base_url: String::new(),
                     key: String::new(),
                     claude_dir: String::new(),
-                    color: crate::settings::ProfileColor::next_free(
-                        &self.core.settings.connections,
-                    ),
+                    color: crate::settings::ProfileColor::next_free(&public.settings.connections),
                     remote_control: false,
                     cli_mcp: false,
                     server: Default::default(),
@@ -14811,8 +14824,7 @@ impl TanacodeApp {
             self.connection_form_view(ui, width);
         }
         for kind in [ProviderKind::Claude, ProviderKind::Codex] {
-            if self
-                .core
+            if public
                 .settings
                 .connections
                 .iter()
@@ -14821,18 +14833,18 @@ impl TanacodeApp {
                 self.cli_section(ui, width, kind);
             }
         }
-        if self.core.settings.connections.is_empty() {
+        if public.settings.connections.is_empty() {
             return;
         }
         // 新しいエージェントと、接続を選んでいないエージェントが使う接続 → モデル → エフォート。
         widgets::form_label(ui, &self.public.l.t("default_connection_model"), None);
-        let kind = self.core.default_connection().map(|profile| profile.kind);
+        let kind = public.default_connection().map(|profile| profile.kind);
         let mut connection = default_id.clone();
-        let mut model = (!self.core.model.is_empty()).then(|| self.core.model.clone());
-        let mut effort = kind.and_then(|kind| self.core.default_effort(kind));
-        let connections = self.connection_items();
-        let models = self.model_list(default_id.as_deref());
-        let efforts = self.effort_items(kind, self.public.l.t("effort_default"));
+        let mut model = (!public.model.is_empty()).then(|| public.model.clone());
+        let mut effort = kind.and_then(|kind| public.default_effort(kind));
+        let connections = self.connection_items(&public);
+        let models = self.model_list(&public, default_id.as_deref());
+        let efforts = self.effort_items(&public, kind, self.public.l.t("effort_default"));
         let texts = PickerStrings::new(&self.public.l);
         let output = ModelPicker::new(
             "default_model_picker",
@@ -14843,19 +14855,16 @@ impl TanacodeApp {
         )
         .show(ui, &mut connection, &mut model, &mut effort);
         if output.connection_changed {
-            self.core.settings.provider = connection;
-            self.core.settings.effort = None;
-            self.core.model.clear();
-            self.persist();
-            self.core.refresh_models();
+            if let Some(id) = connection {
+                self.change_setting(SettingChange::DefaultConnection(id));
+            }
         } else {
             if output.model_changed {
-                self.core.model = model.unwrap_or_default();
-                self.persist();
+                let model = model.unwrap_or_default();
+                self.change_setting(SettingChange::DefaultModel(model));
             }
             if output.effort_changed {
-                self.core.settings.effort = effort;
-                self.persist();
+                self.change_setting(SettingChange::DefaultEffort(effort));
             }
             if output.refresh
                 && let Some(id) = &default_id
@@ -14870,8 +14879,8 @@ impl TanacodeApp {
     }
 
     /// ModelPicker の接続の列（種類のアイコン＋名前。Claude の接続が 2 つ以上なら、名前の右に色の点）。
-    fn connection_items(&self) -> Vec<SelectItem<'static, Option<String>>> {
-        self.core
+    fn connection_items(&self, public: &Public) -> Vec<SelectItem<'static, Option<String>>> {
+        public
             .settings
             .connections
             .iter()
@@ -14888,7 +14897,7 @@ impl TanacodeApp {
 
     /// 接続 `profile` の色の点と、読み上げに使う色の名前（出さないときは `None`。`settings::profile_dot`）。
     fn profile_dot(&self, profile: &ConnectionProfile) -> Option<(Color32, String)> {
-        crate::settings::profile_dot(profile, &self.core.settings.connections)
+        crate::settings::profile_dot(profile, &self.snapshot().settings.connections)
             .map(|color| (tokens::profile_color(color), self.profile_color_name(color)))
     }
 
@@ -14901,12 +14910,12 @@ impl TanacodeApp {
     }
 
     /// ModelPicker のモデルの列（`connection` の接続のモデルの一覧）。
-    fn model_list(&self, connection: Option<&str>) -> ModelList<'static> {
-        let Some(profile) = connection.and_then(|id| self.core.connection_profile(id)) else {
+    fn model_list(&self, public: &Public, connection: Option<&str>) -> ModelList<'static> {
+        let Some(profile) = connection.and_then(|id| public.connection_profile(id)) else {
             return ModelList::Ready(Vec::new());
         };
         let icon = kind_icon(profile.kind);
-        match self.core.models_by_connection.get(&profile.id) {
+        match public.dialogs.models.get(&profile.id) {
             Some(Ok(list)) => ModelList::Ready(
                 list.iter()
                     .map(|name| SelectItem::new(Some(name.clone()), Mark::Icon(icon), name.clone()))
@@ -14921,6 +14930,7 @@ impl TanacodeApp {
     /// そのあとに `kind` の接続で選べる値を、段の棒の満ちた本数と一緒に並べます。
     fn effort_items(
         &self,
+        public: &Public,
         kind: Option<ProviderKind>,
         first: String,
     ) -> Vec<SelectItem<'static, Option<String>>> {
@@ -14934,7 +14944,7 @@ impl TanacodeApp {
                 SelectItem::new(
                     Some((*effort).to_owned()),
                     Mark::Effort(widgets::effort_level(index, efforts.len())),
-                    self.core.effort_label(effort),
+                    public.effort_label(effort),
                 )
                 .short(*effort)
             }));
@@ -14949,6 +14959,7 @@ impl TanacodeApp {
         };
         let secondary = |text: String| RichText::new(text).color(theme::TEXT_SECONDARY);
         let note = |ui: &mut Ui, text: String| widgets::form_help(ui, &text);
+        let waiting = self.saves.waits(SaveForm::Connection);
         let mut save = false;
         let mut cancel = false;
         let mut forget_key = false;
@@ -15122,11 +15133,10 @@ impl TanacodeApp {
                 }
                 match footer
                     .cancel(&cancel_label)
-                    .confirm(DialogButton::new(
-                        Icon::Check,
-                        &save_label,
-                        ButtonTone::Primary,
-                    ))
+                    .confirm(
+                        DialogButton::new(Icon::Check, &save_label, ButtonTone::Primary)
+                            .enabled(!waiting),
+                    )
                     .show(ui)
                 {
                     Some(DialogChoice::Confirm) => save = true,
@@ -15141,11 +15151,13 @@ impl TanacodeApp {
         if cancel {
             return;
         }
-        if save {
-            match self.save_connection(&form) {
-                Ok(()) => return,
-                Err(error) => form.error = Some(error),
-            }
+        if save && !self.saves.waits(SaveForm::Connection) {
+            form.error = None;
+            let ticket = self.saves.begin(SaveForm::Connection);
+            self.request(Command::Settings(SettingsCommand::SaveConnection {
+                ticket,
+                draft: Box::new(form.draft()),
+            }));
         }
         self.connection_form = Some(form);
     }
@@ -15155,14 +15167,15 @@ impl TanacodeApp {
     /// 設定の窓は閉じ、ターミナルを見せます。
     /// エージェントがまだ 0 件（初回の案内）ならターミナルを出す場所が無いので、コマンドをコピーして実行を案内します。
     fn login_cli(&mut self, ctx: &egui::Context, id: &str) {
-        let Some(profile) = self.core.connection_profile(id).cloned() else {
+        let public = self.snapshot();
+        let Some(profile) = public.connection_profile(id).cloned() else {
             return;
         };
         let dir = provider::claude_dir(&profile.claude_dir).ok().flatten();
         let Some(command) = provider::login_command(profile.kind, dir.as_deref()) else {
             return;
         };
-        if self.core.agents.is_empty() {
+        if public.agents.is_empty() {
             ctx.copy_text(command.clone());
             let text = self
                 .public
@@ -15182,111 +15195,32 @@ impl TanacodeApp {
         self.notify_ok(text);
     }
 
-    /// 入力欄の接続を保存します（キーはキーチェーンへ）。新しい接続で、既定がまだ無ければ既定にします。
+    /// 接続の入力を保存し、結果をその場で返します。
+    #[cfg(test)]
     fn save_connection(&mut self, form: &ConnectionForm) -> Result<(), String> {
-        let base_url = if form.kind == ProviderKind::Compatible {
-            match provider::normalize_base_url(&form.base_url) {
-                Some(url) => url,
-                None => return Err(self.public.l.t("endpoint_invalid")),
-            }
-        } else {
-            String::new()
-        };
-        let claude_dir = if form.kind == ProviderKind::Claude {
-            match provider::claude_dir(&form.claude_dir) {
-                Ok(dir) => dir
-                    .map(|dir| dir.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                Err(()) => return Err(self.public.l.t("claude_dir_invalid")),
-            }
-        } else {
-            String::new()
-        };
-        let name = match form.name.trim() {
-            "" => form.kind.label().to_owned(),
-            name => name.to_owned(),
-        };
-        let id = form
-            .editing
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let key = form.key.trim();
-        if form.kind.accepts_key() && !key.is_empty() {
-            provider::save_key(&id, key)
-                .map_err(|error| format!("{}: {error}", self.public.l.t("save_failed")))?;
-        }
-        let profile = ConnectionProfile {
-            id: id.clone(),
-            name,
-            kind: form.kind,
-            base_url,
-            claude_dir,
-            color: form.color,
-            // Remote Control は Claude Code の接続だけ（種類を替えたときに残さない）。
-            remote_control: form.kind == ProviderKind::Claude && form.remote_control,
-            // CLI の側の MCP サーバーは、CLI で動く接続だけ（同じく、種類を替えたときに残さない）。
-            cli_mcp: form.kind.uses_cli() && form.cli_mcp,
-            // 起動コマンドは OpenAI 互換 API の接続だけ（種類を替えたときに残さない）。
-            server: if form.kind == ProviderKind::Compatible {
-                crate::settings::ServerSettings {
-                    command: form.server.command.trim().to_owned(),
-                    idle_minutes: form.server.idle_minutes,
-                }
-            } else {
-                Default::default()
-            },
-        };
-        self.core.put_connection(profile);
-        if self.core.default_connection().is_none() || self.core.settings.provider.is_none() {
-            self.core.settings.provider = Some(id.clone());
-        }
-        self.save_settings();
-        self.core.refresh_models_for(&id);
-        self.apply_remote_control(&id);
-        Ok(())
-    }
-
-    /// 接続の Remote Control の入れ切りを、その接続で動くエージェントの置き場へすぐ写します（立ち上げたままの CLI が
-    /// あれば、閉じずに つなぐ・外す）。
-    fn apply_remote_control(&self, id: &str) {
-        for index in 0..self.core.agents.len() {
-            if let Some((profile, _)) = self.core.agent_connection(index)
-                && profile.id == id
-            {
-                self.core.agents[index]
-                    .live
-                    .set_remote_control(profile.remote_control);
-            }
-        }
+        let draft = form.draft();
+        let result = self.on_core(|core| core.save_connection(&draft));
+        result.map_err(|refusal| refusal.reason)
     }
 
     /// 接続を消します（キーチェーンのキーも消す）。その接続を選んでいたエージェントは既定に戻ります。
     fn remove_connection(&mut self, id: &str) {
-        let _ = self.try_remove_connection(id);
-    }
-
-    fn try_remove_connection(&mut self, id: &str) -> Result<(), String> {
-        let shown = self.shown_now();
-        let written = self.core.drop_connection(id, &shown);
-        self.settle(written)
+        let id = id.to_owned();
+        self.request(Command::Settings(SettingsCommand::RemoveConnection { id }));
     }
 
     /// Homebrew で入れたときだけ: 終了するときに新しいバージョンを入れるか。
     fn update_section(&mut self, ui: &mut Ui) {
-        use crate::app_update::Status;
-        let managed = self.core.updater.as_ref().is_some_and(|updater| {
-            !matches!(updater.status(), Status::Detecting | Status::Unmanaged)
-        });
-        if !managed {
+        let public = self.snapshot();
+        if !public.dialogs.updatable {
             return;
         }
         ui.add_space(tokens::SP_8);
         section_title(ui, self.public.l.t("update"));
-        let mut on = self.core.settings.update_on_quit;
+        let mut on = public.settings.update_on_quit;
         check(ui, &mut on, self.public.l.t("update_on_quit"));
-        if on != self.core.settings.update_on_quit {
-            self.core.settings.update_on_quit = on;
-            self.save_settings();
+        if on != public.settings.update_on_quit {
+            self.change_setting(SettingChange::UpdateOnQuit(on));
         }
     }
 
@@ -15308,32 +15242,31 @@ impl TanacodeApp {
 
     /// 遠隔操作の待ち受けを、設定に合わせて始め直します（使わない・URL が正しくないときは止めます）。
     fn apply_remote(&mut self) {
+        let public = self.snapshot();
         self.remote_server = None;
-        // 遠隔操作をオフにしている間は、スマホへは何も送らない（tanacode と同じ。口を捨てると送る係も止まる）
-        self.core.push_sender = None;
-        if !self.core.settings.remote_enabled {
-            return;
-        }
-        let Some(rp) = crate::remote_auth::RelyingParty::from_url(&self.core.settings.remote_url)
-        else {
-            return;
-        };
-        let l = &self.public.l;
-        let server = crate::remote_server::start(
-            self.core.rt.handle(),
-            self.remote_auth.clone(),
-            rp,
-            self.core.settings.remote_port,
-            self.core.remote_app.link(),
-            |key| l.t(key),
-            Some(self.ctx.clone()),
-        );
-        self.remote_server = Some(server);
-        self.core.push_sender = Some(crate::remote_push::spawn_sender(
-            self.core.rt.handle(),
-            self.remote_auth.clone(),
-            self.core.remote_app.link().viewing,
-        ));
+        let server = public
+            .settings
+            .remote_enabled
+            .then(|| crate::remote_auth::RelyingParty::from_url(&public.settings.remote_url))
+            .flatten();
+        let sender = server.map(|rp| {
+            self.remote_server = Some(crate::remote_server::start(
+                &public.runtime,
+                self.remote_auth.clone(),
+                rp,
+                public.settings.remote_port,
+                crate::remote_app::Link::clone(&public.dialogs.remote_link),
+                |key| public.l.t(key),
+                Some(self.ctx.clone()),
+            ));
+            crate::remote_push::spawn_sender(
+                &public.runtime,
+                self.remote_auth.clone(),
+                public.dialogs.remote_link.viewing.clone(),
+            )
+        });
+        // 遠隔操作をオフにしている間は、スマホへは何も送らない（tanacode と同じ。送り口を捨てると送る係も止まる）。
+        self.request(Command::Settings(SettingsCommand::SetPushSender(sender)));
     }
 
     /// 遠隔操作でスマホの側から起きたこと（ログイン・続けての失敗・登録のコードの盗み見）を、OS の通知で知らせます。
@@ -15432,6 +15365,7 @@ impl TanacodeApp {
 
     /// 遠隔操作の設定: 使うか、公開する URL とポート、端末の登録と一覧、記録。
     fn remote_section(&mut self, ui: &mut Ui, width: f32) {
+        let public = self.snapshot();
         ui.add_space(tokens::SP_16);
         section_title(ui, self.public.l.t("remote_title"));
         ui.prose(
@@ -15444,12 +15378,10 @@ impl TanacodeApp {
                 .small()
                 .color(theme::DANGER),
         );
-        let mut enabled = self.core.settings.remote_enabled;
+        let mut enabled = public.settings.remote_enabled;
         check(ui, &mut enabled, self.public.l.t("remote_enabled"));
-        if enabled != self.core.settings.remote_enabled {
-            self.core.settings.remote_enabled = enabled;
-            self.save_settings();
-            self.apply_remote();
+        if enabled != public.settings.remote_enabled {
+            self.change_setting(SettingChange::RemoteEnabled(enabled));
         }
         ui.add_space(tokens::SP_4);
         field_label(ui, self.public.l.t("remote_public_url"));
@@ -15477,7 +15409,7 @@ impl TanacodeApp {
         if let Some(error) = &self.remote_form.error {
             ui.prose(RichText::new(error).color(theme::DANGER));
         }
-        let status = match (&self.remote_server, self.core.settings.remote_enabled) {
+        let status = match (&self.remote_server, public.settings.remote_enabled) {
             (_, false) => self.public.l.t("remote_status_off"),
             (None, true) => self.public.l.t("remote_status_no_url"),
             (Some(server), true) => match server.status() {
@@ -15523,10 +15455,7 @@ impl TanacodeApp {
         };
         self.remote_form.error = None;
         self.remote_form.url = url.clone();
-        self.core.settings.remote_url = url;
-        self.core.settings.remote_port = port;
-        self.save_settings();
-        self.apply_remote();
+        self.change_setting(SettingChange::RemoteAddress { url, port });
     }
 
     /// 端末の追加: 登録のコードと、スマホで開く URL（QR コードと文字）。承認を待つ頼みに、スマホに出た数字を打って承認する。
@@ -15576,7 +15505,11 @@ impl TanacodeApp {
         // 秒を数えるため、受付の間は 1 秒ごとに描き直す
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs(1));
-        let link = format!("{}/#pair={}", self.core.settings.remote_url, view.code);
+        let link = format!(
+            "{}/#pair={}",
+            self.snapshot().settings.remote_url,
+            view.code
+        );
         self.remote_qr(ui, &link);
         ui.add(Prose::new(RichText::new(&link).monospace().small()).selectable(true));
         ui.prose(
@@ -16245,7 +16178,7 @@ impl TanacodeApp {
             self.start_mcp_login(hub.clone(), name);
         }
         if let Some((tool, on)) = allow {
-            self.set_always_allow(&tool, on);
+            self.change_setting(SettingChange::AlwaysAllow { tool, on });
         }
         if let Some((tool, offered)) = offer {
             self.set_mcp_tool_offered(&tool, offered);
@@ -16426,7 +16359,7 @@ impl TanacodeApp {
             (&chosen, avatar::Shape::Square),
             fallback,
             &self.avatar_textures,
-            self.core.avatars_dir.as_deref(),
+            self.snapshot().avatars_dir.as_deref(),
         );
     }
 
@@ -16499,6 +16432,7 @@ impl TanacodeApp {
         deletable: bool,
         agent: Option<usize>,
     ) -> (StoredTemplate, bool, bool) {
+        let public = self.snapshot();
         let mut edited = template.clone();
         let mut delete = false;
         let mut name_ok = true;
@@ -16566,7 +16500,7 @@ impl TanacodeApp {
             .as_ref()
             .map_or(Icon::Plug, |profile| kind_icon(profile.kind));
         let mut connections = vec![SelectItem::new(None, Mark::Icon(follow_icon), follow)];
-        connections.extend(self.connection_items());
+        connections.extend(self.connection_items(&public));
         // 既定の接続のままなら、モデルも設定の既定（選べない）。
         let models = match &connection_id {
             None => ModelList::Fixed(
@@ -16575,7 +16509,7 @@ impl TanacodeApp {
                     .t("template_default_model")
                     .replace("{model}", self.core.model.trim()),
             ),
-            Some(id) => self.model_list(Some(id)),
+            Some(id) => self.model_list(&public, Some(id)),
         };
         // エフォートは、選んだ接続（選んでいなければ既定の接続）の種類で選べる値だけ。
         let kind = connection_id
@@ -16591,7 +16525,7 @@ impl TanacodeApp {
         {
             edited.effort = None;
         }
-        let efforts = self.effort_items(kind, self.core.effort_follow_label(kind));
+        let efforts = self.effort_items(&public, kind, self.core.effort_follow_label(kind));
         let texts = PickerStrings::new(&self.public.l);
         let mut model = edited.model.clone();
         let mut effort = edited.effort.clone();
@@ -17670,11 +17604,12 @@ impl TanacodeApp {
 
     /// tanacode-ex のツールの群の入り・切り（tanacode の「MCP の設定」のサーバーごとの入り・切り）。
     fn tool_groups_section(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         ui.add_space(tokens::SP_8);
         section_title(ui, self.public.l.t("tool_groups"));
         let mut change = None;
         for group in ToolGroup::ALL {
-            let mut on = group.is_on(&self.core.settings.tool_groups_off);
+            let mut on = group.is_on(&public.settings.tool_groups_off);
             if widgets::check_with(
                 ui,
                 &mut on,
@@ -17686,10 +17621,8 @@ impl TanacodeApp {
                 change = Some((group, on));
             }
         }
-        if let Some((group, on)) = change
-            && tool_groups::set(&mut self.core.settings.tool_groups_off, group, on)
-        {
-            self.save_settings();
+        if let Some((group, on)) = change {
+            self.change_setting(SettingChange::ToolGroup { group, on });
         }
         ui.prose(
             RichText::new(self.public.l.t("tool_groups_note"))
@@ -17703,18 +17636,18 @@ impl TanacodeApp {
     /// として見せる（判定もそうする）。モデルの一覧を待つ間・読めない間は、選んだ接続を画面にだけ持ち、保存しない
     /// （空のモデルを保存すると、起こし直したあとに「そのエージェントと同じ」に変わるため。読み込みの決まりと同じ）。
     fn judge_model_section(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         ui.add_space(tokens::SP_8);
         section_title(ui, self.public.l.t("judge_model"));
-        let chosen = self
-            .core
+        let chosen = public
             .settings
             .judge_model
             .as_ref()
-            .filter(|chosen| self.core.connection_profile(&chosen.connection).is_some())
+            .filter(|chosen| public.connection_profile(&chosen.connection).is_some())
             .cloned();
         // モデルを待っている接続（消えた接続なら捨てる）。
         if let Some(id) = &self.judge_connection_pending
-            && self.core.connection_profile(id).is_none()
+            && public.connection_profile(id).is_none()
         {
             self.judge_connection_pending = None;
         }
@@ -17727,10 +17660,10 @@ impl TanacodeApp {
         };
         let same = self.public.l.t("judge_model_same");
         let mut connections = vec![SelectItem::new(None, Mark::Icon(Icon::User), same.clone())];
-        connections.extend(self.connection_items());
+        connections.extend(self.connection_items(&public));
         let models = match &connection_id {
             None => ModelList::Fixed(same),
-            Some(id) => self.model_list(Some(id)),
+            Some(id) => self.model_list(&public, Some(id)),
         };
         let texts = PickerStrings::new(&self.public.l);
         let mut effort = None;
@@ -17753,10 +17686,10 @@ impl TanacodeApp {
             self.reload_models_for(id);
         }
         if let Some(id) = &connection_id {
-            match self.core.models_by_connection.get(id) {
+            match public.dialogs.models.get(id) {
                 // 一覧が届いていて、まだ選んでいなければ先頭を選んでおく。
                 Some(Ok(list)) if model.is_none() => model = list.first().cloned(),
-                None if !self.core.models_pending.contains(id) => self.core.refresh_models_for(id),
+                None if !public.dialogs.models_pending.contains(id) => self.ensure_models(id),
                 _ => {}
             }
         }
@@ -17764,8 +17697,7 @@ impl TanacodeApp {
             JudgeChoice::Save(next) => {
                 self.judge_connection_pending = None;
                 if next != chosen {
-                    self.core.settings.judge_model = next;
-                    self.save_settings();
+                    self.change_setting(SettingChange::JudgeModel(next));
                 }
             }
             // モデルが決まるまでは保存しない（保存してある値は変えない）。
@@ -17775,20 +17707,22 @@ impl TanacodeApp {
     }
 
     fn always_allow_section(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         ui.add_space(tokens::SP_8);
         section_title(ui, self.public.l.t("always_allow"));
         let mut change = None;
         for (tool, key, group) in permission::BUILTIN_TOOLS {
-            let mut on = self.core.settings.always_allow.contains(tool);
+            let mut on = public.settings.always_allow.contains(tool);
             // 群を切っているツールは選べなくする（選んだ値は保つ。tanacode と同じ）。
-            ui.add_enabled_ui(group.is_on(&self.core.settings.tool_groups_off), |ui| {
+            ui.add_enabled_ui(group.is_on(&public.settings.tool_groups_off), |ui| {
                 if check(ui, &mut on, self.public.l.t(key)).changed() {
                     change = Some((tool, on));
                 }
             });
         }
         if let Some((tool, on)) = change {
-            self.set_always_allow(tool, on);
+            let tool = tool.to_owned();
+            self.change_setting(SettingChange::AlwaysAllow { tool, on });
         }
         ui.prose(
             RichText::new(self.public.l.t("always_allow_note"))
@@ -17926,16 +17860,13 @@ impl TanacodeApp {
 
     /// サイトごとの 1Password のアイテムを控え直し、保存して、内蔵ブラウザにもすぐ効かせます。
     fn set_credential_links(&mut self, links: Vec<crate::onepassword::CredentialLink>) {
-        self.core.settings.credential_links = crate::onepassword::clean_links(links);
-        self.core
-            .browsers
-            .set_credential_links(&self.core.settings.credential_links);
-        self.save_settings();
+        self.on_core(|core| core.set_credential_links(links).ok());
     }
 
     /// 内蔵ブラウザでエージェントに許す先（tanacode の BrowserHostsEditor）: 説明・既定の先（外せない）・
     /// 足した先（外すと取り消しのトースト）・足す欄。
     fn browser_hosts_section(&mut self, ui: &mut Ui, width: f32) {
+        let public = self.snapshot();
         ui.add_space(tokens::SP_8);
         section_title(ui, self.public.l.t("browser_hosts"));
         widgets::form_help(ui, &self.public.l.t("browser_hosts_note"));
@@ -17948,7 +17879,7 @@ impl TanacodeApp {
             });
         }
         let mut remove = None;
-        for host in &self.core.settings.browser_hosts {
+        for host in &public.settings.browser_hosts {
             ui.horizontal(|ui| {
                 ui.set_min_height(tokens::CTL_SM);
                 ui.label(RichText::new(host).monospace());
@@ -17989,24 +17920,15 @@ impl TanacodeApp {
             widgets::form_error(ui, error);
         }
         if let Some(host) = remove {
-            let hosts: Vec<String> = self
-                .core
-                .settings
-                .browser_hosts
-                .iter()
-                .filter(|kept| **kept != host)
-                .cloned()
-                .collect();
-            if self.set_browser_hosts(&hosts).is_ok() {
-                // 確認を出さず、取り消しのトーストを出す（1Password のサイトを外すときと同じ）。
-                let text = self
-                    .public
-                    .l
-                    .t("browser_host_removed")
-                    .replace("{host}", &host);
-                self.toasts
-                    .undoable(Icon::Trash, text, UndoAction::RemovedBrowserHost(host));
-            }
+            self.change_setting(SettingChange::ForbidBrowserHost(host.clone()));
+            // 確認を出さず、取り消しのトーストを出す（1Password のサイトを外すときと同じ）。
+            let text = self
+                .public
+                .l
+                .t("browser_host_removed")
+                .replace("{host}", &host);
+            self.toasts
+                .undoable(Icon::Trash, text, UndoAction::RemovedBrowserHost(host));
         } else if add
             && let Some(host) = crate::browser_hosts::normalize(&self.browser_host_input)
                 .filter(|host| crate::browser_hosts::is_default(host))
@@ -18019,10 +17941,10 @@ impl TanacodeApp {
                     .replace("{host}", &host),
             );
         } else if add {
-            let mut hosts = self.core.settings.browser_hosts.clone();
-            hosts.push(self.browser_host_input.clone());
-            match self.set_browser_hosts(&hosts) {
-                Ok(()) => {
+            let host = self.browser_host_input.clone();
+            match crate::browser_hosts::clean(std::slice::from_ref(&host)) {
+                Ok(_) => {
+                    self.change_setting(SettingChange::AllowBrowserHost(host));
                     self.browser_host_input.clear();
                     self.browser_host_error = None;
                 }
@@ -18040,10 +17962,11 @@ impl TanacodeApp {
 
     /// サイトごとの 1Password のアイテムのリンク: 控えた一覧と、外す・足す。
     fn credential_links_section(&mut self, ui: &mut Ui, width: f32) {
+        let public = self.snapshot();
         ui.add_space(tokens::SP_8);
         section_title(ui, self.public.l.t("credential_links"));
         let mut remove = None;
-        for (index, link) in self.core.settings.credential_links.iter().enumerate() {
+        for (index, link) in public.settings.credential_links.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&link.site).monospace());
                 if icon_button(
@@ -18097,12 +18020,12 @@ impl TanacodeApp {
                 .color(theme::TEXT_SECONDARY),
         );
         if let Some(index) = remove
-            && index < self.core.settings.credential_links.len()
+            && let Some(link) = public.settings.credential_links.get(index).cloned()
         {
             // 戻せるよう中身を持っておき、確認を出さず取り消しのトーストを出す。
-            let mut links = self.core.settings.credential_links.clone();
-            let link = links.remove(index);
-            self.set_credential_links(links);
+            self.change_setting(SettingChange::RemoveCredentialLink {
+                site: link.site.clone(),
+            });
             let text = self
                 .public
                 .l
@@ -18117,22 +18040,22 @@ impl TanacodeApp {
                 },
             );
         } else if add && let Some(site) = normalized {
-            let mut links = self.core.settings.credential_links.clone();
-            links.push(crate::onepassword::CredentialLink {
+            let link = crate::onepassword::CredentialLink {
                 site,
                 link: self.credential_link_input.trim().to_owned(),
-            });
+            };
             self.credential_site_input.clear();
             self.credential_link_input.clear();
-            self.set_credential_links(links);
+            self.change_setting(SettingChange::AddCredentialLink(link));
         }
     }
 
     /// 言語の設定（OS に合わせる・日本語・English）。変えるとすぐに画面の文言を切り替えます。
     fn language_section(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         ui.add_space(tokens::SP_8);
         section_title(ui, self.public.l.t("language"));
-        let mut chosen = self.core.settings.language.clone();
+        let mut chosen = public.settings.language.clone();
         let label = |id: &str, l: &L10n| match id {
             "ja" => "日本語".to_owned(),
             "en" => "English".to_owned(),
@@ -18158,11 +18081,12 @@ impl TanacodeApp {
             .width(240.0)
             .current_label(label(&chosen, &self.public.l))
             .show(ui, &mut chosen);
-        if chosen != self.core.settings.language {
-            self.set_language(chosen);
+        if chosen != public.settings.language {
+            self.change_setting(SettingChange::Language(chosen));
         }
     }
 
+    #[cfg(test)]
     fn set_language(&mut self, language: String) {
         self.on_core(|core| core.set_language(language).ok());
     }
@@ -18182,10 +18106,11 @@ impl TanacodeApp {
     /// 翻訳の設定: 画面の言語でない返事と投稿を自動で訳すか。訳せない（画面が日本語でない・macOS 15 より前・
     /// 補助プログラムが無い）ときは押せず、そのわけを添えます。
     fn translate_section(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         ui.add_space(tokens::SP_8);
         section_title(ui, self.public.l.t("translate_section"));
-        let available = self.core.translations.lock().available();
-        let mut on = self.core.settings.auto_translate;
+        let available = public.translations.lock().available();
+        let mut on = public.settings.auto_translate;
         let detail = if available {
             self.public.l.t("auto_translate_detail")
         } else {
@@ -18194,22 +18119,20 @@ impl TanacodeApp {
         ui.add_enabled_ui(available, |ui| {
             widgets::check_with(ui, &mut on, &self.public.l.t("auto_translate"), &detail);
         });
-        if on != self.core.settings.auto_translate {
-            self.core.settings.auto_translate = on;
-            self.core.translations.lock().set_auto(on);
-            self.save_settings();
+        if on != public.settings.auto_translate {
+            self.change_setting(SettingChange::AutoTranslate(on));
         }
     }
 
     /// 通知の設定: OS の通知とスマホへのプッシュを出すか。
     fn notification_section(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         ui.add_space(tokens::SP_8);
         section_title(ui, self.public.l.t("notifications"));
-        let mut on = self.core.settings.notifications;
+        let mut on = public.settings.notifications;
         check(ui, &mut on, self.public.l.t("notifications_on"));
-        if on != self.core.settings.notifications {
-            self.core.settings.notifications = on;
-            self.save_settings();
+        if on != public.settings.notifications {
+            self.change_setting(SettingChange::Notifications(on));
         }
     }
 
@@ -18217,20 +18140,23 @@ impl TanacodeApp {
     /// 今なら消える数を添え、今の設定で消えるチャンネルの名前を下に並べます。選んでから `FIRST_DELAY_SECS` のあとに消す
     /// （すぐには消さず、名前を見て戻せる間を置く）。
     fn archive_retention_section(&mut self, ui: &mut Ui, width: f32) {
+        let public = self.snapshot();
         use crate::archive_retention::Retention;
         ui.add_space(tokens::SP_8);
         section_title(ui, self.public.l.t("archive_retention"));
         // 数と名前は、片付けと同じ判定（`decide`）から出す。
         let now = ui.input(|input| input.time);
-        let preview = self.core.archive_preview(now);
+        if public.dialogs.archive_counted.is_old(now) {
+            self.request(Command::Settings(SettingsCommand::CountArchives));
+        }
         let items = Retention::ALL
             .iter()
             .map(|&retention| {
-                let text = self.core.retention_label(retention, &preview);
+                let text = public.retention_label(retention);
                 SelectItem::new(Some(retention), Mark::None, text)
             })
             .collect();
-        let mut chosen = self.core.settings.archive_retention;
+        let mut chosen = public.settings.archive_retention;
         // このバージョンの知らない設定は「消さない」として見せる（選び直すまで値はそのまま残す）。
         let current = chosen.unwrap_or(Retention::Never);
         let label = match current.days() {
@@ -18245,33 +18171,41 @@ impl TanacodeApp {
             .width(width)
             .current_label(label)
             .show(ui, &mut chosen);
-        for line in self.core.retention_lines(&preview) {
+        for line in public.retention_lines() {
             ui.add(Prose::new(
                 RichText::new(line).small().color(theme::TEXT_SECONDARY),
             ));
         }
-        self.set_archive_retention(chosen, now);
+        if let Some(retention) = chosen
+            && chosen != public.settings.archive_retention
+        {
+            self.change_setting(SettingChange::ArchiveRetention(retention));
+        }
     }
 
     /// 利用枠の設定: 上限で止まったエージェントを、枠が戻ったら自動で再開するか。切ったら待っている予約も取り消す。
     fn usage_resume_section(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         ui.add_space(tokens::SP_8);
         section_title(ui, self.public.l.t("usage_resume_section"));
-        let mut on = self.core.settings.usage_resume;
+        let mut on = public.settings.usage_resume;
         widgets::check_with(
             ui,
             &mut on,
             &self.public.l.t("usage_resume_on"),
             &self.public.l.t("usage_resume_detail"),
         );
-        self.set_usage_resume(on);
+        if on != public.settings.usage_resume {
+            self.change_setting(SettingChange::UsageResume(on));
+        }
     }
 
     /// 最適化圧縮の設定: 自動で始める割合と、コンテキストの大きさ。
     fn compact_section(&mut self, ui: &mut Ui, width: f32) {
+        let public = self.snapshot();
         ui.add_space(tokens::SP_8);
         section_title(ui, self.public.l.t("auto_compact"));
-        let mut auto = self.core.settings.auto_compact;
+        let mut auto = public.settings.auto_compact;
         let label = |percent: u8, l: &L10n| {
             if percent == 0 {
                 l.t("auto_compact_off")
@@ -18298,10 +18232,8 @@ impl TanacodeApp {
                 .small()
                 .color(theme::TEXT_SECONDARY),
         );
-        let mut changed = auto != self.core.settings.auto_compact;
-        // 書くだけで公開する分を作り直すので、変わったときだけ書く。
-        if changed {
-            self.core.settings.auto_compact = auto;
+        if auto != public.settings.auto_compact {
+            self.change_setting(SettingChange::AutoCompact(auto));
         }
         if response.changed() {
             // 空なら既定に戻す。1000 に満たない数は、打っている途中とみて変えない。
@@ -18316,15 +18248,14 @@ impl TanacodeApp {
                 Err(_) => Some(None),
             };
             if let Some(window) = window
-                && window != self.core.settings.context_window
+                && window != public.settings.context_window
             {
-                self.core.settings.context_window = window;
-                changed = true;
+                self.change_setting(SettingChange::ContextWindow(window));
             }
         }
         // 立ち上げたままの CLI を、使わずに閉じる（オフラインにする）までの分数。
         section_title(ui, self.public.l.t("live_idle"));
-        let mut idle = self.core.settings.live_idle_minutes;
+        let mut idle = public.settings.live_idle_minutes;
         let label = |minutes: u32, l: &L10n| {
             if minutes == 0 {
                 l.t("live_idle_off")
@@ -18347,18 +18278,15 @@ impl TanacodeApp {
                 .color(theme::TEXT_SECONDARY),
         )
         .tip(self.public.l.t("live_idle_tip"));
-        if idle != self.core.settings.live_idle_minutes {
-            self.core.settings.live_idle_minutes = idle;
-            changed = true;
-        }
-        if changed {
-            self.save_settings();
+        if idle != public.settings.live_idle_minutes {
+            self.change_setting(SettingChange::LiveIdleMinutes(idle));
         }
     }
 
     /// CLI で動く接続の、CLI の状態（Claude Code は CLI の場所の指定も）。
     /// ログインは CLI の側で行うので、ここにキーの欄はありません。
     fn cli_section(&mut self, ui: &mut Ui, width: f32, kind: ProviderKind) {
+        let public = self.snapshot();
         let claude = kind == ProviderKind::Claude;
         let wrapped = |ui: &mut Ui, text: RichText| {
             ui.add(Prose::new(text));
@@ -18366,13 +18294,12 @@ impl TanacodeApp {
         ui.add_space(tokens::SP_8);
         // CLI の場所と版はどの接続でも同じ。ログインは接続ごとに、接続の行に出す。
         // 接続の行と同じカードに入れて、ほかの設定と見た目をそろえる。
-        let status = self
-            .core
+        let status = public
             .settings
             .connections
             .iter()
             .filter(|profile| profile.kind == kind)
-            .find_map(|profile| self.core.cli_status.get(&profile.id))
+            .find_map(|profile| public.dialogs.cli_status.get(&profile.id))
             .cloned();
         Frame::new()
             .fill(theme::BG_PANEL)
@@ -18419,8 +18346,9 @@ impl TanacodeApp {
                 // 同じことを 2 度言わないよう出さない。
                 if claude
                     && !cli_missing
-                    && let Some((found, version)) = self.core.claude_version.mark(kind)
+                    && let Some(version) = &public.dialogs.claude_version
                 {
+                    let (found, version) = version.mark();
                     let reason = claude_version_reason(found, version, &self.public.l);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = tokens::SP_4;
@@ -24368,6 +24296,7 @@ mod tests {
         });
         app.core.settings.provider = Some("claude".to_owned());
         // テストのビルドは本物の ~/.claude や管理者の設定を読まないので、プロジェクトの設定だけ
+        app.update_public();
         assert_eq!(
             settle(&mut app, 0.0, 1),
             vec![crate::claude_settings::SettingsFile {
@@ -43756,6 +43685,7 @@ mod tests {
         image::RgbaImage::from_pixel(40, 60, image::Rgba([1, 2, 3, 255]))
             .save(&source)
             .unwrap();
+        app.update_public();
         app.import_avatar(&Member::User, &source);
         let Avatar::Image(file) = app.core.avatar_of(&Member::User).0 else {
             panic!("画像になっていない");
@@ -51971,6 +51901,7 @@ mod tests {
         );
         app.core.settings.workspace = Some(dir.path().to_path_buf());
         assert!(app.profile_step.is_open());
+        app.update_public();
         assert!(app.rename_user("hanako"));
         app.set_avatar(&Member::User, Some(Avatar::Template(5)));
         drop(app);
@@ -51995,6 +51926,7 @@ mod tests {
             0.0,
         );
         let mine = app.core.channels[0].post(Member::User, "はい".to_owned(), None, Vec::new());
+        app.update_public();
         assert!(app.rename_user("hanako"));
         let posts = &app.core.channels[0].posts;
         let mention = posts.iter().find(|post| post.id != mine).unwrap();
@@ -52082,6 +52014,7 @@ mod tests {
         let mut app = start(empty_app(false, dir.path()).core.settings.clone());
         // 何度か変え、途中で前の名前に戻しても、使った名前はどれも自分。
         for name in ["taro", "jiro", "taro", "hanako"] {
+            app.update_public();
             assert!(app.rename_user(name));
         }
         for name in ["user", "taro", "jiro", "hanako"] {
@@ -61895,6 +61828,7 @@ mod tests {
         app.core.settings.remote_enabled = true;
         app.core.settings.remote_url = "https://mac.example.ts.net".to_owned();
         app.core.settings.remote_port = port;
+        app.update_public();
         app.apply_remote();
         let auth = app.remote_auth.clone();
         let mut harness = harness(app);
@@ -62431,12 +62365,14 @@ mod tests {
         ];
         app.settings_page = Some(SettingsPage::Connections);
         // Claude の接続が 1 つなら、点は出さない（Claude 以外の接続にも出さない）
+        app.update_public();
         assert!(app.profile_dot(&app.core.settings.connections[0]).is_none());
         app.core.settings.connections.push(profile(
             "home",
             ProviderKind::Claude,
             ProfileColor::Pink,
         ));
+        app.update_public();
         assert!(app.profile_dot(&app.core.settings.connections[1]).is_none());
         let mut harness = harness(app);
         harness.run_steps(3);
@@ -62461,7 +62397,9 @@ mod tests {
         assert_eq!(harness.query_all_by_label("Color: Blue").count(), 1);
         assert_eq!(harness.query_all_by_label("Color: Pink").count(), 1);
         // 接続の選択の一覧の行も、読み上げに色の名前が入る
-        let items = harness.state().connection_items();
+        let items = harness
+            .state()
+            .connection_items(&harness.state().snapshot());
         assert_eq!(
             items
                 .iter()

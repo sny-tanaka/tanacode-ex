@@ -2,9 +2,7 @@
 //! 状態と処理は `core/plugins.rs` にあります。
 
 use super::*;
-use crate::core::{
-    CliError, ProblemLevel, SectionPlace, failure_text, plugin_sections, short_folder_name,
-};
+use crate::core::{CliError, ProblemLevel, SectionPlace, failure_text, short_folder_name};
 
 impl TanacodeApp {
     /// 入力欄の上の、コマンドの確認のカード（今のエージェントに付いた物）。
@@ -49,8 +47,9 @@ impl TanacodeApp {
     /// Claude Code の `/plugin`）。読めなかった言語サーバーの設定と、CLI が読めなかったと言う
     /// プラグインだけを出し、何も無ければそう書く。
     pub(super) fn plugins_section(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         let l = self.public.l.clone();
-        let busy = self.core.plugins.busy();
+        let busy = public.dialogs.plugins.busy;
         let mut reload = false;
         ui.add_enabled_ui(!busy, |ui| {
             let label = l.t("plugins_reload");
@@ -60,26 +59,21 @@ impl TanacodeApp {
         });
         widgets::form_help(ui, &l.t("plugins_in_terminal"));
         if reload {
-            self.on_core(Core::recheck_all_plugin_folders);
+            self.request(Command::Settings(SettingsCommand::CheckPlugins));
         }
-        if self.core.plugins.folders.is_empty() {
+        if public.dialogs.plugins.folders.is_empty() {
             widgets::form_help(ui, &l.t("mcp_no_workspace"));
             return;
         }
-        if self.core.plugins.busy() {
+        if public.dialogs.plugins.busy {
             ui.prose(
                 RichText::new(l.t("plugin_working"))
                     .small()
                     .color(theme::TEXT_TERTIARY),
             );
         }
-        let sections = plugin_sections(&l, &self.core.plugins);
-        let all_read = self
-            .core
-            .plugins
-            .folders
-            .values()
-            .all(|folder| matches!(folder.listing, Some(Ok(_))));
+        let sections = public.dialogs.plugins.sections(&l);
+        let all_read = public.dialogs.plugins.all_read();
         if all_read && sections.iter().all(|section| section.problems.is_empty()) {
             widgets::form_help(ui, &l.t("plugins_no_problems"));
         }

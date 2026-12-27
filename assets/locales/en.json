@@ -1696,6 +1696,7 @@
   "connection_remove_confirm": "Remove the connection \"{name}\"?",
   "connection_remove_note": "The key saved in the Keychain is deleted too, and this can't be undone. Agents that used this connection go back to the default connection.",
   "connection_remove_submit": "Remove",
+  "connection_gone": "This connection was removed. Saving adds it as a new connection.",
   "connection_edit": "Edit connection",
   "connection_add": "Add connection",
   "connection_default": "Default",

@@ -3,19 +3,75 @@
 use super::{AgentHead, Public};
 use crate::{
     ProviderKind,
+    app_update::Status,
+    archive_retention::{PREVIEW_REFRESH_SECS, Preview, Retention},
     avatar_id::Avatar,
-    channel::Member,
-    core::Core,
-    provider::{self, Builtins},
-    settings::{ConnectionProfile, Settings},
+    channel::{self, Member},
+    claude_settings::Roots,
+    claude_version::VersionMatch,
+    core::{
+        CliError, Core, PluginFolder, Section, plugin_sections_of, retention_label,
+        retention_lines,
+        usage::{UsageAccount, usage_accounts},
+    },
+    l10n::L10n,
+    plugin_cli::Listing,
+    provider::{self, Builtins, CliStatus},
+    settings::{self, ConnectionProfile, Settings},
     store::StoredTemplate,
 };
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 public_part! {
     SettingsPublic {
         /// エージェント定義。
         templates: Arc<Vec<StoredTemplate>> = kept(templates),
+        /// CLI で動く接続（ID）の、CLI の状態。
+        cli_status: Arc<HashMap<String, CliStatus>> = kept(cli_status),
+        /// 接続（ID）ごとのモデルの一覧か、読めなかった理由。
+        models: Arc<HashMap<String, Result<Vec<String>, String>>> = kept(models_by_connection),
+        /// 一覧を読んでいる途中の接続。
+        models_pending: Arc<HashSet<String>> = kept(models_pending),
+        /// サーバーが止まっていて、一覧をまだ読んでいない接続。
+        servers_asleep: Arc<HashSet<String>> = kept(servers_asleep),
+        /// Claude Code の CLI のバージョンを、確かめたバージョンと比べた結果。
+        claude_version: Option<ClaudeVersion> = with {
+            make: ClaudeVersion::of,
+            same: |old: &Option<ClaudeVersion>, core: &Core| {
+                old.as_ref().map(ClaudeVersion::mark) == core.claude_version.mark(ProviderKind::Claude)
+            }
+        },
+        /// Claude Code の設定ファイルを探す場所。
+        claude_settings_roots: Roots = copied(claude_settings_roots),
+        /// Homebrew で更新できるか。
+        updatable: bool = with {
+            make: updatable,
+            same: |old: &bool, core: &Core| *old == updatable(core)
+        },
+        /// アーカイブの削除の見通し。
+        archive_preview: Arc<Preview> = with {
+            make: |core: &Core| Arc::clone(&core.prune_preview.shown),
+            same: |old: &Arc<Preview>, core: &Core| Arc::ptr_eq(old, &core.prune_preview.shown)
+        },
+        /// 見通しをいつ数えたか。
+        archive_counted: Counted = with {
+            make: Counted::of,
+            same: |old: &Counted, core: &Core| *old == Counted::of(core)
+        },
+        /// プラグインを確かめた結果。
+        plugins: PluginChecks = with {
+            make: PluginChecks::of,
+            same: PluginChecks::is_current
+        },
+        /// スマホの画面とつなぐハンドル。
+        remote_link: RemoteLink = with {
+            make: |core: &Core| RemoteLink(core.remote_app.link()),
+            same: |old: &RemoteLink, core: &Core| *old == RemoteLink(core.remote_app.link())
+        },
     }
 }
 
@@ -34,6 +90,190 @@ agent_part! {
         live {
         }
     }
+}
+
+/// Claude Code の CLI のバージョンと、確かめたバージョンと比べた結果。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ClaudeVersion {
+    pub found: VersionMatch,
+    pub version: Option<String>,
+}
+
+impl ClaudeVersion {
+    fn of(core: &Core) -> Option<Self> {
+        let (found, version) = core.claude_version.mark(ProviderKind::Claude)?;
+        Some(Self {
+            found,
+            version: version.map(str::to_owned),
+        })
+    }
+
+    pub(crate) fn mark(&self) -> (VersionMatch, Option<&str>) {
+        (self.found, self.version.as_deref())
+    }
+}
+
+/// アーカイブの削除の見通しをいつ数えたか。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Counted {
+    /// 数えていないか、数え直す必要がある。
+    No,
+    /// 別のスレッドで数えている。
+    Counting,
+    /// 数え終わった時刻（画面の時計）。
+    At(f64),
+}
+
+impl Counted {
+    fn of(core: &Core) -> Self {
+        let preview = &core.prune_preview;
+        match (&preview.loading, preview.at) {
+            (Some(_), _) => Self::Counting,
+            (None, Some(at)) => Self::At(at),
+            (None, None) => Self::No,
+        }
+    }
+
+    /// 数え直す頃か。
+    pub(crate) fn is_old(self, now: f64) -> bool {
+        match self {
+            Self::No => true,
+            Self::Counting => false,
+            Self::At(at) => now - at >= PREVIEW_REFRESH_SECS,
+        }
+    }
+}
+
+/// Homebrew で入れたアプリか（確かめている途中は偽）。
+fn updatable(core: &Core) -> bool {
+    core.updater
+        .as_ref()
+        .is_some_and(|updater| !matches!(updater.status(), Status::Detecting | Status::Unmanaged))
+}
+
+/// スマホの画面とつなぐハンドル。
+#[derive(Clone)]
+pub(crate) struct RemoteLink(crate::remote_app::Link);
+
+impl PartialEq for RemoteLink {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0.clients, &other.0.clients)
+    }
+}
+
+impl std::ops::Deref for RemoteLink {
+    type Target = crate::remote_app::Link;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// 1 つの作業フォルダでプラグインを確かめた結果。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CheckedFolder {
+    workspace: PathBuf,
+    agents: Vec<String>,
+    skipped: Vec<crate::lsp::SkippedSource>,
+    listing: Option<Result<Listing, CliError>>,
+}
+
+/// プラグインを確かめた結果。フォルダの結果が変わったときだけ作り直します。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PluginChecks {
+    /// 結果を書き換えた回数（`Plugins::folders`）。
+    revision: u64,
+    /// 読み直しか、プラグインを入れる途中か。
+    pub busy: bool,
+    /// プラグインを入れている途中のエージェント。
+    pub installing: Vec<String>,
+    pub folders: Arc<Vec<CheckedFolder>>,
+}
+
+impl PluginChecks {
+    fn of(core: &Core) -> Self {
+        let folders = core.plugins.folders.iter();
+        let folders = folders.map(|(workspace, folder)| CheckedFolder {
+            workspace: workspace.clone(),
+            agents: folder.agents.clone(),
+            skipped: folder.skipped.clone(),
+            listing: folder.listing.clone(),
+        });
+        Self {
+            revision: core.plugins.folders.revision(),
+            busy: core.plugins.busy(),
+            installing: core.plugins.busy_agents().map(str::to_owned).collect(),
+            folders: Arc::new(folders.collect()),
+        }
+    }
+
+    fn is_current(&self, core: &Core) -> bool {
+        self.revision == core.plugins.folders.revision()
+            && self.busy == core.plugins.busy()
+            && core.plugins.busy_agents().eq(self.installing.iter())
+    }
+
+    /// すべてのフォルダを読み終えたか。
+    pub(crate) fn all_read(&self) -> bool {
+        self.folders
+            .iter()
+            .all(|folder| matches!(folder.listing, Some(Ok(_))))
+    }
+
+    /// 読めなかった物（`plugin_sections`）。
+    pub(crate) fn sections(&self, l: &L10n) -> Vec<Section> {
+        plugin_sections_of(
+            l,
+            self.folders.iter().map(|folder| PluginFolder {
+                workspace: &folder.workspace,
+                agents: &folder.agents,
+                skipped: &folder.skipped,
+                listing: folder.listing.as_ref(),
+            }),
+        )
+    }
+}
+
+/// 自分の名前として使えるか確かめ、そろえた名前（前後の空白と頭の `@` を除き、空なら既定の名前）を返します。
+/// どのチャンネルのエージェント（アーカイブしたものも含む）とも、大文字と小文字・全角と半角の違いを除いて重ならない
+/// ようにします（`channel::same_name`。今の名前のままなら確かめない）。メンションの相手は投稿するときに名前から
+/// 決めるので、同じ名前だと、どちらに宛てたのか決められないためです。
+fn check_user_name<'a>(
+    l: &L10n,
+    current: &str,
+    name: &str,
+    mut agents: impl Iterator<Item = &'a str>,
+) -> Result<String, String> {
+    let name = name.trim().trim_start_matches('@');
+    let name = if name.is_empty() {
+        settings::DEFAULT_USER_NAME
+    } else {
+        name
+    };
+    if name == current {
+        return Ok(name.to_owned());
+    }
+    if !channel::valid_name(name) {
+        return Err(l.t("name_invalid"));
+    }
+    if agents.any(|agent| channel::same_name(agent, name)) {
+        return Err(l.t("name_taken_by_agent").replace("{name}", name));
+    }
+    Ok(name.to_owned())
+}
+
+/// エフォートの値の表示名（`effort_level_<値>`。文言が無ければ値のまま）。
+fn effort_label(l: &L10n, effort: &str) -> String {
+    let key = format!("effort_level_{effort}");
+    let text = l.t(&key);
+    if text == key { effort.to_owned() } else { text }
+}
+
+/// エフォートを決めていないときの表示（「設定の既定に合わせる（high）」のように、今の既定を添える）。
+fn effort_follow_label(l: &L10n, default: Option<String>) -> String {
+    // 括弧の中なので、値だけを出す（「high（高）」のように括弧を重ねない）。
+    let value = default.unwrap_or_else(|| l.t("effort_default"));
+    l.t("effort_follow_default").replace("{effort}", &value)
 }
 
 // 接続とアイコンの決め方。コアと画面が同じ決まりで選びます。
@@ -90,10 +330,6 @@ fn avatar_of(
     (chosen.unwrap_or(Avatar::Template(fallback)), fallback)
 }
 
-#[allow(
-    dead_code,
-    reason = "段階 5 の D の置き換えで 5 つとも使うので、D の PR で外す"
-)]
 impl Public {
     /// 登録した接続（ID）。
     pub(crate) fn connection_profile(&self, id: &str) -> Option<&ConnectionProfile> {
@@ -127,6 +363,45 @@ impl Public {
                 Avatar::from_id(icon)
             }
         })
+    }
+
+    /// 自分の名前。
+    pub(crate) fn user_name(&self) -> &str {
+        &self.settings.user_name
+    }
+
+    /// 自分の名前として使えるか確かめ、そろえた名前か、使えない理由を返します。
+    pub(crate) fn check_user_name(&self, name: &str) -> Result<String, String> {
+        let archived = self.archived_agents.values();
+        let archived = archived.filter(|agent| !agent.departed);
+        let names = self.agents.iter().map(|agent| agent.name.as_str());
+        let names = names.chain(archived.map(|agent| agent.name.as_str()));
+        check_user_name(&self.l, self.user_name(), name, names)
+    }
+
+    /// エフォートの値の表示名。
+    pub(crate) fn effort_label(&self, effort: &str) -> String {
+        effort_label(&self.l, effort)
+    }
+
+    /// エフォートを決めていないときの表示（今の既定を添える）。
+    pub(crate) fn effort_follow_label(&self, kind: Option<ProviderKind>) -> String {
+        effort_follow_label(&self.l, kind.and_then(|kind| self.default_effort(kind)))
+    }
+
+    /// 利用枠のある接続と、その利用枠。同じアカウントの接続は、最初の 1 つにまとめます。
+    pub(crate) fn usage_accounts(&self) -> Vec<UsageAccount> {
+        usage_accounts(&self.settings.connections)
+    }
+
+    /// 古いアーカイブを消す日数の名前（今なら消える数があれば添える）。
+    pub(crate) fn retention_label(&self, retention: Retention) -> String {
+        retention_label(&self.l, retention, &self.dialogs.archive_preview)
+    }
+
+    /// 古いアーカイブを消す設定の下に出す文。
+    pub(crate) fn retention_lines(&self) -> Vec<String> {
+        retention_lines(&self.l, &self.dialogs.archive_preview)
     }
 }
 
@@ -166,5 +441,24 @@ impl Core {
                 Avatar::from_id(icon)
             }
         })
+    }
+
+    /// 自分の名前として使えるか確かめ、そろえた名前か、使えない理由を返します。
+    pub(crate) fn check_user_name(&self, name: &str) -> Result<String, String> {
+        let archived = self.archived_agents.values();
+        let archived = archived.filter(|agent| !agent.departed);
+        let names = self.agents.iter().map(|agent| agent.name.as_str());
+        let names = names.chain(archived.map(|agent| agent.name.as_str()));
+        check_user_name(&self.l, self.user_name(), name, names)
+    }
+
+    /// エフォートの値の表示名。
+    pub(crate) fn effort_label(&self, effort: &str) -> String {
+        effort_label(&self.l, effort)
+    }
+
+    /// エフォートを決めていないときの表示（今の既定を添える）。
+    pub(crate) fn effort_follow_label(&self, kind: Option<ProviderKind>) -> String {
+        effort_follow_label(&self.l, kind.and_then(|kind| self.default_effort(kind)))
     }
 }

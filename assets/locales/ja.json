@@ -1696,6 +1696,7 @@
   "connection_remove_confirm": "接続「{name}」を削除しますか？",
   "connection_remove_note": "キーチェーンに保存したキーも削除され、元に戻せません。この接続を使っていたエージェントは既定の接続に戻ります。",
   "connection_remove_submit": "削除する",
+  "connection_gone": "この接続は削除されています。保存すると、新しい接続として追加します。",
   "connection_edit": "接続を編集",
   "connection_add": "接続を追加",
   "connection_default": "既定",

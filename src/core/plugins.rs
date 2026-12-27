@@ -13,6 +13,7 @@ use crate::{
         self, Action, Failure, Listing, LspOffer, Outcome, RecommendationOff, ShownCommand,
     },
     provider,
+    shared::Counted,
     store::NoticeKind,
     wake::{self, WakeOnDrop},
 };
@@ -106,7 +107,7 @@ impl Drop for FolderCheck {
 #[derive(Default)]
 pub(crate) struct Plugins {
     /// 作業フォルダごとの読んだ結果。
-    pub(crate) folders: BTreeMap<PathBuf, FolderCheck>,
+    pub(crate) folders: Counted<BTreeMap<PathBuf, FolderCheck>>,
     /// 右下の知らせで、もう伝えた読めなかった物（種類・id・作業フォルダ・わけの組。字では見ない。起動の間だけ）。
     pub(crate) notified: HashSet<ProblemKey>,
     pub(crate) jobs: Vec<Job>,
@@ -115,6 +116,11 @@ pub(crate) struct Plugins {
 }
 
 impl Plugins {
+    /// プラグインを入れている途中のエージェント。
+    pub(crate) fn busy_agents(&self) -> impl Iterator<Item = &str> {
+        self.jobs.iter().map(|job| job.target.agent.as_str())
+    }
+
     /// 何かを待っているか（入れる仕事か、読み直し）。
     pub(crate) fn busy(&self) -> bool {
         !self.jobs.is_empty()
@@ -353,10 +359,7 @@ impl Core {
 
     /// そのエージェントで頼んだ事が動いているか（その間は、確認のカードとおすすめの「入れる」を押せなくする）。
     pub(crate) fn plugin_busy_for(&self, agent: &str) -> bool {
-        self.plugins
-            .jobs
-            .iter()
-            .any(|job| job.target.agent == agent)
+        self.plugins.busy_agents().any(|busy| busy == agent)
     }
 
     /// 確認を付けたままにしてよいか（頼んだエージェントがアーカイブされておらず、今の作業フォルダ・追加フォルダが
@@ -408,9 +411,12 @@ impl Core {
     /// 結果を捨てます（起動したときは全部が増えた物。エージェントを切り替えただけでは読まない。毎フレーム）。
     pub(crate) fn ensure_plugin_check(&mut self) {
         let set = self.plugin_folder_set();
-        self.plugins
-            .folders
-            .retain(|workspace, _| set.contains_key(workspace));
+        // 借りるだけで「書き換えた」と数えるので、変えるときだけ借りる。
+        let mut known = self.plugins.folders.keys();
+        if known.any(|workspace| !set.contains_key(workspace)) {
+            let folders = &mut self.plugins.folders;
+            folders.retain(|workspace, _| set.contains_key(workspace));
+        }
         for (workspace, (names, added)) in set {
             let changed = self
                 .plugins
@@ -420,7 +426,10 @@ impl Core {
             if changed {
                 self.start_folder_check(workspace.clone(), added);
             }
-            if let Some(folder) = self.plugins.folders.get_mut(&workspace) {
+            let folder = self.plugins.folders.get(&workspace);
+            if folder.is_some_and(|folder| folder.agents != names)
+                && let Some(folder) = self.plugins.folders.get_mut(&workspace)
+            {
                 folder.agents = names;
             }
         }
@@ -515,7 +524,13 @@ impl Core {
     pub(crate) fn poll_plugin_jobs(&mut self) {
         let mut finished = Vec::new();
         let mut listed = false;
-        for folder in self.plugins.folders.values_mut() {
+        let reading = |folder: &FolderCheck| folder.pending.is_some();
+        let folders = if self.plugins.folders.values().any(reading) {
+            Some(self.plugins.folders.values_mut())
+        } else {
+            None
+        };
+        for folder in folders.into_iter().flatten() {
             let Some((_, answer)) = &mut folder.pending else {
                 continue;
             };
@@ -906,6 +921,29 @@ pub(crate) enum ProblemLevel {
 /// プラグインだけ。正本はここ 1 か所）。自分（user）の置き場の物は、最初の区切りに 1 つだけまとめ、あとに作業
 /// フォルダごとの区切りが続きます。
 pub(crate) fn plugin_sections(l: &L10n, panel: &Plugins) -> Vec<Section> {
+    let folders = panel.folders.iter();
+    let folders = folders.map(|(workspace, folder)| PluginFolder {
+        workspace,
+        agents: &folder.agents,
+        skipped: &folder.skipped,
+        listing: folder.listing.as_ref(),
+    });
+    plugin_sections_of(l, folders)
+}
+
+/// 1 つの作業フォルダの、確かめた結果。
+pub(crate) struct PluginFolder<'a> {
+    pub workspace: &'a Path,
+    pub agents: &'a [String],
+    pub skipped: &'a [crate::lsp::SkippedSource],
+    pub listing: Option<&'a Result<Listing, CliError>>,
+}
+
+/// `plugin_sections` の中身。画面は、公開した結果から作ります。
+pub(crate) fn plugin_sections_of<'a>(
+    l: &L10n,
+    checked: impl Iterator<Item = PluginFolder<'a>>,
+) -> Vec<Section> {
     let lsp_problem = |sources: Vec<&crate::lsp::SkippedSource>, folder: Option<&Path>| Problem {
         subject: l.t("plugins_errors"),
         lines: sources
@@ -947,7 +985,8 @@ pub(crate) fn plugin_sections(l: &L10n, panel: &Plugins) -> Vec<Section> {
     let mut user_plugins: Vec<&plugin_cli::Installed> = Vec::new();
     let mut cli_missing = false;
     let mut folders = Vec::new();
-    for (workspace, folder) in &panel.folders {
+    for folder in checked {
+        let workspace = folder.workspace;
         let (user, own): (Vec<_>, Vec<_>) = folder.skipped.iter().partition(|source| source.user);
         for source in user {
             if !user_sources.contains(&source) {
@@ -958,7 +997,7 @@ pub(crate) fn plugin_sections(l: &L10n, panel: &Plugins) -> Vec<Section> {
         if !own.is_empty() {
             problems.push(lsp_problem(own, Some(workspace)));
         }
-        let failure = match &folder.listing {
+        let failure = match folder.listing {
             // CLI が無いのはどのフォルダでも同じなので、最初の区切りに 1 回だけ出す。
             Some(Err(CliError::Missing)) => {
                 cli_missing = true;
@@ -980,7 +1019,7 @@ pub(crate) fn plugin_sections(l: &L10n, panel: &Plugins) -> Vec<Section> {
         folders.push(Section {
             place: SectionPlace::Folder {
                 workspace: workspace.to_path_buf(),
-                agents: folder.agents.clone(),
+                agents: folder.agents.to_vec(),
             },
             failure,
             problems,

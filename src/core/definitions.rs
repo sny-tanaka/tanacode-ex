@@ -238,25 +238,6 @@ impl Core {
         let _ = self.save_template(template);
     }
 
-    /// エフォートの値の表示名（`effort_level_<値>`。文言が無ければ値のまま）。
-    pub(crate) fn effort_label(&self, effort: &str) -> String {
-        let key = format!("effort_level_{effort}");
-        let text = self.l.t(&key);
-        if text == key { effort.to_owned() } else { text }
-    }
-
-    /// エフォートを決めていないときの表示（「設定の既定に合わせる（high）」のように、今の既定を添える）。
-    pub(crate) fn effort_follow_label(&self, kind: Option<ProviderKind>) -> String {
-        let value = match kind.and_then(|kind| self.default_effort(kind)) {
-            // 括弧の中なので、値だけを出す（「high（高）」のように括弧を重ねない）。
-            Some(effort) => effort,
-            None => self.l.t("effort_default"),
-        };
-        self.l
-            .t("effort_follow_default")
-            .replace("{effort}", &value)
-    }
-
     /// 「エージェントを追加」で選んだもとから、チャンネルにエージェントを 1 人作ります。作れたら、その位置を返します。
     pub(crate) fn add_choice(
         &mut self,

@@ -23,6 +23,12 @@ fn level_id(level: status_ui::GaugeLevel) -> &'static str {
     }
 }
 
+/// 接続の種類ごとの輪の色（Mac の左下と同じ値）。`app.js` が CSS の変数にする。
+fn hue_for_phone(kind: ProviderKind) -> Value {
+    let hue = usage_cards::ring_hue(kind);
+    json!({ "stops": hue.stops.map(css_hex), "text": css_hex(hue.text) })
+}
+
 /// 届いた画像を `dir` に取り込みます。
 fn import_image(data: &str, dir: &Path) -> Result<String, String> {
     let bytes = base64::engine::general_purpose::STANDARD
@@ -220,7 +226,12 @@ impl TanacodeApp {
                 }
             },
         );
-        json!({ "name": account.name, "limits": rows, "note": note })
+        let mut value = json!({ "name": account.name, "limits": rows, "note": note });
+        // 輪が無ければ色も無い。
+        if limits.is_some() {
+            value["hue"] = hue_for_phone(account.kind);
+        }
+        value
     }
 }
 
@@ -234,6 +245,41 @@ mod tests {
         assert_eq!(
             [0.0, 79.9, 80.0, 99.9, 100.0].map(level),
             ["normal", "normal", "near", "near", "full"]
+        );
+    }
+
+    #[test]
+    fn 残高の輪の色は_mac_の左下と同じ値を渡し_ページには書かない() {
+        let page = [
+            include_str!("../assets/remote/app.js"),
+            include_str!("../assets/remote/app.css"),
+        ]
+        .map(str::to_lowercase);
+        for kind in ProviderKind::ALL {
+            let hue = usage_cards::ring_hue(kind);
+            let sent = hue_for_phone(kind);
+            let drawn = [0.0, 0.5, 1.0].map(|along| {
+                css_hex(status_ui::ring_color(
+                    status_ui::GaugeLevel::Normal,
+                    hue,
+                    along,
+                ))
+            });
+            assert_eq!(sent, json!({ "stops": drawn, "text": css_hex(hue.text) }));
+            for color in drawn {
+                assert!(
+                    !page.iter().any(|source| source.contains(&color)),
+                    "{color}"
+                );
+            }
+        }
+        assert_eq!(
+            hue_for_phone(ProviderKind::Claude),
+            json!({ "stops": ["#6be8e9", "#55aaf3", "#b78df5"], "text": "#6be8e9" })
+        );
+        assert_eq!(
+            hue_for_phone(ProviderKind::Codex),
+            json!({ "stops": ["#8fa2ee", "#b78df5", "#e56fcc"], "text": "#b78df5" })
         );
     }
 }

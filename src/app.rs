@@ -11,14 +11,14 @@ use crate::core::usage::{
     USAGE_CLOCK_AFTER_SECS, usage_label, usage_level, usage_reset_text, usage_short_label,
 };
 use crate::core::{
-    Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
-    Core, Effect, Failure, Followers, Invited, KeptPosts, MasterSwapBlock, NewPost, NoticeTarget,
-    OpenConversations, PostChangeError, PostImages, QuitAnswer, RestoreRefusal, SYNC_TICK,
-    ScheduleChange, Screen, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind, ViewedPlace,
-    WantError, Widening, WorkflowView, aside_title, background_news_text, body_preview,
-    command_detail, entry, first_line, head_hidden, local_parts, master_note_text, one_line,
-    os_locales, permission_title_key, persona_tools, post_clock, settings_workspace, short_tokens,
-    work_end_words,
+    Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem,
+    ChatItems, Command, Core, Effect, Failure, Followers, Invited, KeptPosts, MasterSwapBlock,
+    NewPost, NoticeTarget, OpenConversations, PostChangeError, PostImages, QuitAnswer,
+    RestoreRefusal, SYNC_TICK, ScheduleChange, Screen, SecretCard, Shown, Stored, ToolRow,
+    ToolState, TurnKind, ViewedPlace, WantError, Widening, WorkflowView, aside_title,
+    background_news_text, body_preview, command_detail, entry, first_line, head_hidden,
+    local_parts, master_note_text, one_line, os_locales, permission_title_key, persona_tools,
+    post_clock, settings_workspace, short_tokens, work_end_words,
 };
 use crate::core::{
     ArchiveKind, Archived, ChannelDraft, ExportDialog, InviteChoice, PersonaImport, StampDraft,
@@ -29,7 +29,7 @@ use crate::core::{CLICK_SHIELD_SECS, usage_resume_times};
 use crate::core::{
     ChannelsCommand, ChannelsEffect, InputCommand, InputEffect, InputPlace, ListsCommand,
     ListsEffect, ReadBottom, Returned, ReturnedFiles, ReturnedInput, SettingsCommand,
-    SettingsEffect, TalkEffect,
+    SettingsEffect, TalkCommand, TalkEffect,
 };
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
@@ -67,7 +67,7 @@ use crate::{
     prose::{self, Prose, ProseUi, wrapped},
     provider::{self, CliStatus},
     question,
-    runtime::{self, Request, UiEvent},
+    runtime::{self, UiEvent},
     settings::ConnectionProfile,
     settings::{self, Settings},
     stamp::{self, Look, Stamp},
@@ -207,12 +207,12 @@ fn head_context<'a>(
 
 /// `index` の応答より前に、同じ依頼（いちばん近い人の依頼かメンションから）の中で、同じ見出しの応答があるか。
 /// あれば見出し（Claude Code · …）を出し直さない。
-fn reply_head_shown(items: &[ChatItem], index: usize) -> bool {
+fn reply_head_shown(items: &ChatItems, index: usize) -> bool {
     let Some(ChatItem::Assistant { label, .. }) = items.get(index) else {
         return false;
     };
-    items[..index]
-        .iter()
+    items
+        .before(index)
         .rev()
         // 依頼の区切り: 人の依頼・メンション・圧縮の知らせ（圧縮の依頼は知らせの行で始まる）。
         .take_while(|item| {
@@ -229,7 +229,7 @@ fn reply_head_shown(items: &[ChatItem], index: usize) -> bool {
         .any(|item| matches!(item, ChatItem::Assistant { label: before, .. } if before == label))
 }
 
-fn latest_items(items: &[ChatItem]) -> usize {
+fn latest_items(items: &ChatItems) -> usize {
     items
         .iter()
         .filter(|item| !matches!(item, ChatItem::User(_)))
@@ -411,7 +411,7 @@ type PrResult = (PathBuf, crate::pr_link::Lookup);
 
 /// 作業中の段階と、書いている応答のトークンの見積もり（tanacode の Progress）。会話の末尾から決めます。
 /// ツールを動かしている間は段階を出しません（ツールの行が動いているので）。
-fn working_phase(items: &[ChatItem], compacting: bool, l: &L10n) -> Vec<String> {
+fn working_phase(items: &ChatItems, compacting: bool, l: &L10n) -> Vec<String> {
     if compacting {
         return vec![l.t("working_compacting")];
     }
@@ -581,7 +581,7 @@ struct ElicitationDraft {
 }
 
 impl ElicitationDraft {
-    fn new(request: &elicitation::ElicitationRequest) -> Self {
+    fn new(request: &elicitation::Asked) -> Self {
         let inputs = match &request.mode {
             elicitation::Mode::Form { fields, .. } => {
                 fields.iter().map(|field| field.default.clone()).collect()
@@ -2520,22 +2520,6 @@ impl TanacodeApp {
     }
 
     // 依頼を始める処理（`Core` の同じ名前の関数）。失敗はその場で知らせる。
-
-    fn start_compact(&mut self, index: usize, now: f64) -> Result<(), &'static str> {
-        let shown = self.shown_at(now);
-        self.on_core(|core| core.start_compact(index, &shown))
-    }
-
-    fn start_compaction(
-        &mut self,
-        index: usize,
-        request: Request,
-        notice: &str,
-        now: f64,
-    ) -> Result<(), &'static str> {
-        let shown = self.shown_at(now);
-        self.on_core(|core| core.start_compaction(index, request, notice, &shown))
-    }
 
     fn cancel_agent(&mut self, index: usize) {
         self.on_core(|core| core.cancel_agent(index));
@@ -6048,9 +6032,9 @@ impl TanacodeApp {
     }
 
     /// 最適化圧縮のボタン。続きに要ることをメモに書かせ、会話を消してメモから再開します。
-    fn compact_now(&mut self, now: f64) {
-        if let Err(key) = self.start_compact(self.current(), now) {
-            self.notify_error(self.public.l.t(key));
+    fn compact_now(&mut self) {
+        if let Some(agent) = self.current_agent().map(str::to_owned) {
+            self.request(Command::Talk(TalkCommand::Compact(agent)));
         }
     }
 
@@ -6277,7 +6261,7 @@ impl TanacodeApp {
         let store = self.core.workflows.clone();
         let agent = self.agent_mut();
         let mut wanted = Vec::new();
-        for item in &agent.items {
+        for item in agent.items.iter() {
             let ChatItem::Tools(rows) = item else {
                 continue;
             };
@@ -6297,11 +6281,11 @@ impl TanacodeApp {
             };
             agent.workflows.insert(
                 tool_id,
-                WorkflowView {
+                Arc::new(WorkflowView {
                     name: run.name,
                     status: run.status,
                     progress: run.progress,
-                },
+                }),
             );
         }
     }
@@ -8271,8 +8255,7 @@ impl TanacodeApp {
             self.archive_agent_with_undo(current, ArchiveCause::Archive);
         }
         if compact {
-            let now = ui.input(|input| input.time);
-            self.compact_now(now);
+            self.compact_now();
         }
     }
 
@@ -9758,13 +9741,11 @@ impl TanacodeApp {
         let mut choose_workspace = false;
         let input_id = agent_input_id(ui, id);
         composer::tray(ui, ("agent", id), input_id, column, |ui| {
-            let url = self.with_view(self.current(), |agent, view| {
-                agent.permission_card(view, ui, &l);
-                agent.question_card(view, ui, &l);
-                agent.elicitation_card(view, ui, &l, None)
-            });
-            if let Some(url) = url {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            let public = self.snapshot();
+            if let Some(agent) = self.current_agent().and_then(|key| public.agent(key)) {
+                self.permission_card(ui, agent);
+                self.question_card(ui, agent);
+                self.mcp_question_card(ui, agent, None);
             }
             self.mcp_login_cards(ui);
             self.lsp_recommendation_card(ui);
@@ -9806,6 +9787,107 @@ impl TanacodeApp {
         }
     }
 
+    /// エージェントの、MCP サーバーの質問のカード（無ければ何も出さない）。答えはコアに頼みます。`who` は頼んだエージェント
+    /// （`@名前`）で、エージェントの会話の中では省きます。
+    fn mcp_question_card(
+        &mut self,
+        ui: &mut Ui,
+        agent: &crate::core::public::AgentHead,
+        who: Option<&str>,
+    ) {
+        let Some(card) = &agent.talk.elicitation else {
+            return;
+        };
+        let l = self.public.l.clone();
+        let view = self.agent_views.of_mut(&agent.key);
+        let draft = view
+            .elicitation
+            .of(card.number, || ElicitationDraft::new(&card.asked));
+        let reply = stopping_guard(ui, agent.stopping, |ui| {
+            conversation::elicitation_form(ui, &l, &card.asked, draft, who)
+        });
+        ui.add_space(tokens::SP_8);
+        if let Some(reply) = reply {
+            self.request(Command::Talk(TalkCommand::AnswerElicitation {
+                agent: agent.key.clone(),
+                card: card.number,
+                reply,
+            }));
+        }
+    }
+
+    /// 許可の確認のカード。中身を見ずに許すことにならないよう、コマンドや変更をそのまま出します。
+    fn permission_card(&mut self, ui: &mut Ui, agent: &crate::core::public::AgentHead) {
+        let Some(request) = &agent.talk.permission else {
+            return;
+        };
+        let l = self.public.l.clone();
+        let view = self.agent_views.of_mut(&agent.key);
+        let deny_reason = view.deny_reason.of(request.number, String::new);
+        let answer = stopping_guard(ui, agent.stopping, |ui| {
+            permission_form(
+                ui,
+                &l,
+                &request.agent,
+                request.description.as_deref(),
+                &request.detail,
+                deny_reason,
+            )
+        });
+        ui.add_space(tokens::SP_8);
+        if let Some(answer) = answer {
+            self.request(Command::Talk(TalkCommand::AnswerPermission {
+                agent: agent.key.clone(),
+                card: request.number,
+                answer,
+            }));
+        }
+    }
+
+    /// 質問のカード（tanacode の QuestionCard を移したもの）。質問を縦に並べ、選択肢を選ぶか欄に書いて答えます。
+    /// 欄に書いた文は、選択肢を選んでいれば補足に、選んでいなければ答えそのものになります。
+    /// 質問が 1 つで単一選択なら、選んだらすぐ送ります。答えはエージェントへ新しい依頼として届けます。
+    /// 取り下げると、何も届けずにカードを閉じます。
+    fn question_card(&mut self, ui: &mut Ui, agent: &crate::core::public::AgentHead) {
+        // 選択肢は中でスクロールさせず、縦に伸ばして全部見せる。長いときのスクロールは、
+        // 外の `composer::tray` に任せる（中にも欄を置くと、上に別のカードがあるときに残りの高さまで縮む）。
+        let Some(pending) = &agent.talk.question else {
+            return;
+        };
+        let l = self.public.l.clone();
+        let questions = &pending.request.questions;
+        let view = self.agent_views.of_mut(&agent.key);
+        let drafts = view.question.of(pending.number, || {
+            vec![question::Draft::default(); questions.len()]
+        });
+        let reply = stopping_guard(ui, agent.stopping, |ui| {
+            question_form(
+                ui,
+                &l,
+                &pending.request.agent,
+                questions,
+                drafts,
+                true,
+                pending.note.as_deref(),
+            )
+        });
+        ui.add_space(tokens::SP_8);
+        let (agent, card) = (agent.key.clone(), pending.number);
+        match reply {
+            Some(QuestionReply::Send(answers)) => {
+                self.request(Command::Talk(TalkCommand::AnswerQuestion {
+                    agent,
+                    card,
+                    answers,
+                }));
+            }
+            Some(QuestionReply::Cancel) => {
+                self.request(Command::Talk(TalkCommand::DismissQuestion { agent, card }));
+            }
+            None => {}
+        }
+    }
+
     /// エージェントの入力欄（Composer のエージェントの型）。
     fn composer(&mut self, ui: &mut Ui, now: f64) {
         let public = self.snapshot();
@@ -9838,7 +9920,9 @@ impl TanacodeApp {
         let can_schedule =
             !self.agent_views.of(&agent.key).input.trim().is_empty() || !pastes.is_empty();
         let can_send = (can_schedule || has_comments) && !self.attachments_copying(&key);
-        let next_waits = self.core.next_waits(current);
+        let next_waits = public
+            .queue(&agent.key)
+            .is_some_and(|queue| queue.next_waits);
         let no_avatar = |_: &Ui, _: Rect, _: &Member| {};
         self.give_focus(ui, &key, input_id);
         let quote = self
@@ -10364,11 +10448,13 @@ impl TanacodeApp {
     /// 原因を見分けられない失敗で圧縮できなかったエージェントの入力欄の上に出す帯（`Agent::reset_offer`）。会話を消す操作は
     /// 控えめに並べ、押すと確認を開きます。
     fn reset_offer_banner(&mut self, ui: &mut Ui) {
-        let agent = self.agent();
-        if !agent.reset_offer || agent.busy || agent.archived {
+        let public = self.snapshot();
+        let Some(agent) = self.current_agent().and_then(|key| public.agent(key)) else {
+            return;
+        };
+        if !agent.talk.reset_offer || agent.busy || agent.archived {
             return;
         }
-        let key = agent.key.clone();
         let text = self.public.l.t("compact_reset_offer");
         let retry = self.public.l.t("compact_retry");
         let reset = self.public.l.t("compact_reset_open");
@@ -10382,19 +10468,16 @@ impl TanacodeApp {
                 ],
             );
         match clicked {
-            Some(0) => self.resetting = Some(key),
-            Some(1) => {
-                let now = ui.input(|input| input.time);
-                self.compact_now(now);
-            }
+            Some(0) => self.resetting = Some(agent.key.clone()),
+            Some(1) => self.compact_now(),
             _ => {}
         }
-        self.reset_confirm(ui);
+        self.reset_confirm(ui, agent);
     }
 
     /// メモを更新せずに会話を消去し、メモから再開する確認（戻せない操作）。
-    fn reset_confirm(&mut self, ui: &mut Ui) {
-        if self.resetting.as_ref() != Some(&self.agent().key) {
+    fn reset_confirm(&mut self, ui: &mut Ui, agent: &crate::core::public::AgentHead) {
+        if self.resetting.as_ref() != Some(&agent.key) {
             return;
         }
         self.reset_drawn = true;
@@ -10403,7 +10486,7 @@ impl TanacodeApp {
             .public
             .l
             .t("compact_reset_message")
-            .replace("{name}", &self.agent().name);
+            .replace("{name}", &agent.name);
         let detail = self.public.l.t("compact_reset_detail");
         let close_label = self.public.l.t("close");
         let confirm_label = self.public.l.t("compact_reset_submit");
@@ -10423,13 +10506,7 @@ impl TanacodeApp {
             self.resetting = None;
         }
         if choice == Some(ConfirmChoice::Confirm) {
-            let now = ui.input(|input| input.time);
-            let index = self.current();
-            if let Err(key) =
-                self.start_compaction(index, Request::Reset, "compact_reset_requested", now)
-            {
-                self.notify_error(self.public.l.t(key));
-            }
+            self.request(Command::Talk(TalkCommand::Reset(agent.key.clone())));
         }
     }
 
@@ -10494,7 +10571,9 @@ impl TanacodeApp {
             })
             .collect();
         // 見出しに、何を待っているかを出す。
-        let head = self.core.queue_head(current);
+        let Some(head) = public.queue(&agent).and_then(|queue| queue.head.clone()) else {
+            return;
+        };
         let start = head.start.as_ref().map(|_| l.t("queue_start"));
         let (action, started) = composer::tray_list_with_start(
             ui,
@@ -18329,6 +18408,11 @@ impl TanacodeApp {
                     self.focus_pane_in(ui, FocusPane::List, area);
                 });
         });
+        // 左の列で最後のチャンネルをアーカイブした。この後はチャンネルを読むので、描くのをやめる。
+        if self.core.channels.is_empty() {
+            ui.ctx().request_repaint();
+            return;
+        }
         // 左の一覧で相手を替えたフレームから効くよう、一覧のあと、会話の列の前に見る。
         self.drop_selection_on_switch(ui);
         // 会話の列は既定 520・最小 480・最大 1600。スレッドを開いても、この列の幅は変えない。
@@ -18358,6 +18442,11 @@ impl TanacodeApp {
                     self.center_column(ui, now);
                 });
         });
+        // 見出しのボタンで最後のチャンネルをアーカイブしたときも同じ。
+        if self.core.channels.is_empty() {
+            ui.ctx().request_repaint();
+            return;
+        }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BG_PANEL))
             .show(ui, |ui| self.workbench(ui, now));
@@ -19934,8 +20023,8 @@ impl Agent {
         let mut pinned = None;
         let mut rows_settled = true;
         let quote_rows = entry_quote::Rows {
-            items: items.as_slice(),
-            marks: &*item_marks,
+            items,
+            marks: item_marks,
             times: item_times.as_slice(),
         };
         let output = latest
@@ -20277,41 +20366,6 @@ impl Agent {
         clicked
     }
 
-    /// 質問のカード（tanacode の QuestionCard を移したもの）。質問を縦に並べ、選択肢を選ぶか欄に書いて答えます。
-    /// 欄に書いた文は、選択肢を選んでいれば補足に、選んでいなければ答えそのものになります。
-    /// 質問が 1 つで単一選択なら、選んだらすぐ送ります。答えはエージェントへ新しい依頼として届けます。
-    /// 取り下げると、何も届けずにカードを閉じます。
-    fn question_card(&mut self, view: &mut AgentView, ui: &mut Ui, l: &L10n) {
-        // 選択肢は中でスクロールさせず、縦に伸ばして全部見せる。長いときのスクロールは、
-        // 外の `composer::tray` に任せる（中にも欄を置くと、上に別のカードがあるときに残りの高さまで縮む）。
-        let stopping = self.stopping();
-        let Some(pending) = self.pending_question.as_ref() else {
-            return;
-        };
-        let card = pending.number;
-        let questions = &pending.request.questions;
-        let drafts = view
-            .question
-            .of(card, || vec![question::Draft::default(); questions.len()]);
-        let reply = stopping_guard(ui, stopping, |ui| {
-            question_form(
-                ui,
-                l,
-                &pending.request.agent,
-                questions,
-                drafts,
-                true,
-                pending.note.as_deref(),
-            )
-        });
-        ui.add_space(tokens::SP_8);
-        match reply {
-            Some(QuestionReply::Send(answers)) => self.answer_question(card, answers),
-            Some(QuestionReply::Cancel) => self.dismiss_question(card, l),
-            None => {}
-        }
-    }
-
     /// MCP サーバーからの質問のカード。URL の形でページを開くと決めたら、その URL を返します。
     /// `who` は頼んだエージェント（`@名前`）。エージェントの会話の中では省きます。
     fn elicitation_card(
@@ -20336,30 +20390,6 @@ impl Agent {
         match self.answer_elicitation(card, reply)? {
             elicitation::Mode::Url { url, .. } if accepted => Some(url),
             _ => None,
-        }
-    }
-
-    /// 許可の確認のカード。中身を見ずに許すことにならないよう、コマンドや変更をそのまま出します。
-    fn permission_card(&mut self, view: &mut AgentView, ui: &mut Ui, l: &L10n) {
-        let stopping = self.stopping();
-        let Some(request) = self.pending_permission.as_ref() else {
-            return;
-        };
-        let card = request.number;
-        let deny_reason = view.deny_reason.of(card, String::new);
-        let answer = stopping_guard(ui, stopping, |ui| {
-            permission_form(
-                ui,
-                l,
-                &request.agent,
-                request.description.as_deref(),
-                &request.detail,
-                deny_reason,
-            )
-        });
-        ui.add_space(tokens::SP_8);
-        if let Some(answer) = answer {
-            self.answer_permission(card, answer);
         }
     }
 }
@@ -24013,6 +24043,7 @@ mod tests {
     use crate::judge::TaskSource;
     use crate::part::Cited;
     use crate::remote_app::SendOutcome;
+    use crate::runtime::Request;
     use crate::runtime::{Message, ProviderSession};
     use crate::store::Entry;
     use crate::worktree;
@@ -25116,7 +25147,7 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
         app.select_agent(0);
-        app.core.agents[0].pending_permission = Some(PendingPermission {
+        app.core.agents[0].pending_permission = Some(Arc::new(PendingPermission {
             number: 1,
             agent: "x".to_owned(),
             description: None,
@@ -25128,7 +25159,7 @@ mod tests {
             origin: None,
             card: None,
             skill_call: None,
-        });
+        }));
         let mut harness = frame_harness(app);
         // フレームの時刻は決めた値で渡す。裏の仕事（起動の読み込みなど）が届いて「すぐ描き直す」が頼まれたフレームは
         // 輪の間隔を測れないので、それが収まるまで回す（回数の上限つき。時間では待たない）。
@@ -25731,7 +25762,7 @@ mod tests {
         }
         app.handle_events(0.0);
         assert!(matches!(
-            &app.agent().items[..],
+            &app.agent().items.refs()[..],
             [
                 ChatItem::Thinking(thinking),
                 ChatItem::Assistant { text, .. },
@@ -25804,7 +25835,7 @@ mod tests {
         }
         app.handle_events(0.0);
         assert!(matches!(
-            &app.agent().items[..],
+            &app.agent().items.refs()[..],
             [ChatItem::Aside(_), ChatItem::Thinking(_)]
         ));
     }
@@ -25833,7 +25864,7 @@ mod tests {
         let items = &mut app.agent_mut().items;
         // ツールは hooks の結果より上の前のまとまりに足さず、起きた順に分けて並べる。
         assert!(matches!(
-            &items[..],
+            &items.refs()[..],
             [
                 ChatItem::User(_),
                 ChatItem::Assistant { .. },
@@ -27088,7 +27119,7 @@ mod tests {
         harness.state_mut().update_public();
         assert_eq!(harness.state().agent_state(0), Activity::Browser);
         // 許可を待っている間にブラウザの頼みも来ていたら、確認待ちを先に出す。
-        harness.state_mut().core.agents[0].pending_permission = Some(PendingPermission {
+        harness.state_mut().core.agents[0].pending_permission = Some(Arc::new(PendingPermission {
             number: 1,
             agent: "x".to_owned(),
             description: None,
@@ -27100,7 +27131,7 @@ mod tests {
             origin: None,
             card: None,
             skill_call: None,
-        });
+        }));
         harness.state_mut().update_public();
         assert_eq!(harness.state().agent_state(0), Activity::Waiting);
         assert_eq!(
@@ -27270,7 +27301,7 @@ mod tests {
         };
         app.agent_mut().workflows.insert(
             "wf".to_owned(),
-            WorkflowView {
+            Arc::new(WorkflowView {
                 name: "review".to_owned(),
                 status: "running".to_owned(),
                 progress: Progress {
@@ -27282,7 +27313,7 @@ mod tests {
                         agent("verify:b", "Verify", "failed"),
                     ],
                 },
-            },
+            }),
         );
         app.tab = WorkbenchTab::Tasks;
         app.task_open = Some(tasks::TaskId {
@@ -28896,7 +28927,7 @@ mod tests {
                     skill_call: None,
                 };
                 app.core
-                    .answer_delivery(0, Answered::Permission(Box::new(pending), answer));
+                    .answer_delivery(0, Answered::Permission(Arc::new(pending), answer));
             }
             app.core.agents[0]
                 .permissions
@@ -28986,7 +29017,7 @@ mod tests {
                 skill_call: None,
             };
             app.core
-                .answer_delivery(index, Answered::Permission(Box::new(pending), answer));
+                .answer_delivery(index, Answered::Permission(Arc::new(pending), answer));
         };
         // 許したあと、起動する前に、同じエージェントか別のエージェントのカードを断る。
         for denier in [1, 2] {
@@ -30339,7 +30370,7 @@ mod tests {
                     app.agent()
                         .pending_permission
                         .as_ref()
-                        .map(remote_permission_id)
+                        .map(|card| remote_permission_id(card))
                 },
                 json!({ "kind": "ask_permission", "reply": "allow" }),
             ),
@@ -30365,7 +30396,7 @@ mod tests {
                     app.agent()
                         .pending_question
                         .as_ref()
-                        .map(remote_question_id)
+                        .map(|card| remote_question_id(card))
                 },
                 json!({ "kind": "ask_question", "reply": "cancel" }),
             ),
@@ -30765,8 +30796,8 @@ mod tests {
         let items = app.agent().items.len();
         app.handle_events(0.0);
         let woken = |app: &TanacodeApp| {
-            app.agent().items[items..]
-                .iter()
+            let rows = app.agent().items.iter().skip(items);
+            rows
                 .filter(|item| matches!(item, ChatItem::Notice { text, .. } if text.contains("Asking the agent to continue")))
                 .count()
         };
@@ -31024,18 +31055,17 @@ mod tests {
         hub.finish_login("remote", ticket.attempt, Ok(()));
         harness.run_steps(3);
         let notices = |harness: &Harness<'_, TanacodeApp>| {
-            harness.state().agent().items[items..]
-                .iter()
-                .filter(|item| {
-                    matches!(
-                        item,
-                        ChatItem::Notice {
-                            kind: NoticeKind::Info,
-                            ..
-                        }
-                    )
-                })
-                .count()
+            let rows = harness.state().agent().items.iter().skip(items);
+            rows.filter(|item| {
+                matches!(
+                    item,
+                    ChatItem::Notice {
+                        kind: NoticeKind::Info,
+                        ..
+                    }
+                )
+            })
+            .count()
         };
         harness.state_mut().handle_events(0.0);
         harness.run_steps(3);
@@ -32205,7 +32235,7 @@ mod tests {
             app.core.l.t("update_queued_header")
         );
         // 圧縮も始めない。
-        app.compact_now(2.0);
+        app.compact_now();
         assert!(!app.agent().busy);
         // 閉じて、起動し直した（続きの予約が送られるまで、受け箱は止める）。
         app.prepare_quit();
@@ -32384,7 +32414,7 @@ mod tests {
         answer: PermissionAnswer,
     ) {
         app.agent_mut().answered.push(Answered::Permission(
-            Box::new(PendingPermission {
+            Arc::new(PendingPermission {
                 number: 1,
                 agent: "agent".to_owned(),
                 description: None,
@@ -32462,7 +32492,7 @@ mod tests {
             let delivery = app.core.answer_delivery(
                 0,
                 Answered::Permission(
-                    Box::new(PendingPermission {
+                    Arc::new(PendingPermission {
                         number: 1,
                         agent: "agent".to_owned(),
                         description: None,
@@ -32517,7 +32547,7 @@ mod tests {
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
         // ほかの確認のカードが答えを待っている。
-        app.agent_mut().pending_permission = Some(PendingPermission {
+        app.agent_mut().pending_permission = Some(Arc::new(PendingPermission {
             number: 1,
             agent: "agent".to_owned(),
             description: None,
@@ -32529,7 +32559,7 @@ mod tests {
             origin: None,
             card: None,
             skill_call: None,
-        });
+        }));
         let invoked = crate::skills::Invoked::new("deploy", Some("now".to_owned()));
         app.agent_mut().sent_skill = Some(WaitingSkill {
             parts: UserText::Unknown,
@@ -32834,7 +32864,7 @@ mod tests {
         let call = crate::permission::SkillCall::Tool("status".to_owned());
         // モデルの `use_skill` の前処理のカード: 許しはその呼び出しに結び、モデルの呼び出しには入れない。
         app.agent_mut().answered.push(Answered::Permission(
-            Box::new(PendingPermission {
+            Arc::new(PendingPermission {
                 number: 1,
                 agent: "agent".to_owned(),
                 description: None,
@@ -32854,7 +32884,7 @@ mod tests {
         // 同じ中身でも、モデルの呼び出しのカードなら、モデルの呼び出しの許し。
         app.agent_mut().finish_run(2.0);
         app.agent_mut().answered.push(Answered::Permission(
-            Box::new(PendingPermission {
+            Arc::new(PendingPermission {
                 number: 1,
                 agent: "agent".to_owned(),
                 description: None,
@@ -33206,7 +33236,7 @@ mod tests {
         );
         // 開いたときのつなぎが、起動の確認のカードを出して待っている。
         app.agent_mut().mcp_connecting = true;
-        app.agent_mut().pending_permission = Some(PendingPermission {
+        app.agent_mut().pending_permission = Some(Arc::new(PendingPermission {
             number: 1,
             agent: "agent".to_owned(),
             description: None,
@@ -33225,7 +33255,7 @@ mod tests {
             origin: None,
             card: None,
             skill_call: None,
-        });
+        }));
         app.shown_view_mut().input = "/mcp__github__pr_review 1".to_owned();
         app.send(1.0);
         assert!(!app.agent().busy);
@@ -37650,7 +37680,8 @@ mod tests {
                 label: "Example".to_owned(),
                 text: texts[2].to_owned(),
             },
-        ];
+        ]
+        .into();
         app.select_agent(coder);
         let mut harness = harness(app);
         for text in texts {
@@ -37706,7 +37737,8 @@ mod tests {
         app.core.agents[index].items = vec![ChatItem::Assistant {
             label: "Example".to_owned(),
             text: text.to_owned(),
-        }];
+        }]
+        .into();
         app.core.channels[0].post(
             Member::Agent(coder),
             text.to_owned(),
@@ -38038,7 +38070,7 @@ mod tests {
         // 出している（子の確認は、親の会話のカードとして出る。`PendingPermission::agent` が子）。
         app.invite_new_agent(0, None, None);
         app.core.agents[1].origin_post = None;
-        app.core.agents[1].pending_permission = Some(PendingPermission {
+        app.core.agents[1].pending_permission = Some(Arc::new(PendingPermission {
             number: 1,
             agent: "Ollama · sub-model".to_owned(),
             description: Some("テストを動かします".to_owned()),
@@ -38050,18 +38082,15 @@ mod tests {
             origin: None,
             card: None,
             skill_call: None,
-        });
+        }));
         let items = inbox_items(&app);
         let key = app.core.agents[1].key.clone();
         assert_eq!(items[0].place, crate::inbox::Place::Agent(key));
         // 本文は会話の題やブランチではなく、待っている物の要約（許可の説明）
         assert_eq!(items[0].text, "テストを動かします");
         // 説明が無ければ、対象（コマンド）
-        app.core.agents[1]
-            .pending_permission
-            .as_mut()
-            .unwrap()
-            .description = None;
+        let card = app.core.agents[1].pending_permission.as_mut().unwrap();
+        Arc::get_mut(card).unwrap().description = None;
         // 説明が無ければ決まった名前（コマンドの全文は出さない）
         let text = inbox_items(&app)[0].text.clone();
         assert_eq!(text, app.core.l.t("permission_command"));
@@ -41326,7 +41355,7 @@ mod tests {
         app.agent_mut().workspace = workspace;
         app.send(0.0);
         let items = &app.agent().items;
-        let [.., ChatItem::User(shown), ChatItem::AttachedFiles(names)] = items.as_slice() else {
+        let [.., ChatItem::User(shown), ChatItem::AttachedFiles(names)] = items.refs()[..] else {
             panic!("依頼とカードが会話にありません: {}", app.last_error);
         };
         // 名前はカードで出すので、会話の文には入れない
@@ -42156,7 +42185,7 @@ mod tests {
             SendOutcome::Started
         );
         let items = &app.agent().items;
-        let [.., ChatItem::User(shown), ChatItem::AttachedFiles(names)] = items.as_slice() else {
+        let [.., ChatItem::User(shown), ChatItem::AttachedFiles(names)] = items.refs()[..] else {
             panic!("依頼とカードが会話にありません");
         };
         let (count, names) = (items.len(), names.clone());
@@ -42187,7 +42216,8 @@ mod tests {
         app.agent_mut().items = vec![
             ChatItem::User(String::new()),
             ChatItem::AttachedFiles(names.clone()),
-        ];
+        ]
+        .into();
         let conversation = app
             .core
             .remote_conversation(app.agent(), &mut HashMap::new());
@@ -44032,6 +44062,53 @@ mod tests {
         harness.run_steps(3);
     }
 
+    #[test]
+    fn 最後のチャンネルを画面からアーカイブしても落ちず_案内を出す() {
+        for case in ["channel", "thread", "agent", "header"] {
+            let dir = workspace();
+            // 「元に戻す」には、保存先が必要。
+            let data = tempfile::tempdir().unwrap();
+            let mut app = open_store(dir.path(), data.path());
+            let root =
+                app.core.channels[0].post(Member::User, "税率の件".to_owned(), None, Vec::new());
+            app.select_channel(0);
+            match case {
+                "thread" => app.open_thread(root),
+                "agent" => app.select_agent(0),
+                _ => {}
+            }
+            let mut harness = harness(app);
+            harness.run_steps(3);
+            // 場面どおりに開いていること（開けないと、"channel" と同じ場面を試すだけになる）。
+            let app = harness.state();
+            assert_eq!(app.shown_thread().is_some(), case == "thread", "{case}");
+            assert_eq!(
+                matches!(app.view(), View::Agent(_)),
+                case == "agent",
+                "{case}"
+            );
+            if case != "header" {
+                harness.get_by_label("# general").click_secondary();
+                harness.run_steps(3);
+            }
+            // 右クリックのメニューは左の列、見出しのボタンはそれより右に出る。
+            let at = labels_at(&harness, "archive")
+                .into_iter()
+                .find(|at| (at.x < SESSIONS_WIDTH.0) == (case != "header"))
+                .unwrap();
+            click_at(&mut harness, at);
+            harness.run_steps(3);
+            assert!(harness.state().core.channels.is_empty(), "{case}");
+            let heading = harness.state().core.l.t("welcome_heading");
+            harness.get_by_label(&heading);
+            // 「元に戻す」で戻した後も描ける。
+            let undo = labels_at(&harness, "undo")[0];
+            click_at(&mut harness, undo);
+            harness.run_steps(3);
+            assert_eq!(harness.state().core.channels.len(), 1, "{case}");
+        }
+    }
+
     /// 文言のキーの名前を持つ部品の場所（上から順）。
     fn labels_at(harness: &Harness<'static, TanacodeApp>, key: &str) -> Vec<egui::Pos2> {
         let label = harness.state().core.l.t(key);
@@ -44167,7 +44244,8 @@ mod tests {
             reply("前半の返事です。"),
             ChatItem::Tools(Vec::new()),
             reply("後半の返事です。@front と `src/a.rs` も見ました。"),
-        ];
+        ]
+        .into();
         app.core.agents[0].stamp_items();
         app.select_agent(0);
         app
@@ -44258,7 +44336,7 @@ mod tests {
                 .items
                 .insert(4 + number, ChatItem::User(format!("間の依頼 {number}")));
         }
-        app.core.agents[0].item_marks = std::mem::take(&mut app.core.agents[0].item_marks)
+        *app.core.agents[0].item_marks = std::mem::take(&mut *app.core.agents[0].item_marks)
             .into_iter()
             .map(|(at, mark)| (if at >= 4 { at + 60 } else { at }, mark))
             .collect();
@@ -45000,7 +45078,8 @@ mod tests {
                 app.core.agents[0].items = vec![ChatItem::Assistant {
                     label: "モデル".to_owned(),
                     text: table.to_owned(),
-                }];
+                }]
+                .into();
                 app.core.agents[0].stamp_items();
             } else {
                 app.select_channel(0);
@@ -45080,7 +45159,8 @@ mod tests {
                 app.core.agents[0].items = vec![ChatItem::Assistant {
                     label: "モデル".to_owned(),
                     text: table.to_owned(),
-                }];
+                }]
+                .into();
                 app.core.agents[0].stamp_items();
             } else {
                 app.select_channel(0);
@@ -45647,7 +45727,8 @@ mod tests {
                 text: long.clone(),
             },
             ChatItem::User("まだ引用していない".to_owned()),
-        ];
+        ]
+        .into();
         app.select_agent(0);
         app.save_agent(0);
         let key = app.core.agents[0].key.clone();
@@ -45690,7 +45771,10 @@ mod tests {
         app.core.l = L10n::load(true);
         app.update_public();
         assert!(app.read_conversation(0));
-        let kept: Vec<_> = app.core.agents[0].item_marks.clone().into_iter().collect();
+        let kept: Vec<_> = (*app.core.agents[0].item_marks)
+            .clone()
+            .into_iter()
+            .collect();
         let mark = store::EntryMark {
             id: Some(first.clone()),
             ..Default::default()
@@ -47292,7 +47376,8 @@ mod tests {
         app.core.agents[0].items = vec![ChatItem::Assistant {
             label: "モデル".to_owned(),
             text: long.clone(),
-        }];
+        }]
+        .into();
         app.core.agents[0].stamp_items();
         let key = app.core.agents[0].key.clone();
         phone_opens(&app, &key);
@@ -47336,7 +47421,8 @@ mod tests {
                 label: "モデル".to_owned(),
                 text: reply.to_owned(),
             },
-        ];
+        ]
+        .into();
         app.core.agents[0].stamp_items();
         app.select_agent(0);
         let key = app.core.agents[0].key.clone();
@@ -47632,11 +47718,14 @@ mod tests {
         assert_eq!(conversation::clock_text(5.4), "0:05");
         assert_eq!(conversation::clock_text(65.0), "1:05");
         assert_eq!(conversation::clock_text(3720.0), "1:02:00");
-        assert_eq!(working_phase(&[], false, &l), vec!["応答を待っています"]);
-        let writing = [ChatItem::Assistant {
+        assert_eq!(
+            working_phase(&ChatItems::new(), false, &l),
+            vec!["応答を待っています"]
+        );
+        let writing = ChatItems::from(vec![ChatItem::Assistant {
             label: String::new(),
             text: "abcdefgh".to_owned(),
-        }];
+        }]);
         assert_eq!(
             working_phase(&writing, false, &l),
             vec!["応答を作成しています", "約 2 トークン"]
@@ -47645,7 +47734,7 @@ mod tests {
             working_phase(&writing, true, &l),
             vec!["会話を圧縮しています"]
         );
-        let tools = [ChatItem::Tools(vec![ToolRow {
+        let tools = ChatItems::from(vec![ChatItem::Tools(vec![ToolRow {
             id: "1".to_owned(),
             name: "run_command".to_owned(),
             kind: ToolKind::Execute,
@@ -47658,7 +47747,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             judged: Vec::new(),
-        }])];
+        }])]);
         assert!(working_phase(&tools, false, &l).is_empty());
     }
 
@@ -57275,7 +57364,7 @@ mod tests {
             let delivery = app.core.answer_delivery(
                 0,
                 Answered::Permission(
-                    Box::new(PendingPermission {
+                    Arc::new(PendingPermission {
                         number: 1,
                         agent: "agent".to_owned(),
                         description: None,
@@ -57581,7 +57670,12 @@ mod tests {
                 },
                 &l,
             );
-            let description = agent.pending_permission.unwrap().description.unwrap();
+            let description = agent
+                .pending_permission
+                .unwrap()
+                .description
+                .clone()
+                .unwrap();
             assert_eq!(
                 description,
                 // 待つ長さ（分）は `ASK_TIMEOUT` から差し込む。
@@ -59845,7 +59939,7 @@ mod tests {
             (
                 "許可に答える",
                 Box::new(move |app| {
-                    app.agent_mut().pending_permission = Some(command());
+                    app.agent_mut().pending_permission = Some(Arc::new(command()));
                     app.agent_mut()
                         .answer_shown_permission(PermissionAnswer::Allow);
                     app.deliver_answers(0.0);
@@ -59855,7 +59949,7 @@ mod tests {
             (
                 "質問に答える",
                 Box::new(|app| {
-                    app.agent_mut().pending_question = Some(PendingQuestion {
+                    app.agent_mut().pending_question = Some(Arc::new(PendingQuestion {
                         number: 1,
                         note: None,
                         request: question::Asked {
@@ -59864,7 +59958,7 @@ mod tests {
                         },
                         origin: None,
                         card: None,
-                    });
+                    }));
                     app.agent_mut()
                         .answer_shown_question(vec![question::Answer {
                             question: "Which?".to_owned(),
@@ -60118,7 +60212,7 @@ mod tests {
             let dir = workspace();
             let mut app = empty_app(false, dir.path());
             app.select_agent(0);
-            app.agent_mut().pending_permission = Some(PendingPermission {
+            app.agent_mut().pending_permission = Some(Arc::new(PendingPermission {
                 number: 1,
                 agent: "x".to_owned(),
                 description: None,
@@ -60130,8 +60224,8 @@ mod tests {
                 origin: None,
                 card: None,
                 skill_call: None,
-            });
-            app.agent_mut().pending_question = Some(PendingQuestion {
+            }));
+            app.agent_mut().pending_question = Some(Arc::new(PendingQuestion {
                 number: 1,
                 note: None,
                 request: question::Asked {
@@ -60152,7 +60246,7 @@ mod tests {
                 },
                 origin: None,
                 card: None,
-            });
+            }));
             let question = app.agent_mut().pending_question.take();
             let mut harness = harness_sized(app, egui::vec2(1440.0, 600.0));
             harness.run_steps(6);
@@ -62317,7 +62411,7 @@ mod tests {
             &l,
         );
         assert!(matches!(
-            app.core.agents[index].items.as_slice(),
+            app.core.agents[index].items.refs()[..],
             [ChatItem::SentFiles(_)]
         ));
         // エージェントの会話を見る
@@ -62833,6 +62927,19 @@ mod tests {
             (
                 delivery(user, &[user, agent], bundle(&[agent, user])),
                 other(),
+            ),
+            (
+                delivery(user, &[user, agent], bundle(&[user, agent])),
+                other(),
+            ),
+            // 束の途中の投稿が 1 件でも見つからなければ、だれの文か分からないので、アプリの知らせとみなす。
+            (
+                delivery(user, &[user, "none"], bundle(&[user, "none"])),
+                Task::App,
+            ),
+            (
+                delivery(user, &[agent, "none", user], bundle(&[agent, "none", user])),
+                Task::App,
             ),
             (
                 delivery("", &[], typed),

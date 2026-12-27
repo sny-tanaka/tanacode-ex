@@ -413,7 +413,7 @@ mod tests {
         let mut workflows = HashMap::new();
         workflows.insert(
             "w".to_owned(),
-            WorkflowView {
+            Arc::new(WorkflowView {
                 name: "review-changes".to_owned(),
                 status: "running".to_owned(),
                 progress: crate::workflow::Progress {
@@ -421,7 +421,7 @@ mod tests {
                     logs: Vec::new(),
                     agents: vec![agent("done"), agent("cached"), agent("running")],
                 },
-            },
+            }),
         );
         let none = HashSet::new();
         // 動いている間: 動いているエージェントを数え、中身もぐるぐる。
@@ -467,7 +467,9 @@ mod tests {
             AgentRun::Stopped
         );
         // 保存が failed なら、ツールの行に関わらず「失敗」（会話のカードと同じ）。
-        workflows.get_mut("w").unwrap().status = "failed".to_owned();
+        Arc::get_mut(workflows.get_mut("w").unwrap())
+            .unwrap()
+            .status = "failed".to_owned();
         let tasks = collect(&items, &workflows, &[], &none, 30.0);
         assert_eq!(tasks[0].state, TaskState::Failed);
     }

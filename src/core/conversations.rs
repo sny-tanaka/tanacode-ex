@@ -168,6 +168,36 @@ impl Core {
             || agent.live.in_foreign_turn()
     }
 
+    /// 画面に出している会話を、公開する会話にします（順番は `shown` のとおり。重なりは除く）。加えた行の時刻も、ここで付けます。
+    fn set_shown_talks(&mut self, shown: &[String]) {
+        let mut keys: Vec<&String> = Vec::with_capacity(shown.len());
+        for key in shown {
+            // 無くなったエージェントは除く。
+            if !keys.contains(&key) && self.agent_index(key).is_some() {
+                keys.push(key);
+            }
+        }
+        if !self.shown_talks.iter().eq(keys.iter().copied()) {
+            self.shown_talks = keys.into_iter().cloned().collect();
+        }
+        for at in 0..self.agents.len() {
+            let agent = &self.agents[at];
+            // 毎回通るので、付ける物があるときだけ借りる。
+            if agent.item_times.len() != agent.items.len() && self.shown_talks.contains(&agent.key)
+            {
+                self.agents[at].stamp_items();
+            }
+        }
+    }
+
+    /// エージェントの会話を開いたので、次の `Core::step` を待たずに公開する会話に加えます。
+    pub(super) fn show_talk(&mut self, index: usize) {
+        let key = &self.agents[index].key;
+        if !self.shown_talks.contains(key) {
+            self.shown_talks.push(key.clone());
+        }
+    }
+
     /// しばらく使わなかった会話をメモリから外します（先に保存し、保存できなければ外さない）。DB を持たないとき
     /// （読み戻せないとき）は外しません。次に外す会話があれば、それまでの時間を返します（画面が描き直しを頼む）。
     pub(crate) fn release_conversations(
@@ -175,6 +205,7 @@ impl Core {
         now: f64,
         open: &OpenConversations,
     ) -> Option<Duration> {
+        self.set_shown_talks(&open.shown);
         self.db.as_ref()?;
         // いちばん早く外す会話までの秒数。
         let mut next: Option<f64> = None;

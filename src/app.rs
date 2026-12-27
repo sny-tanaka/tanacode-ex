@@ -34015,6 +34015,24 @@ mod tests {
     }
 
     #[test]
+    fn 接続を待つ間に入力欄を書き換えたら_つながっても送らず_書いた文を残す() {
+        let dir = workspace();
+        let mut app = ollama_app(dir.path());
+        app.select_agent(0);
+        app.shown_view_mut().input = "/mcp__github__pr_review 1".to_owned();
+        app.agent_mut().connect_wait = Some(1);
+        app.shown_view_mut().waiting_prompt = Some((1, "/mcp__github__pr_review 1".to_owned()));
+        app.agent_mut().mcp_connecting = true;
+        app.shown_view_mut().input = "/mcp__github__pr_review 12".to_owned();
+        connect_review_prompt(&mut app);
+        app.finish_mcp_connect(0, 1.0);
+        assert!(!app.agent().busy);
+        assert!(app.agent().inbox.is_empty());
+        assert!(app.shown_view().waiting_prompt.is_none());
+        assert_eq!(app.shown_view().input, "/mcp__github__pr_review 12");
+    }
+
+    #[test]
     fn 入力欄の_at_でファイルと並べて_mcp_の_resource_を出し_選ぶとサーバーと_uri_を入れる() {
         let (mut app, _answered, _dir) = sample_app(false);
         app.select_agent(0);

@@ -92,7 +92,7 @@ pub(crate) use delivery::{
 pub(crate) use delivery::{SKILL_HEAD, of_delivery, unmentioned_note};
 #[cfg(test)]
 pub(crate) use events::answers_without_conversation;
-pub(crate) use exports::ExportDialog;
+pub(crate) use exports::{ExportDialog, entries_with_notes};
 pub(crate) use imports::{PhoneImport, import_folder};
 pub(crate) use members::{
     ArchiveCause, Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,

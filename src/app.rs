@@ -2144,7 +2144,9 @@ impl TanacodeApp {
     /// 「フォルダの外」の一覧の行での操作を、見ているエージェントに当てます。
     fn outside_action(&mut self, action: crate::explorer::OutsideAction) {
         use crate::explorer::OutsideAction;
-        let index = self.current();
+        let Some(agent) = self.current_agent().map(str::to_owned) else {
+            return;
+        };
         match action {
             OutsideAction::Open(path) => {
                 // 外のファイルは消えた・読めないことがある。黙らずに知らせる（開いた先の空のタブにしない）。
@@ -2156,21 +2158,10 @@ impl TanacodeApp {
                 self.tab = WorkbenchTab::Editor;
             }
             OutsideAction::Dismiss(path) => {
-                let before = self.core.agents[index].outside_files.len();
-                self.core.agents[index]
-                    .outside_files
-                    .retain(|entry| entry.path != path);
-                if self.core.agents[index].outside_files.len() != before {
-                    self.save_outside_files(index);
-                }
+                self.request(Command::Talk(TalkCommand::DismissOutside { agent, path }));
             }
             OutsideAction::AddFolder(path) => {
-                let Some(workspace) = self.core.agents[index].workspace.clone() else {
-                    self.notify_error(self.public.l.t("added_folder_no_workspace"));
-                    return;
-                };
-                let added = self.add_folder_path(index, &workspace, &path);
-                self.tell_folder_failure(added);
+                self.request(Command::Talk(TalkCommand::AddFolder { agent, path }));
             }
         }
     }
@@ -2540,9 +2531,7 @@ impl TanacodeApp {
     }
 
     fn stop_task(&mut self, id: &tasks::TaskId) {
-        self.on_core(|core| core.stop_task(id));
-        // 一覧は、止めている途中の表示に変える。
-        self.task_cache = None;
+        self.request(Command::Talk(TalkCommand::StopTask(id.clone())));
     }
 
     fn add_folder_path(
@@ -2599,10 +2588,6 @@ impl TanacodeApp {
         by: &Member,
     ) -> Result<Result<(), String>, PostChangeError> {
         self.on_core(|core| core.delete_post(index, post, by))
-    }
-
-    fn save_outside_files(&mut self, index: usize) {
-        self.on_core(|core| core.save_outside_files(index));
     }
 
     fn answer_card(&mut self, index: usize, post: &str, reply: CardReply) {
@@ -3827,13 +3812,18 @@ impl TanacodeApp {
         let Some(mut dialog) = self.exporting.take() else {
             return;
         };
-        let Some(agent) = self.core.agents.get(dialog.agent) else {
+        let public = self.snapshot();
+        let Some(agent) = public.agents.get(dialog.agent) else {
+            return;
+        };
+        let Some(talk) = public.conversation(&agent.key) else {
+            // 会話の公開を待つ。
+            self.exporting = Some(dialog);
             return;
         };
         let l = self.public.l.clone();
-        let entries = self
-            .core
-            .entries_with_notes(agent.items.iter().map(entry).collect());
+        let entries = talk.rows.iter().map(|row| entry(row)).collect();
+        let entries = crate::core::entries_with_notes(&l, entries);
         let prompts = crate::export::prompts(&entries);
         let last = prompts.len().saturating_sub(1);
         dialog.to = dialog.to.min(last);
@@ -3913,8 +3903,12 @@ impl TanacodeApp {
             )))
         });
         if response.inner == Some(DialogChoice::Confirm) {
-            let (name, html) = self.core.export_html(&dialog, &entries);
-            self.pick_export(name, html);
+            self.request(Command::Talk(TalkCommand::Export {
+                agent: agent.key.clone(),
+                from: dialog.from,
+                to: dialog.to,
+                options: dialog.options,
+            }));
         }
         if !response.close {
             self.exporting = Some(dialog);
@@ -5590,11 +5584,10 @@ impl TanacodeApp {
         let l = &self.public.l;
         let now = store::now_secs();
         // メンバーがいなくなっていたら、記録したときの名前（カードの `label`）を出す。
-        let name = self
-            .core
-            .agent_index(member)
-            .map(|index| self.core.agents[index].name.clone())
-            .unwrap_or_else(|| label.to_owned());
+        let public = self.snapshot();
+        let name = public
+            .agent(member)
+            .map_or(label, |agent| agent.name.as_str());
         let rows: Vec<conversation::MasterLogRow> = entries
             .iter()
             .map(|entry| conversation::MasterLogRow {
@@ -5616,7 +5609,7 @@ impl TanacodeApp {
             ui,
             l,
             ui.scope_id().with(("master_log", &post.id)),
-            &name,
+            name,
             &rows,
         );
     }
@@ -6337,7 +6330,9 @@ impl TanacodeApp {
 
     /// 選んでいるエージェントのコンテキストの量（トークンの見積もり）と、コンテキストの大きさ。
     fn context_usage(&self) -> (usize, usize) {
-        self.core.context_usage_of(self.current())
+        let public = self.snapshot();
+        let context = self.current_agent().and_then(|key| public.context(key));
+        context.map_or((0, 0), |context| (context.tokens, context.window))
     }
 
     /// MCP のつなぎが終わった。つながるのを待っていた `/mcp__…` があり、入力欄がそのままなら、送り直します（今度は
@@ -10504,11 +10499,12 @@ impl TanacodeApp {
     /// 確認のカードで「このセッションでは確認しない」とした物の一覧と、取り消すボタン。無ければ何も出しません。
     fn remembered_permissions(&mut self, ui: &mut Ui, index: usize) {
         use crate::permission::Remembered;
-        let permissions = self.core.agents[index].permissions.clone();
-        let mut permissions = permissions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let items = permissions.remembered();
+        let public = self.snapshot();
+        let Some(agent) = public.agents.get(index) else {
+            return;
+        };
+        let items = agent.talk.permissions.remembered();
+        let mut forgotten = None;
         if items.is_empty() {
             return;
         }
@@ -10554,7 +10550,7 @@ impl TanacodeApp {
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     let label = self.public.l.t("session_allowed_remove");
                     if icon_button(ui, Icon::Close, ButtonStyle::Small, &label, true).clicked() {
-                        permissions.forget(item);
+                        forgotten = Some(item.clone());
                     }
                     ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
                         // 何行になっても、アイコンは × と同じ高さに置く。
@@ -10576,6 +10572,12 @@ impl TanacodeApp {
                     });
                 });
             });
+        }
+        if let Some(item) = forgotten {
+            self.request(Command::Talk(TalkCommand::ForgetPermission {
+                agent: agent.key.clone(),
+                item,
+            }));
         }
     }
 
@@ -11801,7 +11803,9 @@ impl TanacodeApp {
     /// 同じフレームの中ではそれを使い回します。裏のコマンドの出力は最後の行だけを写します（`Background::brief`）。
     fn agent_tasks(&mut self, ui: &Ui) -> std::rc::Rc<Vec<tasks::Task>> {
         let pass = ui.ctx().cumulative_pass_nr();
-        let key = self.agent().key.clone();
+        let Some(key) = self.current_agent().map(str::to_owned) else {
+            return Default::default();
+        };
         if let Some((cached_pass, cached_key, list)) = &self.task_cache
             && *cached_pass == pass
             && *cached_key == key
@@ -11809,20 +11813,19 @@ impl TanacodeApp {
             return list.clone();
         }
         let now = ui.input(|input| input.time);
-        // 終わった（止まった）ものは「止めている途中」から外す。
-        let background = &self.core.background;
-        self.core
-            .task_stopping
-            .retain(|id| background.is_running(id));
-        let list = std::rc::Rc::new(self.core.tasks_of(self.current(), now));
+        let list = std::rc::Rc::new(self.snapshot().tasks_of(&key, now));
         self.task_cache = Some((pass, key, list.clone()));
         list
     }
 
     /// 「タスク」のパネル: 選んでいるエージェントの裏のコマンド・ワークフロー・委任を、実行中と終わったものに分けて並べる。
     fn tasks_tab(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
+        let Some(agent) = self.current_agent().and_then(|key| public.agent(key)) else {
+            return;
+        };
         ui.spacing_mut().item_spacing = Vec2::ZERO;
-        let owner = format!("@{}", self.agent().name);
+        let owner = format!("@{}", agent.name);
         list::panel_header(
             ui,
             Icon::Parent,
@@ -11836,8 +11839,8 @@ impl TanacodeApp {
             ui.ctx().request_repaint_after(TASK_TICK);
         }
         let l = self.public.l.clone();
-        let agent = self.agent();
-        let background = &self.core.background;
+        let talk = public.conversation(&agent.key);
+        let background = &public.background;
         // 開いたカードの中身だけを読む（コマンドは出力の終わりの数行、ワークフローはエージェントの一覧）。
         let detail = |id: &tasks::TaskId| -> tasks::Detail {
             match id.kind {
@@ -11849,11 +11852,10 @@ impl TanacodeApp {
                         .map(|line| (None, line))
                         .collect(),
                 ),
-                tasks::TaskKind::Workflow => agent
-                    .workflows
-                    .get(&id.id)
-                    .and_then(|view| {
-                        let row = agent.tool_row(&id.id)?;
+                tasks::TaskKind::Workflow => talk
+                    .and_then(|talk| {
+                        let view = talk.workflows.get(&id.id)?;
+                        let row = talk.tool_row(&id.id)?;
                         Some(tasks::workflow_flow(view, flow_state(view, row)))
                     })
                     .unwrap_or(tasks::Detail::Lines(Vec::new())),
@@ -11873,15 +11875,18 @@ impl TanacodeApp {
     /// 入力欄の上のやることのトレイ（tanacode の TodoPanel に当たるもの）。選んでいるエージェントのメモの
     /// 「やること」のうち、まだ済んでいないリストの進み具合を出す。読み直すのはメモが書き換わったときだけ。
     fn todo_tray(&mut self, ui: &mut Ui) {
-        let key = self.agent().key.clone();
-        let revision = self.core.memo.revision();
+        let Some(key) = self.current_agent().map(str::to_owned) else {
+            return;
+        };
+        let memo = self.snapshot().talk.memo.clone();
+        let revision = memo.revision();
         let fresh = self
             .todo_cache
             .as_ref()
             .is_some_and(|(cached, seen, _)| cached == &key && *seen == revision);
         if !fresh {
-            let lists = self.core.memo.lists(&key, false).unwrap_or_default();
-            self.todo_cache = Some((key, revision, memo::todo_progress(&lists)));
+            let lists = memo.lists(&key, false).unwrap_or_default();
+            self.todo_cache = Some((key, revision, crate::memo::todo_progress(&lists)));
         }
         let Some((_, _, progress)) = &self.todo_cache else {
             return;
@@ -13914,12 +13919,19 @@ impl TanacodeApp {
     }
 
     fn context_tab(&mut self, ui: &mut Ui) {
-        let mut items = crate::context_view::items(&self.agent().history);
+        let public = self.snapshot();
+        let Some(agent) = self.current_agent().and_then(|key| public.agent(key)) else {
+            return;
+        };
+        let mut items = public
+            .context(&agent.key)
+            .map(|context| context.items.to_vec())
+            .unwrap_or_default();
         if self.context_by_size {
             items.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.order.cmp(&b.order)));
         }
         let (tokens, window) = self.context_usage();
-        let auto_compact = self.core.settings.auto_compact;
+        let auto_compact = public.settings.auto_compact;
         let largest = items
             .iter()
             .map(|item| item.tokens)
@@ -13930,7 +13942,7 @@ impl TanacodeApp {
         let by_size = self.public.l.t("context_sort_size");
         let by_order = self.public.l.t("context_sort_order");
         let mut sort = self.context_by_size;
-        let owner = format!("@{}", self.agent().name);
+        let owner = format!("@{}", agent.name);
         list::panel_header(
             ui,
             Icon::Context,
@@ -14008,8 +14020,13 @@ impl TanacodeApp {
     }
 
     fn memo_tab(&mut self, ui: &mut Ui) {
-        let key = self.agent().key.clone();
-        let revision = self.core.memo.revision();
+        let public = self.snapshot();
+        let Some(agent) = self.current_agent().and_then(|key| public.agent(key)) else {
+            return;
+        };
+        let key = agent.key.clone();
+        let memo = &public.talk.memo;
+        let revision = memo.revision();
         let show_closed = self.memo_view.show_closed;
         if self.memo_view.loaded.as_ref() != Some(&(key.clone(), revision, show_closed)) {
             let same_agent = self
@@ -14017,11 +14034,11 @@ impl TanacodeApp {
                 .loaded
                 .as_ref()
                 .is_some_and(|(loaded, ..)| loaded == &key);
-            self.memo_view.lists = self.core.memo.lists(&key, show_closed).unwrap_or_default();
+            self.memo_view.lists = memo.lists(&key, show_closed).unwrap_or_default();
             if same_agent {
                 let open: Vec<i64> = self.memo_view.open.keys().copied().collect();
                 for card in open {
-                    let notes = self.core.memo.notes(card).unwrap_or_default();
+                    let notes = memo.notes(card).unwrap_or_default();
                     self.memo_view.open.insert(card, notes);
                 }
             } else {
@@ -14030,7 +14047,7 @@ impl TanacodeApp {
             self.memo_view.loaded = Some((key, revision, show_closed));
         }
         ui.spacing_mut().item_spacing = Vec2::ZERO;
-        let owner = format!("@{}", self.agent().name);
+        let owner = format!("@{}", agent.name);
         list::panel_header(
             ui,
             Icon::Checklist,
@@ -14079,12 +14096,12 @@ impl TanacodeApp {
         if let Some(card) = toggle
             && self.memo_view.open.remove(&card).is_none()
         {
-            let notes = self.core.memo.notes(card).unwrap_or_default();
+            let notes = memo.notes(card).unwrap_or_default();
             self.memo_view.open.insert(card, notes);
         }
         let result = match (remove, list_change) {
             (Some((card, removed)), _) => {
-                let result = self.core.memo.set_card_removed(card, removed);
+                let result = memo.set_card_removed(card, removed);
                 if removed && result.is_ok() {
                     self.toasts.undoable(
                         Icon::Close,
@@ -14094,7 +14111,7 @@ impl TanacodeApp {
                 }
                 result
             }
-            (_, Some((list, deleted))) => self.core.memo.set_list_deleted(list, deleted),
+            (_, Some((list, deleted))) => memo.set_list_deleted(list, deleted),
             _ => Ok(()),
         };
         if let Err(error) = result {
@@ -14106,12 +14123,10 @@ impl TanacodeApp {
     /// セッションを見ていればそのエージェントのチャンネル。受信箱なら、最後に選んでいたエージェントのチャンネル
     /// （作業台はそのまま残す）。
     fn overview_channel(&self) -> Option<(String, String)> {
-        let channel = match self.view() {
-            View::Channel(index) => self.core.channels.get(index),
-            View::Agent(_) | View::Inbox | View::Threads | View::Drafts => {
-                let id = &self.core.agents.get(self.current())?.channel;
-                self.core.channels.iter().find(|channel| &channel.id == id)
-            }
+        let public = self.snapshot();
+        let channel = match self.open_channel() {
+            Some(id) => public.channel(id),
+            None => public.channel(&public.agent(self.current_agent()?)?.channel),
         }?;
         Some((channel.id.clone(), channel.name.clone()))
     }
@@ -14126,7 +14141,15 @@ impl TanacodeApp {
                 .show(ui);
             return;
         };
-        let revision = self.core.memo.revision();
+        let public = self.snapshot();
+        let memo = &public.talk.memo;
+        let who = |id: &str| match id {
+            channel_memo::USER => public.settings.user_name.clone(),
+            _ => public
+                .agent(id)
+                .map_or_else(|| id.to_owned(), |agent| agent.name.clone()),
+        };
+        let revision = memo.revision();
         let show_closed = self.overview_view.show_closed;
         if self.overview_view.loaded.as_ref() != Some(&(channel.clone(), revision, show_closed)) {
             let same_channel = self
@@ -14135,11 +14158,11 @@ impl TanacodeApp {
                 .as_ref()
                 .is_some_and(|(loaded, ..)| loaded == &channel);
             self.overview_view.cards =
-                channel_memo::cards(&self.core.memo, &channel, show_closed).unwrap_or_default();
+                channel_memo::cards(memo, &channel, show_closed).unwrap_or_default();
             if same_channel {
                 let open: Vec<i64> = self.overview_view.open.keys().copied().collect();
                 for card in open {
-                    let notes = channel_memo::notes(&self.core.memo, card).unwrap_or_default();
+                    let notes = channel_memo::notes(memo, card).unwrap_or_default();
                     self.overview_view.open.insert(card, notes);
                 }
             } else {
@@ -14169,14 +14192,14 @@ impl TanacodeApp {
         for card in &self.overview_view.cards {
             for id in std::iter::once(&card.author).chain(card.assignee.as_ref()) {
                 if !names.contains_key(id) {
-                    names.insert(id.clone(), self.core.overview_who(id));
+                    names.insert(id.clone(), who(id));
                 }
             }
         }
         for notes in self.overview_view.open.values() {
             for note in notes {
                 if !names.contains_key(&note.author) {
-                    names.insert(note.author.clone(), self.core.overview_who(&note.author));
+                    names.insert(note.author.clone(), who(&note.author));
                 }
             }
         }
@@ -14207,16 +14230,16 @@ impl TanacodeApp {
         let result = match action {
             OverviewAction::Toggle(card) => {
                 if self.overview_view.open.remove(&card).is_none() {
-                    let notes = channel_memo::notes(&self.core.memo, card).unwrap_or_default();
+                    let notes = channel_memo::notes(memo, card).unwrap_or_default();
                     self.overview_view.open.insert(card, notes);
                 }
                 Ok(())
             }
             OverviewAction::Check(card, checked) => {
-                channel_memo::set_checked_by_user(&self.core.memo, card, checked)
+                channel_memo::set_checked_by_user(memo, card, checked)
             }
             OverviewAction::Remove(card, removed) => {
-                let result = channel_memo::set_removed_by_user(&self.core.memo, card, removed);
+                let result = channel_memo::set_removed_by_user(memo, card, removed);
                 if removed && result.is_ok() {
                     self.toasts.undoable(
                         Icon::Close,
@@ -14233,9 +14256,7 @@ impl TanacodeApp {
                 Ok(())
             }
             OverviewAction::Save => match self.overview_view.editing.take() {
-                Some((card, title, body)) => {
-                    channel_memo::edit_by_user(&self.core.memo, card, &title, &body)
-                }
+                Some((card, title, body)) => channel_memo::edit_by_user(memo, card, &title, &body),
                 None => Ok(()),
             },
             OverviewAction::Cancel => {
@@ -14248,7 +14269,7 @@ impl TanacodeApp {
                     .drafts
                     .remove(&(channel.clone(), section.as_str()))
                     .unwrap_or_default();
-                channel_memo::add_by_user(&self.core.memo, &channel, section, &title)
+                channel_memo::add_by_user(memo, &channel, section, &title)
             }
             OverviewAction::Thread(root) => {
                 self.go_to(&channel, Some(root));
@@ -17966,10 +17987,10 @@ impl TanacodeApp {
         edge: status_ui::BannerEdge,
         open: bool,
     ) -> bool {
-        let who = self
-            .core
-            .agent_index(agent)
-            .map(|index| format!(" · @{}", self.core.agents[index].name))
+        let public = self.snapshot();
+        let who = public
+            .agent(agent)
+            .map(|agent| format!(" · @{}", agent.name))
             .unwrap_or_default();
         let note = format!("{}{who}", self.public.l.t("browser_ask_title"));
         let open_label = self.public.l.t("browser_open");
@@ -18013,7 +18034,7 @@ impl TanacodeApp {
         };
         if let Some(done) = answer {
             let reason = std::mem::take(&mut self.browser_ask_reason);
-            self.core.browsers.answer_ask(agent, ask.id, done, &reason);
+            public.browsers.answer_ask(agent, ask.id, done, &reason);
         }
         open && clicked == Some(0)
     }
@@ -18077,8 +18098,9 @@ impl TanacodeApp {
             None => None,
         };
         if let Some(answer) = answer {
-            let handle = self.core.rt.handle().clone();
-            self.core.browsers.answer_login(&handle, login.id, answer);
+            let public = self.snapshot();
+            let runtime = &public.runtime;
+            public.browsers.answer_login(runtime, login.id, answer);
         }
     }
 
@@ -41599,7 +41621,9 @@ mod tests {
         attach_now(&mut app, key, &[source]);
         app.send(0.0);
         let agent = app.agent();
-        let note = app.core.files_note(&["chat-1~server.log".to_owned()]);
+        let note = app
+            .core
+            .with_files_note("", &["chat-1~server.log".to_owned()]);
         assert_eq!(agent.title.as_deref(), Some(note.as_str()));
         let at = agent.items.len() - 2;
         assert!(matches!(&agent.items[at], ChatItem::User(text) if text.is_empty()));

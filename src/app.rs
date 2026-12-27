@@ -32,7 +32,7 @@ use crate::core::{
     ChannelsCommand, ChannelsEffect, ConnectionDraft, InputCommand, InputEffect, InputPlace,
     ListsCommand, ListsEffect, NewMember, QuitCommand, ReadBottom, Returned, ReturnedFiles,
     ReturnedInput, SaveRefusal, Secret, SettingChange, SettingsCommand, SettingsEffect,
-    TalkCommand, TalkEffect, UndoAction, UndoCommand,
+    TalkCommand, TalkEffect, UndoAction, UndoCommand, WindowCommand,
 };
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
@@ -2207,14 +2207,15 @@ impl TanacodeApp {
 
     /// メンバーのアイコンを描きます。
     fn paint_avatar(&self, ui: &Ui, rect: Rect, member: &Member) {
-        let (avatar, fallback) = self.core.avatar_of(member);
+        let public = self.snapshot();
+        let (avatar, fallback) = public.avatar_of(member);
         avatar::paint(
             ui,
             rect,
             (&avatar, avatar::Shape::of(member)),
             fallback,
             &self.avatar_textures,
-            self.core.avatars_dir.as_deref(),
+            public.avatars_dir.as_deref(),
         );
     }
 
@@ -2396,10 +2397,6 @@ impl TanacodeApp {
     fn deliver(&mut self, index: usize, delivery: Delivery, now: f64) -> Option<String> {
         let shown = self.shown_at(now);
         self.on_core(|core| core.deliver(index, delivery, &shown))
-    }
-
-    fn os_notify(&mut self, subtitle: String, body: String, target: NoticeTarget) {
-        self.on_core(|core| core.os_notify(subtitle, body, target));
     }
 
     fn publish_with_images(
@@ -5916,9 +5913,10 @@ impl TanacodeApp {
         while let Ok(target) = self.notice_clicks.1.try_recv() {
             match target {
                 NoticeTarget::Place(channel, root) => {
-                    self.core
-                        .notices
-                        .retain(|notice| notice.channel != channel || notice.root != root);
+                    self.request(Command::Window(WindowCommand::DropNotices {
+                        channel: channel.clone(),
+                        root: root.clone(),
+                    }));
                     self.go_to(&channel, root);
                 }
                 NoticeTarget::Remote => self.open_settings(SettingsPage::Remote),
@@ -10540,19 +10538,12 @@ impl TanacodeApp {
     /// 会話の列の相手が替わったら、選んだ字を捨てます。チャンネルの始まりの出来事のような、投稿の行の外の選べる字は、
     /// どの相手でも同じ位置の同じ ID なので、残すと相手の字へ選びが移ります。スレッドを開いただけ・閉じただけでは、チャンネルの側の選びを残します。
     fn drop_selection_on_switch(&mut self, ui: &Ui) {
+        let public = self.snapshot();
+        let conversation = self.open_agent().and_then(|key| public.agent(key));
         let place = ShownPlace {
-            main: match self.view() {
-                View::Channel(index) => self
-                    .core
-                    .channels
-                    .get(index)
-                    .map(|channel| virtual_rows::List::Channel(channel.id.clone())),
-                View::Agent(index) => self
-                    .core
-                    .agents
-                    .get(index)
-                    .map(|agent| virtual_rows::List::Conversation(agent.id)),
-                View::Inbox | View::Threads | View::Drafts => None,
+            main: match self.open_channel() {
+                Some(channel) => Some(virtual_rows::List::Channel(channel.to_owned())),
+                None => conversation.map(|agent| virtual_rows::List::Conversation(agent.input.id)),
             },
             thread: self.shown_thread().map(|(_, root)| root),
         };
@@ -14846,7 +14837,11 @@ impl TanacodeApp {
                 continue;
             }
             let text = self.remote_log_text(notice.kind(), notice.name());
-            self.os_notify(self.public.l.t("remote_title"), text, NoticeTarget::Remote);
+            self.request(Command::Window(WindowCommand::Notify {
+                subtitle: self.public.l.t("remote_title"),
+                body: text,
+                target: NoticeTarget::Remote,
+            }));
         }
     }
 
@@ -16680,8 +16675,11 @@ impl TanacodeApp {
         if add && let Some(index) = public.channels.iter().position(|open| open.id == id) {
             self.open_add_agents(index);
         }
-        if let Some(index) = remove.and_then(|key| position(&key)) {
-            self.archive_agent_with_undo(index, ArchiveCause::RemoveFromChannel);
+        if let Some(agent) = remove {
+            self.request(Command::Lists(ListsCommand::ArchiveAgent {
+                agent,
+                cause: ArchiveCause::RemoveFromChannel,
+            }));
         }
         // 交代は「元に戻す」付きのトーストで戻せるので、確認のダイアログは出さずにすぐ行う。
         if let Some(agent) = make_master {
@@ -18026,12 +18024,12 @@ impl TanacodeApp {
 
     fn draw_view(&mut self, ui: &mut Ui) {
         let now = ui.input(|input| input.time);
-        let entry_menu = match self.view() {
-            View::Agent(index) => self.core.agents.get(index),
-            _ => None,
-        }
-        .filter(|agent| self.agent_views.of(&agent.key).menu_item.is_some())
-        .map(|agent| agent.id);
+        let public = self.snapshot();
+        let entry_menu = self
+            .open_agent()
+            .filter(|key| self.agent_views.of(key).menu_item.is_some())
+            .and_then(|key| public.agent(key))
+            .map(|agent| agent.input.id);
         self.picked.begin(ui.ctx(), entry_menu);
         // 変換中にフォーカスが外れるか移ると、変換は終わったのに egui には何も届かないことがある（winit が送る
         // `Ime::Disabled` を egui-winit が捨てる）。
@@ -18054,10 +18052,10 @@ impl TanacodeApp {
         self.escape = composer::EscapeOwner::of(ui.ctx(), self.last_focused, composing);
         self.draw_click_shield(ui.ctx());
         // 訳は、描いた回数で見えなくなった物を取り消すので、描くときだけ進める。
-        self.core.translations.lock().next_frame();
+        public.translations.lock().next_frame();
         self.forget_row_heights(ui);
         self.sync_tabs();
-        if self.core.channels.is_empty() {
+        if public.channels.is_empty() {
             self.welcome(ui);
             self.channel_dialog(ui);
             // 最初のチャンネルを作る窓から、テンプレを作るとき。
@@ -18074,7 +18072,7 @@ impl TanacodeApp {
             .frame(chrome(tokens::pad(tokens::SP_16, 0.0)))
             .show(ui, |ui| self.titlebar(ui));
         // アップデートの区切りを待つ間は、画面の上に帯を出す（会話を読み、確認に答えられるよう、窓をふさがない）。
-        if self.core.update_wait.is_some() {
+        if public.update_wait.is_some() {
             egui::Panel::top("update_wait")
                 .frame(Frame::new().fill(theme::BG_PANEL))
                 .show(ui, |ui| self.update_wait_banner(ui, now));
@@ -19367,7 +19365,7 @@ impl eframe::App for TanacodeApp {
     }
 
     fn on_exit(&mut self) {
-        let recorded = self.core.remote_app.stall().finish();
+        let recorded = self.snapshot().dialogs.remote_link.stall.finish();
         self.save_profile_on_exit();
         self.request(Command::Quit(QuitCommand::Shutdown));
         self.show_effects();
@@ -19429,10 +19427,11 @@ impl TanacodeApp {
                 viewport.close_requested(),
             )
         });
-        if self.snapshot().leaving {
+        let public = self.snapshot();
+        if public.leaving {
             return;
         }
-        let _span = self.core.remote_app.stall().advance(hidden);
+        let _span = public.dialogs.remote_link.stall.advance(hidden);
         let now = self.clock.advance(frame);
         let stepped = self.step(now, focused, close_requested);
         self.settle_attachments();
@@ -19530,7 +19529,8 @@ impl TanacodeApp {
 
     /// 表示中のフレームを描きます。`advance` のあとに呼ばれます。
     fn show(&mut self, ui: &mut Ui) {
-        let _span = self.core.remote_app.stall().show();
+        let public = self.snapshot();
+        let _span = public.dialogs.remote_link.stall.show();
         self.open_dropped_files(ui.ctx());
         self.draw(ui);
         // 描いている間に読めなかった物の分。

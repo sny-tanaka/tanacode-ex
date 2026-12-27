@@ -10,6 +10,7 @@ mod quit;
 mod settings;
 mod talk;
 mod undo;
+mod window;
 
 pub(crate) use channels::{ChannelsCommand, ChannelsEffect};
 pub(crate) use input::{
@@ -23,6 +24,7 @@ pub(crate) use settings::{
 };
 pub(crate) use talk::{TalkCommand, TalkEffect};
 pub(crate) use undo::{UndoAction, UndoCommand};
+pub(crate) use window::WindowCommand;
 
 use super::{Core, Failure, Shown};
 
@@ -46,6 +48,8 @@ pub(crate) enum Command {
     Quit(QuitCommand),
     /// 「元に戻す」のトースト。
     Undo(UndoCommand),
+    /// ウィンドウ全体。
+    Window(WindowCommand),
 }
 
 impl Core {
@@ -62,6 +66,10 @@ impl Core {
                 Ok(())
             }
             Command::Undo(command) => self.run_undo(command, shown),
+            Command::Window(command) => {
+                self.run_window(command);
+                Ok(())
+            }
         }
     }
 }

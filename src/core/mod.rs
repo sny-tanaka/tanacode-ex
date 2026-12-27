@@ -75,7 +75,7 @@ pub(crate) use commands::{
     CLICK_SHIELD_SECS, ChannelsCommand, ChannelsEffect, Command, ConnectionDraft, InputCommand,
     InputEffect, InputPlace, ListsCommand, ListsEffect, NewMember, QuitCommand, Returned,
     ReturnedFiles, ReturnedInput, SaveRefusal, Secret, SettingChange, SettingsCommand,
-    SettingsEffect, TalkCommand, TalkEffect, UndoAction, UndoCommand,
+    SettingsEffect, TalkCommand, TalkEffect, UndoAction, UndoCommand, WindowCommand,
 };
 #[cfg(test)]
 pub(crate) use config::RestartReply;

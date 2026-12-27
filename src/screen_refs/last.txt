@@ -1,24 +1,17 @@
-app.rs advance_frame 1
 app.rs agent_key 1 共有
 app.rs archive_agent_with_undo 1 共有
 app.rs archive_channel_with_undo 1 共有
 app.rs command 1 共有
 app.rs current_agent 1 共有
-app.rs draw_view 7
-app.rs drop_selection_on_switch 2
-app.rs finish_screen_jobs 1
+app.rs draw_view 3
 app.rs go_online 1 共有
 app.rs on_core 2 共有
-app.rs on_exit 1
 app.rs open_channel 1 共有
-app.rs os_notify 1 共有
-app.rs paint_avatar 2 共有
 app.rs position 1
 app.rs request 1 共有
 app.rs request_retries 1
 app.rs save_agent 1 共有
 app.rs set_view 2 共有
-app.rs show 1
 app.rs show_effects 4 共有
 app.rs shown_view_mut 1
 app.rs step 1

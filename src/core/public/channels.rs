@@ -3,7 +3,7 @@
 use super::{AgentHead, Public};
 use crate::{
     channel::{Attached, Channel, Member, Post, PostQuote},
-    core::{Agent, Core, MentionNotice, QuoteView, TurnKind, WorkEndRow, path_in, shown_in},
+    core::{Agent, Core, MentionNotice, QuoteView, WorkEndRow, path_in, shown_in},
     post_file::Shown,
     scheduled::ScheduledPost,
     stamp::{self, Stamp},
@@ -52,7 +52,6 @@ agent_part! {
             /// 画面の部品の ID に使う番号（起動ごとに振り直す）。
             id: u64,
             created_at: u64,
-            turn: TurnKind,
         }
         made {
             /// 順番を待っている依頼の元の投稿（チャンネルと投稿の ID）。

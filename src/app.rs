@@ -3,8 +3,6 @@
 //!
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
-#[cfg(test)]
-use crate::core::RestoreRefusal;
 use crate::core::flow::workflow_groups;
 use crate::core::public::{AgentHead, Public};
 use crate::core::tasks::TASK_TICK;
@@ -16,10 +14,10 @@ use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Clock,
     Command, Core, Effect, Failure, LastSave, MasterSwapBlock, NoticeTarget, OpenConversations,
     QuitAnswer, SYNC_TICK, ScheduleChange, Screen, ScreenCore, SecretCard, Shown, Stored, ToolRow,
-    ToolState, TurnKind, ViewedPlace, WorkflowView, aside_title, background_news_text,
-    body_preview, command_detail, entry, first_line, head_hidden, local_parts, master_note_text,
-    one_line, os_locales, permission_title_key, persona_tools, post_clock, settings_workspace,
-    short_tokens, work_end_words,
+    ToolState, ViewedPlace, WorkflowView, aside_title, background_news_text, body_preview,
+    command_detail, entry, first_line, head_hidden, local_parts, master_note_text, one_line,
+    os_locales, permission_title_key, persona_tools, post_clock, settings_workspace, short_tokens,
+    work_end_words,
 };
 use crate::core::{
     ArchiveKind, Archived, ChannelDraft, ExportDialog, InviteChoice, PersonaImport, StampDraft,
@@ -35,6 +33,8 @@ use crate::core::{
     WindowCommand, scheduled_root,
 };
 use crate::core::{QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, wait_icon};
+#[cfg(test)]
+use crate::core::{RestoreRefusal, TurnKind};
 use crate::import::{ImportInput, matching};
 // テストが、コアの処理を直接確かめるのに使う。
 #[cfg(test)]
@@ -2966,27 +2966,8 @@ impl TanacodeApp {
         conversation::event_row(ui, &event.row(&public.l, Some(time)));
     }
 
-    /// チャンネルの終わりの出来事: いま作業しているメンバー（作業を始めた）と、アーカイブしたこと。
-    /// 開いているスレッドの作業は、スレッドの入力欄の上に出すので（`thread_work_rows`）、ここには出しません。
+    /// チャンネルの終わりの出来事（アーカイブしたこと）。
     fn channel_end_events(&self, public: &Public, ui: &mut Ui, channel: &Channel) {
-        let thread = self
-            .shown_thread()
-            .filter(|_| self.open_channel() == Some(channel.id.as_str()));
-        let in_thread = |agent: &crate::core::public::AgentHead| {
-            let root = thread.as_ref().map(|(_, root)| root);
-            root.is_some_and(|root| agent.works_in(channel, root))
-        };
-        for agent in public
-            .agents
-            .iter()
-            .filter(|agent| agent.busy && agent.channel == channel.id && !in_thread(agent))
-            // マスターがメンバーの確認に答える短いターンは出さない（答えるたびに行が出て消える）。
-            .filter(|agent| agent.threads.turn != TurnKind::Answering)
-        {
-            let name = format!("@{}", agent.name);
-            let event = conversation::ChannelEvent::Started { name: &name };
-            conversation::event_row(ui, &event.row(&public.l, None));
-        }
         if channel.archived {
             conversation::event_row(
                 ui,
@@ -2995,7 +2976,7 @@ impl TanacodeApp {
         }
     }
 
-    /// スレッドの入力欄の上の、作業中と順番待ちの行（チャンネルの終わりの行と同じ `event_row`）。作業中の行の右端で
+    /// スレッドの入力欄の上の、作業中と順番待ちの行（`event_row`）。作業中の行の右端で
     /// 停止できます。行が出た・並びが変わった直後（`CLICK_SHIELD_SECS`）の停止は、別の物を押そうとしたクリックが
     /// 動いた行に当たったものとして受けません。
     fn thread_work_rows(&mut self, ui: &mut Ui, channel: &Channel, root: &str, now: f64) {
@@ -27208,7 +27189,7 @@ mod tests {
     }
 
     #[test]
-    fn マスターが確認に答える間は_作業を始めた行も会話の題も付けない() {
+    fn マスターが確認に答える間は_会話の題を付けない() {
         let dir = workspace();
         let mut app = empty_app(true, dir.path());
         app.invite_new_agent(0, None, Some("coder".to_owned()));
@@ -27219,26 +27200,12 @@ mod tests {
             .unwrap();
         assert!(app.core.agents[0].busy);
         assert_eq!(app.core.agents[0].title, None);
-        let started = |app: TanacodeApp| {
-            let name = app.core.agents[0].name.clone();
-            let label = format!("@{name} が作業を開始しました");
-            let mut harness = harness(app);
-            harness.run_steps(2);
-            let shown = harness.query_by_label_contains(&label).is_some();
-            (harness, shown)
-        };
-        let (mut answering, shown) = started(app);
-        assert!(!shown);
-        // 人が頼んだ作業では出る。
-        let app = answering.state_mut();
+        // 人が頼んだ作業では付く。
         app.core.agents[0].tx.send(UiEvent::Finished).unwrap();
         app.handle_events(1.0);
         let name = app.core.agents[0].name.clone();
         app.publish(0, Member::User, format!("@{name} 直して"), None, 2.0);
         assert!(app.core.agents[0].title.is_some());
-        answering.run_steps(2);
-        let label = format!("@{name} が作業を開始しました");
-        assert!(answering.query_by_label_contains(&label).is_some());
     }
 
     #[test]

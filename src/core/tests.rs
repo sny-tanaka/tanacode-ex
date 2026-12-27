@@ -1326,6 +1326,43 @@ fn 片付け中に閉じるときは_終わるか上限を過ぎるまで待ち_
 }
 
 #[test]
+fn 片付けを待つ間に重ねて閉じても_最初の上限まで待ち続け_1_度だけ閉じるよう頼む() {
+    let limit = CLEANUP_EXIT_WAIT.as_secs_f64();
+    for finished in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, _) = core_to_quit(dir.path(), false);
+        core.cleaning_worktrees.insert("coder".to_owned());
+        for now in [1.0, 2.0, limit] {
+            assert_eq!(
+                core.request_quit(now, &Unsaved::new()),
+                QuitAnswer::WaitCleanup
+            );
+            // 最初の知らせはもう消えているかもしれないので、押すたびに知らせる。
+            let told = core.l.t("worktree_cleaning_quit");
+            assert_eq!(core.take_effects(), [Effect::Info(told)]);
+        }
+        // 上限は最初の要求から数え、押しても延びない。
+        let shown = Shown {
+            now: if finished { limit } else { 1.0 + limit },
+            ..Shown::default()
+        };
+        if finished {
+            core.cleaning_worktrees.clear();
+        }
+        let secs = crate::store::now_secs();
+        core.tick(&shown, secs);
+        core.tick(&shown, secs + 1);
+        assert_eq!(closes(&mut core), 1, "{finished}");
+        // 上限を過ぎた後は、片付けが残っていても閉じる。
+        assert_eq!(!core.cleaning_worktrees.is_empty(), !finished);
+        assert_eq!(
+            core.request_quit(1.0 + limit, &Unsaved::new()),
+            QuitAnswer::Ready
+        );
+    }
+}
+
+#[test]
 fn 更新して閉じるときは_区切りで止めて続きを予約し_未保存で止まっても入れ替えは_1_度だけ() {
     use crate::{app_update::Updater, runtime::UiEvent};
     let dir = tempfile::tempdir().unwrap();

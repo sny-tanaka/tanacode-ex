@@ -57512,6 +57512,11 @@ mod tests {
         );
         let waiting = app.core.l.t("worktree_cleaning_quit");
         assert!(app.toasts.texts().iter().any(|text| text == &waiting));
+        // 重ねて閉じても待ち続け、同じ知らせは 1 つだけ。
+        app.on_close_requested(&ctx, 1.5);
+        assert!(!app.core.quit.leaving);
+        let texts = app.toasts.texts();
+        assert_eq!(texts.iter().filter(|text| **text == waiting).count(), 1);
         // 片付けている間は、まだ閉じに行かない。
         app.close_after_cleanup(2.0);
         assert!(!app.core.quit.cleanup_sent);

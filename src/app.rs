@@ -45896,8 +45896,9 @@ mod tests {
             harness.state_mut().core.channels[0].post(Member::User, text, None, vec![]);
         }
         harness.run_steps(8);
-        let over = shown_rect(&harness, "《55》").center();
-        pick(&mut harness, "《55》", 1.0, 40.0);
+        // 見える範囲の外へ出た本文は選択が消えるので、送った後も見える高さの投稿を選ぶ。
+        let over = shown_rect(&harness, "《50》").center();
+        pick(&mut harness, "《50》", 1.0, 40.0);
         move_to(&mut harness, over);
         harness.event(egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
@@ -45907,16 +45908,16 @@ mod tests {
             source: egui::MouseWheelSource::Wheel,
         });
         settle_wheel(&mut harness);
-        let moved = shown_rect(&harness, "《55》");
+        let moved = shown_rect(&harness, "《50》");
         assert!(moved.top() > over.y + 100.0, "{moved:?} {over:?}");
-        assert!(harness.state().picked_in_for_test("《55》").is_some());
+        assert!(harness.state().picked_in_for_test("《50》").is_some());
 
         // 1 対 1 の会話へ移って戻ると、選択と一緒に控えも無い。
         harness.state_mut().select_agent(0);
         harness.run_steps(3);
         harness.state_mut().select_channel(0);
         harness.run_steps(3);
-        assert!(harness.state().picked_in_for_test("《55》").is_none());
+        assert!(harness.state().picked_in_for_test("《50》").is_none());
     }
 
     #[test]

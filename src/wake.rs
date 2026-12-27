@@ -140,6 +140,7 @@ impl std::fmt::Debug for Installed {
 }
 
 /// 画面の起こし方を足します（画面が起動したときに呼び、返った札を画面が持つ）。
+#[cfg(test)]
 pub(crate) fn install(wake: impl Fn() + Send + Sync + 'static) -> Installed {
     install_for(Sleeper::Both, move |wait| {
         if wait.is_none() {

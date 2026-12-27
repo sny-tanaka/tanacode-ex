@@ -268,9 +268,9 @@ fn scrolled(count: usize, up: f32) -> (Harness<'static, TanacodeApp>, tempfile::
 
 #[test]
 fn 翻訳できるときも_応答の本文を毎フレーム全部は読まない() {
-    let translations = std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
-        Arc::new(|_: &[String]| unreachable!("訳さない")),
-    )));
+    let translations = crate::shared::Shared::new(crate::translate::Translations::with_runner(
+        Some(Arc::new(|_: &[String]| unreachable!("訳さない"))),
+    ));
     let text = "All of this is English. ".repeat(1_000_000);
     let key = |text: &str| {
         let item = ChatItem::Assistant {
@@ -292,9 +292,9 @@ fn 翻訳できるときも_応答の本文を毎フレーム全部は読まな�
         assert_eq!(make(), first);
         let took = start.elapsed();
         // 訳の様子が変われば鍵も変わる。
-        translations.borrow_mut().set_auto(true);
+        translations.lock().set_auto(true);
         assert_ne!(make(), first);
-        translations.borrow_mut().set_auto(false);
+        translations.lock().set_auto(false);
         took
     };
     let start = std::time::Instant::now();

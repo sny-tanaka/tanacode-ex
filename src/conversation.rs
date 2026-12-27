@@ -3603,10 +3603,10 @@ fn chat_job(value: &str, color: Color32) -> LayoutJob {
 }
 
 /// 翻訳の操作の様子（返事の見出しの右・投稿の本文の下に出す）。
-pub(super) struct TranslateMark<'a> {
+pub(super) struct TranslateMark {
     /// 自動で訳すか（設定）。
     pub auto: bool,
-    pub state: Option<&'a crate::translate::State>,
+    pub state: Option<crate::translate::State>,
     /// 自動で訳したものを、「原文を見る」で原文に戻しているか。
     pub original: bool,
 }
@@ -3622,15 +3622,12 @@ pub(super) enum TranslateClick {
     Retry,
 }
 
-impl TranslateMark<'_> {
+impl TranslateMark {
     /// その本文の翻訳の様子。
-    pub(super) fn of<'a>(
-        translations: &'a crate::translate::Translations,
-        text: &str,
-    ) -> TranslateMark<'a> {
+    pub(super) fn of(translations: &crate::translate::Translations, text: &str) -> Self {
         TranslateMark {
             auto: translations.auto(),
-            state: translations.state(text),
+            state: translations.state(text).cloned(),
             original: translations.showing_original(text),
         }
     }
@@ -3686,9 +3683,9 @@ pub(super) fn translate_controls(
 ) -> Option<TranslateClick> {
     use crate::translate::{Error, Outcome, State};
     if !mark.auto {
-        return translate_button(ui, l, mark.state).then_some(TranslateClick::Toggle);
+        return translate_button(ui, l, mark.state.as_ref()).then_some(TranslateClick::Toggle);
     }
-    match mark.state {
+    match &mark.state {
         None | Some(State::Loading) => {
             ui.allocate_ui_with_layout(
                 Vec2::new(IconSize::Small.px(), tokens::CTL_SM),
@@ -3771,18 +3768,17 @@ pub(super) fn translatable_body(
     body: &str,
     size: f32,
     options: &markdown::Options,
-    (translations, offers): (&std::cell::RefCell<crate::translate::Translations>, bool),
+    (translations, offers): (&crate::shared::Shared<crate::translate::Translations>, bool),
 ) -> Option<markdown::Click> {
     use crate::translate::Shown;
     let (mut clicked, visible) = {
-        let translations = translations.borrow();
         let shown = if offers {
-            translations.shown(body)
+            translations.lock().shown(body)
         } else {
             Shown::Original
         };
-        let text = match shown {
-            Shown::Translated(translated) => translated,
+        let text = match &shown {
+            Shown::Translated(translated) => &**translated,
             Shown::Original => body,
         };
         let top = ui.cursor().top();
@@ -3796,12 +3792,18 @@ pub(super) fn translatable_body(
     if !offers {
         return clicked;
     }
-    let mut translations = translations.borrow_mut();
-    if translations.auto() {
-        if visible {
-            translations.request(body);
+    let state = {
+        let mut translations = translations.lock();
+        if translations.auto() {
+            if visible {
+                translations.request(body);
+            }
+            None
+        } else {
+            translations.state(body).cloned()
         }
-    } else if let Some(state) = translations.state(body) {
+    };
+    if let Some(state) = &state {
         ui.add_space(tokens::SP_8 - tokens::SP_4);
         let top = ui.cursor().top();
         if let Some(click) = translation_panel(ui, l, state, options) {
@@ -3993,7 +3995,7 @@ pub(super) fn post_row(
     ui: &mut Ui,
     view: &PostsView,
     row: &PostRow,
-    translations: &std::cell::RefCell<crate::translate::Translations>,
+    translations: &crate::shared::Shared<crate::translate::Translations>,
 ) -> Option<PostAction> {
     let post = row.post;
     let l = view.l;
@@ -4088,7 +4090,7 @@ pub(super) fn post_row(
                                 }),
                                 ..markdown::Options::default()
                             };
-                            let offers = translations.borrow_mut().offers(&post.text);
+                            let offers = translations.lock().offers(&post.text);
                             let top = ui.cursor().top();
                             match translatable_body(
                                 ui,
@@ -4674,11 +4676,10 @@ fn post_translate_row(
     ui: &mut Ui,
     l: &L10n,
     body: &str,
-    translations: &std::cell::RefCell<crate::translate::Translations>,
+    translations: &crate::shared::Shared<crate::translate::Translations>,
 ) {
     let click = {
-        let state = translations.borrow();
-        let mark = TranslateMark::of(&state, body);
+        let mark = TranslateMark::of(&translations.lock(), body);
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), tokens::CTL_SM),
             Layout::left_to_right(Align::Center),
@@ -4687,7 +4688,7 @@ fn post_translate_row(
         .inner
     };
     if let Some(click) = click {
-        apply_translate_click(&mut translations.borrow_mut(), body, click);
+        apply_translate_click(&mut translations.lock(), body, click);
     }
 }
 

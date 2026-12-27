@@ -4,6 +4,7 @@ use super::{
     Agent, Asked, CardPost, Core, Effect, PendingElicitation, Shown, first_line, master_note_text,
     permission_summary, permission_title_key, with_master_note,
 };
+use crate::core::ListsEffect;
 use crate::{
     channel::{Member, Post},
     permission::{PermissionAnswer, PermissionDetail, PermissionRequest},
@@ -42,7 +43,7 @@ pub(crate) fn elicitation_id(pending: &PendingElicitation) -> String {
 
 impl Core {
     /// エージェントが内蔵ブラウザで人に頼んでいる操作を、一覧の印に写します。新しく頼まれたら、チャンネルの作業ならスレッドに
-    /// 投稿して知らせます。続けて画面が、選んでいるエージェントの物ならブラウザのタブを出します（`Effect::BrowserAsked`）。
+    /// 投稿して知らせます。続けて画面が、選んでいるエージェントの物ならブラウザのタブを出します（`ListsEffect::BrowserAsked`）。
     pub(crate) fn sync_browser_asks(&mut self, shown: &Shown) {
         for index in 0..self.agents.len() {
             let ask = self.browsers.ask(&self.agents[index].key);
@@ -54,7 +55,8 @@ impl Core {
             self.agents[index].browser_post = None;
             if let Some(ask) = ask {
                 let agent = self.agents[index].key.clone();
-                self.effects.push(Effect::BrowserAsked { agent });
+                self.effects
+                    .push(Effect::Lists(ListsEffect::BrowserAsked { agent }));
                 let body = format!(
                     "{}: {}",
                     self.l.t("browser_ask_notice"),
@@ -77,13 +79,13 @@ impl Core {
     /// MCP サーバーが閉じて、待つ側がいなくなった入力の頼みを、黙って片付けます。
     /// 確認と質問のカードは、人が答えるまで残します（時間で取り下げない）。
     pub(crate) fn drop_closed_elicitations(&mut self) {
-        for agent in &mut self.agents {
-            if agent
-                .pending_elicitation
-                .as_ref()
+        let closed = |agent: &Agent| {
+            (agent.pending_elicitation.as_ref())
                 .is_some_and(|pending| pending.request.answer.is_closed())
-            {
-                agent.pending_elicitation = None;
+        };
+        for index in 0..self.agents.len() {
+            if closed(&self.agents[index]) {
+                self.agents[index].pending_elicitation = None;
             }
         }
     }

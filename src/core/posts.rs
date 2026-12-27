@@ -413,7 +413,7 @@ impl Core {
         // 範囲の中の分は、手元を 1 度に直して、チャンネルの保存 1 回で書く。
         if held
             .posts
-            .update_each(|post| read.posts.contains(&post.id) && mark(post))
+            .update_each(|post| read.posts.contains(&post.id), mark)
         {
             held.updated_at = store::now_secs();
             self.save_channel(channel);
@@ -441,9 +441,11 @@ impl Core {
     /// 場所（スレッドの根。チャンネル直下なら `None`）を最後の投稿まで読んだことにし、印が動いたら書きます。
     pub(crate) fn read_to_end(&mut self, index: usize, root: Option<&str>) {
         let place = channel::ReadPlace::of(root);
-        if !self.channels[index].mark_read(place) {
+        // 見ている間は毎回呼ばれるので、読んだ所が動くときだけ書き換える。
+        if self.channels[index].unread_end(place).is_none() {
             return;
         }
+        self.channels[index].mark_read(place);
         let id = self.channels[index].id.clone();
         // 古いアーカイブとして消したチャンネルは書かない（`save_channel` と同じ）。
         if self.deleted_channels.contains(&id) {
@@ -479,7 +481,7 @@ impl Core {
 
     /// 投稿を消したので、その「後で見る」の印も外します（印があったときだけ書く）。
     pub(crate) fn forget_saved_post(&mut self, post: &str) {
-        if self.saved.remove(post) {
+        if self.saved.get(post).is_some() && self.saved.remove(post) {
             self.save_saved();
         }
     }

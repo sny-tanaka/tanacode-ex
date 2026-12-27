@@ -22,7 +22,11 @@ impl Core {
     /// 使える許可を残します。
     pub(crate) fn deliver_answers(&mut self, shown: &Shown) {
         for index in 0..self.agents.len() {
-            let answered = std::mem::take(&mut self.agents[index].answered);
+            let answered = if self.agents[index].answered.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut self.agents[index].answered)
+            };
             for answer in answered {
                 // `/名前` で呼んだスキルの確認への答えなら、待っていた依頼を始め直すか、始めずに知らせる。
                 let answer = match self.answer_waiting_skill(index, answer, shown) {
@@ -565,7 +569,9 @@ impl Core {
         let card = card.clone();
         self.save_channel(index);
         self.effects
-            .push(super::Effect::CardAnswered(post.to_owned()));
+            .push(super::Effect::Talk(super::TalkEffect::CardAnswered(
+                post.to_owned(),
+            )));
         let Some(agent) = agent else {
             return true;
         };

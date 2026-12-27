@@ -93,6 +93,13 @@ struct Inner {
 #[derive(Clone, Default)]
 pub(crate) struct Presence(Arc<Mutex<Inner>>);
 
+/// 中身ではなく、同じ物を指しているかを比べます。
+impl PartialEq for Presence {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 impl Presence {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.0

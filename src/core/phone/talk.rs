@@ -291,7 +291,7 @@ impl Core {
         let Some(text) = text else {
             return gone;
         };
-        let translations = self.translations.get_mut();
+        let mut translations = self.translations.lock();
         if !translations.available() {
             return refused(self.l.t("auto_translate_unavailable"));
         }
@@ -301,7 +301,7 @@ impl Core {
             _ => {}
         }
         match translations.state(&text) {
-            Some(State::Open(translated)) => json!({ "state": "ready", "text": translated }),
+            Some(State::Open(translated)) => json!({ "state": "ready", "text": &**translated }),
             Some(State::Failed(outcome)) => {
                 let reason = failure_reason(&self.l, outcome);
                 refused(reason.unwrap_or_else(|| self.l.t("translate_same_language")))

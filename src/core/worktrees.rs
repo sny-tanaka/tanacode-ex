@@ -415,7 +415,7 @@ impl Core {
     /// 片付けた worktree のエージェントの作業フォルダとブランチを外して保存し、何を残したかを知らせます。
     pub(crate) fn worktree_cleaned(&mut self, key: &str, removal: &worktree::Removal) {
         // その worktree の投稿のリンクを、チャンネルのフォルダの物に替える。
-        self.post_files.get_mut().refresh();
+        self.post_files.lock().refresh();
         let name = match self.agent_index(key) {
             Some(index) => {
                 self.agents[index].workspace = None;

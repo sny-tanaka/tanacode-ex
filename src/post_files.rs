@@ -337,7 +337,7 @@ impl Store {
 
 /// 1 つの投稿の本文に渡す口。描く間は覚えた結果だけを見て、足りない物を控えます。
 pub(crate) struct PostFiles<'a> {
-    store: &'a RefCell<Store>,
+    store: &'a crate::shared::Shared<Store>,
     place: Place,
     notes: Notes,
     /// 覚えていない・確かめ直すパス。
@@ -345,7 +345,7 @@ pub(crate) struct PostFiles<'a> {
 }
 
 impl<'a> PostFiles<'a> {
-    pub(crate) fn new(store: &'a RefCell<Store>, place: Place, notes: Notes) -> Self {
+    pub(crate) fn new(store: &'a crate::shared::Shared<Store>, place: Place, notes: Notes) -> Self {
         Self {
             store,
             place,
@@ -360,7 +360,7 @@ impl<'a> PostFiles<'a> {
         if wanted.is_empty() {
             return;
         }
-        let mut store = self.store.borrow_mut();
+        let mut store = self.store.lock();
         for path in wanted {
             let Store {
                 checker, repaint, ..
@@ -372,7 +372,7 @@ impl<'a> PostFiles<'a> {
 
 impl Files for PostFiles<'_> {
     fn find(&self, path: &str) -> Option<Hit> {
-        let store = self.store.borrow();
+        let store = self.store.lock();
         let known = store
             .known
             .get(&self.place)
@@ -476,7 +476,7 @@ mod tests {
     #[test]
     fn 見えた投稿のパスだけを裏で_1_回確かめ_変わったと知らされたら確かめ直す() {
         let dir = tempfile::tempdir().unwrap();
-        let store = RefCell::new(Store::default());
+        let store = crate::shared::Shared::new(Store::default());
         let place = Place {
             own: Some(dir.path().to_path_buf()),
             ..Place::default()
@@ -492,8 +492,8 @@ mod tests {
         let settle = || {
             let limit = std::time::Instant::now() + crate::test_wait::LIMIT;
             loop {
-                store.borrow_mut().poll(|| None);
-                if store.borrow().idle() {
+                store.lock().poll(|| None);
+                if store.lock().idle() {
                     break;
                 }
                 assert!(std::time::Instant::now() < limit);
@@ -502,25 +502,25 @@ mod tests {
         };
         assert_eq!(look(false), None);
         settle();
-        assert_eq!(store.borrow().checked, 0, "見えない投稿は確かめない");
+        assert_eq!(store.lock().checked, 0, "見えない投稿は確かめない");
         for _ in 0..3 {
             assert_eq!(look(true), None);
             settle();
         }
-        assert_eq!(store.borrow().checked, 1, "無かったことも覚える");
+        assert_eq!(store.lock().checked, 1, "無かったことも覚える");
         let path = file(dir.path(), "src/a.rs");
         assert_eq!(look(true), None);
-        store.borrow_mut().refresh();
+        store.lock().refresh();
         look(true);
         settle();
         assert_eq!(look(true), Some(path.clone()));
         // 消えても、確かめ直すまでは前の結果のまま。
         std::fs::remove_file(&path).unwrap();
-        store.borrow_mut().refresh();
+        store.lock().refresh();
         assert_eq!(look(true), Some(path));
         settle();
         assert_eq!(look(true), None);
-        assert_eq!(store.borrow().checked, 3);
+        assert_eq!(store.lock().checked, 3);
     }
 
     #[test]

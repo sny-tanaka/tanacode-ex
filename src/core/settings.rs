@@ -4,7 +4,7 @@ use super::{Core, Effect, Failure};
 use crate::{
     avatar_id::Avatar,
     channel::{self, Member},
-    settings::{self, ConnectionProfile},
+    settings,
     stamp::{self, Look, Stamp},
     status::UserStatus,
     store::StoredTemplate,
@@ -21,30 +21,16 @@ impl Core {
         Ok(())
     }
 
-    /// 登録した接続。
-    pub(crate) fn connection_profile(&self, id: &str) -> Option<&ConnectionProfile> {
-        self.settings
-            .connections
-            .iter()
-            .find(|profile| profile.id == id)
-    }
-
-    /// 既定の接続。選んでいる接続が無くなっていれば、登録した最初の接続。
-    pub(crate) fn default_connection(&self) -> Option<&ConnectionProfile> {
-        self.settings
-            .provider
-            .as_deref()
-            .and_then(|id| self.connection_profile(id))
-            .or_else(|| self.settings.connections.first())
-    }
-
     /// エージェント定義（ID）。
     pub(crate) fn template(&self, id: &str) -> Option<&StoredTemplate> {
         self.templates.iter().find(|template| template.id == id)
     }
 
     /// エージェント定義を一覧に入れ（同じ ID なら置き換え）、書きます。書けなくても、開いている間は一覧に残します。
-    pub(super) fn save_template(&mut self, template: StoredTemplate) -> Result<(), Failure> {
+    pub(in crate::core) fn save_template(
+        &mut self,
+        template: StoredTemplate,
+    ) -> Result<(), Failure> {
         let mut written = Ok(());
         if let Some(db) = self.db.as_mut()
             && let Err(error) = db.save_template(&template)
@@ -59,7 +45,7 @@ impl Core {
     }
 
     /// エージェント定義を削除します。作成したエージェントはそのまま残ります。
-    pub(super) fn delete_template(&mut self, id: &str) -> Result<(), Failure> {
+    pub(in crate::core) fn delete_template(&mut self, id: &str) -> Result<(), Failure> {
         let mut written = Ok(());
         if let Some(db) = self.db.as_mut()
             && let Err(error) = db.delete_template(id)
@@ -117,33 +103,6 @@ impl Core {
             .into_iter()
             .filter(|stamp| !self.stamp_removing(&stamp.name))
             .collect()
-    }
-
-    /// メンバーのアイコンと、画像が読めないときに代わりに使うテンプレート。
-    pub(crate) fn avatar_of(&self, member: &Member) -> (Avatar, usize) {
-        let (chosen, key) = match member {
-            Member::User => (
-                self.settings.user_icon.as_deref().and_then(Avatar::from_id),
-                "user",
-            ),
-            // 画面に読み込んでいないアーカイブしたエージェントと、消したエージェント（名簿）の顔も出す。
-            Member::Agent(key) => (
-                match self.agent_index(key) {
-                    Some(index) => self.agents[index].icon.clone(),
-                    None => self
-                        .archived_agents
-                        .get(key)
-                        .and_then(|agent| agent.icon.as_deref())
-                        .and_then(Avatar::from_id),
-                },
-                key.as_str(),
-            ),
-        };
-        let fallback = match Avatar::default_for(key) {
-            Avatar::Template(index) => index,
-            Avatar::Image(_) => 0,
-        };
-        (chosen.unwrap_or(Avatar::Template(fallback)), fallback)
     }
 
     /// 自作のスタンプを追加します。追加できなければ、理由を知らせたうえで同じ文を返します。

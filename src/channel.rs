@@ -652,11 +652,19 @@ impl ReadMarks {
     /// `unread_threads`）がある場所は、最後の人へのメンション（消した投稿は除く）の 1 つ手前まで読んだことにし、
     /// ほかの場所は最後の投稿まで読んだことにします（移したときに、古い投稿がすべて未読にならないように）。
     /// 最後のメンションより前のメンションは、未読だったかもしれませんが、読んだことにします（`mark_before_mention`）。
-    pub(crate) fn initial(posts: &[Post], unread: bool, unread_threads: &[String]) -> Self {
-        let top: Vec<&Post> = posts.iter().filter(|post| post.parent.is_none()).collect();
+    pub(crate) fn initial(
+        posts: &[impl std::borrow::Borrow<Post>],
+        unread: bool,
+        unread_threads: &[String],
+    ) -> Self {
+        let top: Vec<&Post> = posts
+            .iter()
+            .map(std::borrow::Borrow::borrow)
+            .filter(|post: &&Post| post.parent.is_none())
+            .collect();
         let mut marks = Self::from_parts(mark_before_mention(&top, unread), Default::default());
         let mut roots: Vec<&str> = Vec::new();
-        for post in posts {
+        for post in posts.iter().map(std::borrow::Borrow::<Post>::borrow) {
             if let Some(root) = post.parent.as_deref()
                 && !roots.contains(&root)
             {
@@ -666,6 +674,7 @@ impl ReadMarks {
         for root in roots {
             let replies: Vec<&Post> = posts
                 .iter()
+                .map(std::borrow::Borrow::<Post>::borrow)
                 .filter(|post| post.parent.as_deref() == Some(root))
                 .collect();
             let pending = unread_threads.iter().any(|id| id == root);
@@ -863,11 +872,14 @@ impl Channel {
 
     /// 消した投稿 `post` を引用した投稿（窓の中）から、引用した所の場所と指紋を落とします。
     pub(crate) fn forget_quoted_parts(&mut self, post: &str) {
-        self.posts.update_each(|item| {
-            item.quote.as_mut().is_some_and(|quote| {
-                crate::part::drop_gone(&quote.post, &mut quote.part, |source| source == post)
-            })
-        });
+        self.posts.update_each(
+            |item| item.quote.is_some(),
+            |item| {
+                item.quote.as_mut().is_some_and(|quote| {
+                    crate::part::drop_gone(&quote.post, &mut quote.part, |source| source == post)
+                })
+            },
+        );
     }
 
     /// 書き手 `by` の、消していない投稿 `id` の位置。
@@ -939,7 +951,7 @@ impl Channel {
         last: &crate::channel_counts::LastReply,
     ) -> Option<std::borrow::Cow<'_, Post>> {
         match last.at.checked_sub(self.posts.first()) {
-            Some(index) => self.posts.get(index).map(std::borrow::Cow::Borrowed),
+            Some(index) => (self.posts.get(index)).map(|post| std::borrow::Cow::Borrowed(&**post)),
             None => self
                 .archive
                 .post(&self.id, last.id.as_deref()?)
@@ -951,10 +963,7 @@ impl Channel {
     /// 近くにある。毎フレームの一覧が、行ごとに頭から全部の投稿を探さないように）。
     pub(crate) fn find_back(&self, id: &str, at: usize) -> Option<std::borrow::Cow<'_, Post>> {
         let end = (at + 1).saturating_sub(self.posts.first());
-        let near = self.posts[..end.min(self.posts.len())]
-            .iter()
-            .rev()
-            .find(|post| post.id == id);
+        let near = self.posts.iter().take(end).rev().find(|post| post.id == id);
         match near {
             Some(post) => Some(std::borrow::Cow::Borrowed(post)),
             None if self.posts.first() == 0 => None,
@@ -1027,22 +1036,22 @@ impl Channel {
 
     /// 場所の投稿（並びの順。消した投稿も入れる。既読の印は消した投稿を指すこともあるため）。
     fn place_posts<'a>(&'a self, place: ReadPlace<'a>) -> impl Iterator<Item = &'a Post> {
-        self.posts.iter().filter(move |post| match place {
-            ReadPlace::Top => post.parent.is_none(),
-            ReadPlace::Thread(root) => post.parent.as_deref() == Some(root),
-        })
+        self.posts.iter().filter(move |post| place.holds(post))
     }
 
     /// 場所の最後の投稿まで読んだことにします。印が動いたら真。
     pub(crate) fn mark_read(&mut self, place: ReadPlace) -> bool {
-        let Some(last) = self.place_posts(place).last().map(|post| post.id.clone()) else {
+        let Some(last) = self.unread_end(place).map(str::to_owned) else {
             return false;
         };
-        if self.read.get(place) == Some(last.as_str()) {
-            return false;
-        }
         self.read.set(place, last);
         true
+    }
+
+    /// 場所の最後の投稿（まだそこまで読んでいなければ）。
+    pub(crate) fn unread_end(&self, place: ReadPlace) -> Option<&str> {
+        let last = self.posts.iter().rev().find(|post| place.holds(post))?;
+        (self.read.get(place) != Some(last.id.as_str())).then_some(&last.id)
     }
 
     /// 場所の未読の投稿（並びの順）。人が書いた投稿と消した投稿は入れません。
@@ -1092,6 +1101,43 @@ impl Channel {
     #[cfg(test)]
     pub(crate) fn unread(&self) -> Unread {
         self.counts().summary()
+    }
+
+    /// 前に公開した `self` が、`now` と同じ内容か。投稿と印は、中身ではなく番号で比べます。
+    pub(crate) fn same_as(&self, now: &Self) -> bool {
+        // 項目を足したら、ここで比べるまでコンパイルが通らない。
+        let Self {
+            id,
+            name,
+            master,
+            workspace,
+            master_hears_all,
+            members,
+            created_at,
+            updated_at,
+            archived,
+            posts,
+            read,
+            // 投稿と印から決まる。
+            counts: _,
+            // 同じ接続を分け合う。
+            archive: _,
+            prefix,
+            before_head,
+        } = now;
+        self.posts.rev() == posts.rev()
+            && self.read.rev() == read.rev()
+            && self.prefix.rev() == prefix.rev()
+            && self.updated_at == *updated_at
+            && self.id == *id
+            && self.name == *name
+            && self.master == *master
+            && self.workspace == *workspace
+            && self.master_hears_all == *master_hears_all
+            && self.members == *members
+            && self.created_at == *created_at
+            && self.archived == *archived
+            && self.before_head == *before_head
     }
 
     /// 投稿と既読の印から数えた物（未読・受信箱に出す投稿・スレッドのまとめ）。チャンネルごとに覚えておき、
@@ -1262,6 +1308,14 @@ impl UnreadTally {
 }
 
 impl<'a> ReadPlace<'a> {
+    /// 投稿 `post` が、この場所の物か（根そのものは、チャンネル直下）。
+    fn holds(&self, post: &Post) -> bool {
+        match self {
+            Self::Top => post.parent.is_none(),
+            Self::Thread(root) => post.parent.as_deref() == Some(root),
+        }
+    }
+
     /// 投稿の `parent` から場所を作ります（`None` はチャンネル直下）。
     pub(crate) fn of(root: Option<&'a str>) -> Self {
         root.map_or(Self::Top, Self::Thread)
@@ -1388,10 +1442,11 @@ fn fold_name(name: &str) -> String {
 
 /// スレッドの投稿 `posts` で、一度でもメンションされたエージェントの保存用 ID（初めにメンションされた順）。消した投稿の
 /// メンションは数えません（間違えて呼んだ相手は、その投稿を消せば外れる）。
-pub(crate) fn mentioned_agents(posts: &[Post]) -> Vec<&str> {
+pub(crate) fn mentioned_agents(posts: &[impl std::borrow::Borrow<Post>]) -> Vec<&str> {
     let mut agents: Vec<&str> = Vec::new();
     for member in posts
         .iter()
+        .map(std::borrow::Borrow::<Post>::borrow)
         .filter(|post| !post.deleted())
         .flat_map(|post| &post.mentions)
     {
@@ -1840,7 +1895,7 @@ pub(crate) mod tests {
             channel.posts.update(|post| post.id == id, |_| false),
             Some(false)
         );
-        assert!(!channel.posts.update_each(|_| false));
+        assert!(!channel.posts.update_each(|_| true, |_| false));
         assert_eq!(channel.posts.rev(), rev);
         // 変えたら進む。
         assert_eq!(channel.react(&id, "LGTM", &Member::User, true), Some(true));
@@ -2056,7 +2111,7 @@ pub(crate) mod tests {
         let ask = |text: &str, mentions: Vec<Member>, edited: bool, name: &str| {
             let mut channel = Channel::new("test".to_owned(), "m".to_owned());
             channel.post(agent("m"), text.to_owned(), None, mentions);
-            let mut post = channel.posts.last().unwrap().clone();
+            let mut post = Post::clone(channel.posts.last().unwrap());
             post.edited_at = edited.then_some(1);
             mentioned_agent(&post, name, "hanako", &past, &name_of)
         };
@@ -2139,7 +2194,7 @@ pub(crate) mod tests {
                    name: &str| {
             let mut channel = Channel::new("test".to_owned(), "m".to_owned());
             channel.post(agent("m"), text.to_owned(), None, mentions);
-            let mut post = channel.posts.last().unwrap().clone();
+            let mut post = Post::clone(channel.posts.last().unwrap());
             post.edited_at = edited.then_some(1);
             let past: Vec<String> = me.1.iter().map(|past| (*past).to_owned()).collect();
             let name_of = |key: &str| {

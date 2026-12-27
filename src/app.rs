@@ -24298,7 +24298,7 @@ mod tests {
         assert_eq!(browser_pick_position(None, &owners, &before), None);
     }
 
-    fn workspace() -> tempfile::TempDir {
+    pub(super) fn workspace() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("README.md"), "# tanacode-ex\n").unwrap();
@@ -33260,7 +33260,7 @@ mod tests {
     }
 
     /// エージェントに、`github` の prompt `pr_review`（必須の `pr` と `focus`）を持つ、つないだ形の hub を持たせる。
-    fn connect_review_prompt(app: &mut TanacodeApp) {
+    pub(super) fn connect_review_prompt(app: &mut TanacodeApp) {
         let workspace = app.agent().workspace.clone().unwrap();
         std::fs::write(
             workspace.join(".mcp.json"),
@@ -36944,7 +36944,7 @@ mod tests {
 
     /// 接続が手元の Ollama と Claude Code の画面。依頼を始めるテストには使わない（Ollama は向き先を替えられず、つながらずに
     /// すぐ失敗するか、動いている Ollama に届く。始めるテストは `empty_app`）。
-    fn ollama_app(workspace: &std::path::Path) -> TanacodeApp {
+    pub(super) fn ollama_app(workspace: &std::path::Path) -> TanacodeApp {
         let settings = Settings {
             provider: Some("ollama".to_owned()),
             connections: [ProviderKind::Ollama, ProviderKind::Claude]
@@ -41273,7 +41273,7 @@ mod tests {
     }
 
     /// ファイルを添え、写し終えるまで待つ。
-    fn attach_now(app: &mut TanacodeApp, key: ComposerKey, paths: &[PathBuf]) {
+    pub(super) fn attach_now(app: &mut TanacodeApp, key: ComposerKey, paths: &[PathBuf]) {
         app.attach_files(key.clone(), paths);
         wait_copies(app, &key);
     }
@@ -63051,6 +63051,9 @@ mod columns_tests;
 #[cfg(test)]
 #[path = "perf_bench.rs"]
 mod perf_bench;
+#[cfg(test)]
+#[path = "input_tests.rs"]
+mod input_tests;
 #[cfg(test)]
 #[path = "phone_sample_tests.rs"]
 mod phone_sample_tests;

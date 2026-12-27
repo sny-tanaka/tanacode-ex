@@ -3,7 +3,7 @@
 use super::{Core, local_parts};
 use crate::store::{self, Entry};
 
-/// 作業の書き出しの窓の状態。
+/// 会話を書き出すダイアログの状態。
 pub(crate) struct ExportDialog {
     /// 書き出すエージェント（`agents` の位置）。
     pub agent: usize,

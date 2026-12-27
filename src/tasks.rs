@@ -269,9 +269,6 @@ pub(super) fn paint_state(ui: &Ui, center: Pos2, state: TaskState) {
     }
 }
 
-/// 開いたカードの下に出す、コマンドの出力の終わりの行数。
-pub(super) const DETAIL_LINES: usize = 8;
-
 /// 開いたカードの下に出す 1 行（状態の印があれば左に出す）。コマンドの出力の終わりの数行に使う。
 pub(super) type DetailLine = (Option<TaskState>, String);
 

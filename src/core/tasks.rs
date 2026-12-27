@@ -19,6 +19,9 @@ pub(crate) const TASK_TICK: std::time::Duration = std::time::Duration::from_secs
 /// パネルに出す、終わったものの数の上限（会話の履歴から読んだものが溜まっても重くしない）。
 pub(crate) const MAX_FINISHED: usize = 50;
 
+/// 開いたカードの下に出す、コマンドの出力の終わりの行数。
+pub(crate) const DETAIL_LINES: usize = 8;
+
 /// 進み具合の一言にする、裏のコマンドの出力の最後の行の長さの上限（字数）。
 const PROGRESS_CHARS: usize = 120;
 

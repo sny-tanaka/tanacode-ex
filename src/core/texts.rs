@@ -19,6 +19,12 @@ impl Core {
         self.agents.iter().position(|agent| agent.key == key)
     }
 
+    /// アーカイブしていないエージェント。
+    pub(crate) fn live_agent(&self, key: &str) -> Option<usize> {
+        self.agent_index(key)
+            .filter(|&index| !self.agents[index].archived)
+    }
+
     /// 投稿した人やメンションの相手の、画面に出す名前。
     pub(crate) fn member_name(&self, member: &Member) -> String {
         match member {

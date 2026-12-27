@@ -6,32 +6,35 @@
 //! - 取り消しは 2 段です。`Take` で、依頼を受け箱に残したまま、始めない印（`Typed::leaving`）を付け、文と、添付の送る前の写しを
 //!   返します。スマホが受け取ったと返す `Taken` で、受け箱から外します。間でつながりが切れても、文は受け箱かスマホのどちらかに
 //!   必ずあります（スマホは同じ印で頼み直す。スマホが戻らなければ、Mac でもほかのスマホでも、もう一度取り消せる）。
-//!
-//! `app` の子のモジュールです。
 
-use super::*;
-use crate::remote_app::QueueAction;
+use crate::{
+    channel::PostQuote,
+    core::{ChatItem, Core, QueueEnd, for_phone, of_delivery},
+    part::Fit,
+    remote_app::{Pick, QueueAction, clip},
+    store::DeliveryReason,
+};
 use serde_json::{Value, json};
 
-impl TanacodeApp {
-    /// スマホからの、順番待ちの操作（と、会話の行の引用・全文のコピー。`entry_quote`）に応えます。
-    pub(super) fn answer_queue_request(&mut self, index: usize, action: &QueueAction) -> Value {
-        // 待っている依頼を始める・止まった受け箱を動かすのは、次のフレームの `handle_events`。
-        self.ctx.request_repaint();
+impl Core {
+    /// スマホからの、順番待ちの操作（と、会話の行の引用・全文のコピー）に応えます。
+    pub(crate) fn answer_queue_request(&mut self, index: usize, action: &QueueAction) -> Value {
+        // 待っている依頼を始める・止まった受け箱を動かすのは、次に進めるとき（`Core::receive`）。
+        self.wake_after(std::time::Duration::ZERO);
         match action {
             QueueAction::Take { id, token } => return self.take_queued(index, id, token),
             QueueAction::Taken { id, token } => return self.queued_taken(index, id, token),
             QueueAction::QuoteRow { row, pick } => return self.quote_phone_row(index, row, *pick),
             QueueAction::RowText { row } => return self.phone_row_text(index, row),
             QueueAction::Start { id } => {
-                if self.core.queue_head(index).start.as_ref() == Some(id) {
-                    self.core.agents[index].latest += 1;
+                if self.queue_head(index).start.as_ref() == Some(id) {
+                    self.agents[index].latest += 1;
                     self.release_typed(index);
                 }
             }
             QueueAction::Resend { id } => self.resend_unsure(index, id),
             QueueAction::Offer { resume } => {
-                if self.core.agents[index].resume_offer && !self.core.agents[index].busy {
+                if self.agents[index].resume_offer && !self.agents[index].busy {
                     if *resume {
                         self.resume_interrupted(index);
                     } else {
@@ -40,7 +43,7 @@ impl TanacodeApp {
                 }
             }
             QueueAction::Stop { run } => {
-                if self.core.agents[index].busy && self.core.agents[index].run_id == *run {
+                if self.agents[index].busy && self.agents[index].run_id == *run {
                     self.cancel_agent(index);
                 }
             }
@@ -49,7 +52,7 @@ impl TanacodeApp {
     }
 
     fn queued_position(&self, index: usize, id: &str) -> Option<usize> {
-        self.core.agents[index]
+        self.agents[index]
             .inbox
             .iter()
             .position(|delivery| delivery.typed().is_some_and(|typed| typed.id == id))
@@ -58,17 +61,16 @@ impl TanacodeApp {
     /// 取り消しの 1 段目。何度頼まれても、同じ依頼の文と添付を返します（あとから頼んだスマホの物になる）。
     fn take_queued(&mut self, index: usize, id: &str, token: &str) -> Value {
         // 届いたか分からない依頼も、取り消す途中の印を付けて受け箱に入れる（印がある間は始まらない）。
-        self.core.agents[index].requeue_unsure(id);
+        self.agents[index].requeue_unsure(id);
         let Some(position) = self.queued_position(index, id) else {
             let started = self
-                .core
                 .queue_ends
                 .iter()
                 .any(|(ended, end)| ended == id && *end == QueueEnd::Started)
-                || self.core.agents[index].hands_over(id);
+                || self.agents[index].hands_over(id);
             return json!({ "state": if started { "started" } else { "gone" } });
         };
-        let delivery = &mut self.core.agents[index].inbox[position];
+        let delivery = &mut self.agents[index].inbox[position];
         let DeliveryReason::Typed(typed) = &mut delivery.reason else {
             return json!({ "state": "gone" });
         };
@@ -77,7 +79,7 @@ impl TanacodeApp {
         let text = delivery.text.clone();
         // 人が打っていない部分も渡す（スマホは送り直すときに返す。分けられない文なら null）。
         let inserted = crate::judge::TextPart::list_value(&delivery.parts.inserted());
-        let quote = entry_quote::of_delivery(delivery);
+        let quote = of_delivery(delivery);
         self.save_agent(index);
         let (files, lost) = self.drafts_for_phone(&stored, &names);
         let mut value = json!({
@@ -85,8 +87,8 @@ impl TanacodeApp {
         });
         // 引用は ID と、札に出す中身で渡し、送り直すときに ID が戻って来る。
         if let Some(quote) = quote {
-            let view = self.core.entry_quote_view(index, &quote);
-            value["quote"] = entry_quote::for_phone(&self.core.l, (&quote.post, quote.part), &view);
+            let view = self.entry_quote_view(index, &quote);
+            value["quote"] = for_phone(&self.l, (&quote.post, quote.part), &view);
         }
         value
     }
@@ -107,7 +109,6 @@ impl TanacodeApp {
                 originals.next().map_or(stored.as_str(), String::as_str)
             };
             let copy = self
-                .core
                 .post_images_dir
                 .as_deref()
                 .and_then(|dir| crate::post_file::copy_as_draft(dir, stored, name).ok());
@@ -125,31 +126,75 @@ impl TanacodeApp {
     fn queued_taken(&mut self, index: usize, id: &str, token: &str) -> Value {
         let state = |mine: bool| json!({ "state": if mine { "returned" } else { "gone" } });
         let Some(position) = self.queued_position(index, id) else {
-            let end = self
-                .core
-                .queue_ends
-                .iter()
-                .rev()
-                .find(|(ended, _)| ended == id);
+            let end = self.queue_ends.iter().rev().find(|(ended, _)| ended == id);
             return state(
                 end.is_none_or(|(_, end)| matches!(end, QueueEnd::Taken(by) if by == token)),
             );
         };
-        let mine = self.core.agents[index].inbox[position]
+        let mine = self.agents[index].inbox[position]
             .typed()
             .is_some_and(|typed| typed.leaving.as_deref() == Some(token));
         if !mine {
             return state(false);
         }
-        if let Some(delivery) = self.core.agents[index].inbox.remove(position) {
-            self.core
-                .note_queue_end(id.to_owned(), QueueEnd::Taken(token.to_owned()));
+        if let Some(delivery) = self.agents[index].inbox.remove(position) {
+            self.note_queue_end(id.to_owned(), QueueEnd::Taken(token.to_owned()));
             self.save_agent(index);
             // スマホには送る前の写しを別に渡してある。
-            if let Some(dir) = &self.core.post_images_dir {
+            if let Some(dir) = &self.post_images_dir {
                 crate::post_image::remove(dir, &delivery.images);
             }
         }
         state(true)
+    }
+
+    /// スマホの画面で行 `row` を引用した: 候補を行の ID にして保存し、札に出す中身を返します（Mac の入力欄には触らない）。
+    /// Mac を起動し直した・行が無くなったあとに古い画面から届いた物は、別の行に当てずに `gone` と答えます。`pick` は、選んだ所
+    /// だけの引用（今の行の文に当てられなければ、全体の引用になる）。
+    fn quote_phone_row(&mut self, index: usize, row: &str, pick: Pick) -> Value {
+        let named = self.read_conversation(index).then(|| {
+            let agent = &self.agents[index];
+            let (at, text) = agent.named_row(row)?;
+            let fit = match pick {
+                Pick::Whole => Fit::All,
+                Pick::Spot(spot) => {
+                    let plain = matches!(agent.items[at], ChatItem::User(_));
+                    spot.fit(text, &clip(text), plain)
+                }
+                Pick::Kept(part) => Fit::Part(part),
+            };
+            Some((at, fit))
+        });
+        let Some((at, fit)) = named.flatten() else {
+            return json!({ "state": "gone" });
+        };
+        if self.agents[index]
+            .item_marks
+            .get(&at)
+            .is_none_or(|mark| mark.id.is_none())
+        {
+            self.agents[index].item_id(at);
+            self.save_agent(index);
+        }
+        let part = fit.part();
+        let quote = PostQuote {
+            post: row.to_owned(),
+            part,
+        };
+        let view = self.entry_quote_view(index, &quote);
+        let quote = for_phone(&self.l, (row, part), &view);
+        // `fit` は、全体の引用になったのが、選んだとおりか、当てられなかったからか（以前のバージョンの画面は読み飛ばす）。
+        json!({ "state": "quoted", "quote": quote, "fit": fit.name() })
+    }
+
+    /// スマホの画面で行 `row` の全文をコピーする: 切っていない文を返します。
+    fn phone_row_text(&mut self, index: usize, row: &str) -> Value {
+        let text = self
+            .read_conversation(index)
+            .then(|| self.agents[index].named_row(row).map(|(_, text)| text));
+        match text.flatten() {
+            Some(text) => json!({ "state": "text", "text": text }),
+            None => json!({ "state": "gone" }),
+        }
     }
 }

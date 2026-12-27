@@ -61,7 +61,7 @@ impl TanacodeApp {
                 },
                 None => self.definition_form(&self.blank_template(store::new_id()), false),
             },
-            DefinitionDeed::OpenAgent { agent } => match self.live_agent(agent) {
+            DefinitionDeed::OpenAgent { agent } => match self.core.live_agent(agent) {
                 Some(index) => {
                     self.definition_form(&agent_settings(&self.core.agents[index]), true)
                 }
@@ -114,7 +114,7 @@ impl TanacodeApp {
     /// スマホから取り込んだ画像の、アイコンの ID と顔。保存で受け取れるよう覚えておく。
     fn picture_for_phone(&mut self, image: &str) -> Value {
         let icon = Avatar::Image(image.to_owned());
-        self.phone_tools.pictures.insert(icon.id());
+        self.phone_pictures.insert(icon.id());
         json!({
             "state": "done",
             "icon": icon.id(),
@@ -318,7 +318,7 @@ impl TanacodeApp {
     /// チャンネルのエージェントの設定を、届いた値に変えます。名前は同じチャンネルのメンバーと重ならないこと。
     /// ほかの検証と、先に変わっていたときの扱いは、定義の保存と同じです。
     fn save_agent_settings(&mut self, draft: &DefinitionDraft) -> Value {
-        let Some(index) = self.live_agent(&draft.id) else {
+        let Some(index) = self.core.live_agent(&draft.id) else {
             return json!({ "state": "gone" });
         };
         let before = agent_settings(&self.core.agents[index]);
@@ -365,7 +365,7 @@ impl TanacodeApp {
         let kept = before.and_then(|before| before.icon.as_ref());
         if let Some(icon) = &draft.icon
             && kept != Some(icon)
-            && !self.phone_tools.pictures.contains(icon)
+            && !self.phone_pictures.contains(icon)
             && !matches!(Avatar::from_id(icon), Some(Avatar::Template(_)))
         {
             return Err(refuse("icon", "remote_app_def_icon_gone"));

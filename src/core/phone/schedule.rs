@@ -4,15 +4,17 @@
 //! - 予約の一覧は、会話とチャンネルの頭の `scheduled` に入れて送ります（`core/phone/heads.rs`）。
 //! - 自分の予約を取り消すと、文・添付・引用をスマホの入力欄に戻します。途中で切れても文を失わないよう、先に中身を渡し（`Take`）、
 //!   スマホが受け取ってから取り消します（`Cancel`）。
-//!
-//! `app` の子のモジュールです。
 
-use super::*;
-use crate::remote_app::{self as ra, PhonePlace, ScheduleDeed, ScheduleRequest, SendOutcome};
-use crate::scheduled::State;
+use crate::{
+    channel::PostQuote,
+    core::{Command, Core, for_phone},
+    remote_app::{self as ra, PhonePlace, ScheduleDeed, ScheduleRequest, SendOutcome},
+    scheduled::{By, State},
+    store,
+};
 use serde_json::{Value, json};
 
-impl TanacodeApp {
+impl Core {
     pub(super) fn answer_schedule_request(&mut self, request: &ScheduleRequest) {
         let now = store::now_secs();
         let value = match PhonePlace::parse(&request.place) {
@@ -28,7 +30,7 @@ impl TanacodeApp {
     fn schedule_result(&self, result: Result<(), String>) -> Value {
         match result {
             Ok(()) => json!({ "state": "done" }),
-            Err(_) => json!({ "state": "refused", "reason": self.core.l.t("schedule_past") }),
+            Err(_) => json!({ "state": "refused", "reason": self.l.t("schedule_past") }),
         }
     }
 
@@ -36,13 +38,12 @@ impl TanacodeApp {
         let gone = json!({ "state": "gone" });
         let found = place
             .posts()
-            .and_then(|(id, root)| Some((self.core.phone_channel(id)?, root)));
+            .and_then(|(id, root)| Some((self.phone_channel(id)?, root)));
         let Some((index, root)) = found else {
             return gone;
         };
-        let listed = |app: &mut Self, id: &str| {
-            app.core
-                .channel_scheduled_posts(index, Some(root))
+        let listed = |core: &mut Self, id: &str| {
+            core.channel_scheduled_posts(index, Some(root))
                 .into_iter()
                 .find(|post| post.id == id && post.state != State::Sending)
         };
@@ -51,7 +52,7 @@ impl TanacodeApp {
                 if *at <= now {
                     return self.schedule_result(Err(String::new()));
                 }
-                if root.is_some_and(|root| self.core.channels[index].find_any(root).is_none()) {
+                if root.is_some_and(|root| self.channels[index].find_any(root).is_none()) {
                     return gone;
                 }
                 let (items, shown_once) = match self.phone_attachments(&request.files) {
@@ -62,11 +63,11 @@ impl TanacodeApp {
                     Err(_) => return gone,
                 };
                 let Some(placed) = self.place_attachments("scheduled", &items) else {
-                    let reason = self.core.l.t("post_images_failed");
+                    let reason = self.l.t("post_images_failed");
                     return json!({ "state": "refused", "reason": reason });
                 };
-                let channel = self.core.channels[index].id.clone();
-                let added = self.core.scheduled.add_post_quoting(
+                let channel = self.channels[index].id.clone();
+                let added = self.scheduled.add_post_quoting(
                     &channel,
                     root,
                     (&request.text, &placed.names, request.quote.clone()),
@@ -75,12 +76,10 @@ impl TanacodeApp {
                 );
                 match &added {
                     Ok(post) => {
-                        self.core
-                            .scheduled
-                            .set_post_parts(&post.id, &request.parts());
+                        self.scheduled.set_post_parts(&post.id, &request.parts());
                         shown_once.iter().for_each(|file| file.discard());
                     }
-                    Err(_) => self.core.take_back(&placed),
+                    Err(_) => self.take_back(&placed),
                 }
                 self.schedule_result(added.map(|_| ()))
             }
@@ -88,14 +87,14 @@ impl TanacodeApp {
                 if listed(self, id).is_none() {
                     return gone;
                 }
-                let _ = self.command(Command::SendScheduledPost { id: id.clone() });
+                let _ = self.run(Command::SendScheduledPost { id: id.clone() });
                 json!({ "state": "done" })
             }
             ScheduleDeed::Move { id, at } => {
                 if listed(self, id).is_none() {
                     return gone;
                 }
-                let moved = self.core.scheduled.reschedule_post(id, *at, now);
+                let moved = self.scheduled.reschedule_post(id, *at, now);
                 self.schedule_result(moved)
             }
             ScheduleDeed::Take { id } => {
@@ -103,10 +102,10 @@ impl TanacodeApp {
                     return gone;
                 };
                 let quote = post.quote.as_ref().map(|quote| {
-                    let view = self.core.quote_view(index, quote, now);
-                    entry_quote::for_phone(&self.core.l, (&quote.post, quote.part), &view)
+                    let view = self.quote_view(index, quote, now);
+                    for_phone(&self.l, (&quote.post, quote.part), &view)
                 });
-                let parts = self.core.scheduled.post_parts(id).inserted();
+                let parts = self.scheduled.post_parts(id).inserted();
                 let inserted = crate::judge::TextPart::list_value(&parts);
                 let (files, lost) = self.drafts_for_phone(&post.images, &[]);
                 json!({
@@ -122,7 +121,7 @@ impl TanacodeApp {
                 if listed(self, id).is_none() {
                     return gone;
                 }
-                self.core.scheduled.remove_post(id);
+                self.scheduled.remove_post(id);
                 json!({ "state": "done" })
             }
         }
@@ -130,10 +129,9 @@ impl TanacodeApp {
 
     fn schedule_agent_deed(&mut self, index: usize, deed: &ScheduleDeed, now: u64) -> Value {
         let gone = json!({ "state": "gone" });
-        let key = self.core.agents[index].key.clone();
-        let mine = |app: &Self, id: &str| {
-            app.core
-                .scheduled
+        let key = self.agents[index].key.clone();
+        let mine = |core: &Self, id: &str| {
+            core.scheduled
                 .list(Some(&key))
                 .into_iter()
                 .find(|message| message.id == id)
@@ -142,22 +140,18 @@ impl TanacodeApp {
             ScheduleDeed::Add { request, at } => {
                 // Mac と同じく、エージェントへの予約には添付を付けられない。
                 if !request.files.is_empty() {
-                    let reason = self.core.l.t("remote_app_schedule_no_files");
+                    let reason = self.l.t("remote_app_schedule_no_files");
                     return json!({ "state": "refused", "reason": reason });
                 }
                 let resources = self.typed_resource_mentions(index, &request.text);
-                match self
-                    .core
-                    .scheduled
-                    .add(&key, &request.text, *at, By::User, now)
-                {
+                match self.scheduled.add(&key, &request.text, *at, By::User, now) {
                     Ok(message) => {
-                        self.core.scheduled.set_parts(&message.id, &request.parts());
+                        self.scheduled.set_parts(&message.id, &request.parts());
                         if !resources.is_empty() {
-                            self.core.scheduled.set_resources(&message.id, &resources);
+                            self.scheduled.set_resources(&message.id, &resources);
                         }
                         if let Some(quote) = &request.quote {
-                            self.core.scheduled.set_quote(&message.id, quote);
+                            self.scheduled.set_quote(&message.id, quote);
                         }
                         json!({ "state": "done" })
                     }
@@ -168,14 +162,14 @@ impl TanacodeApp {
                 if mine(self, id).is_none() {
                     return gone;
                 }
-                let _ = self.command(Command::SendScheduled { id: id.clone() });
+                let _ = self.run(Command::SendScheduled { id: id.clone() });
                 json!({ "state": "done" })
             }
             ScheduleDeed::Move { id, at } => {
                 if mine(self, id).is_none() {
                     return gone;
                 }
-                let moved = self.core.scheduled.reschedule(id, *at, now);
+                let moved = self.scheduled.reschedule(id, *at, now);
                 self.schedule_result(moved)
             }
             // 自分の予約だけ、入力欄に戻せる（ほかは、取り消すだけ）。
@@ -183,11 +177,11 @@ impl TanacodeApp {
                 let Some(message) = mine(self, id).filter(|message| message.by == By::User) else {
                     return gone;
                 };
-                let parts = self.core.scheduled.parts(id).inserted();
+                let parts = self.scheduled.parts(id).inserted();
                 let inserted = crate::judge::TextPart::list_value(&parts);
                 let quote = message.quote.as_ref().map(|quote| {
-                    let view = self.core.entry_quote_view(index, quote);
-                    entry_quote::for_phone(&self.core.l, (&quote.post, quote.part), &view)
+                    let view = self.entry_quote_view(index, quote);
+                    for_phone(&self.l, (&quote.post, quote.part), &view)
                 });
                 json!({
                     "state": "ready",
@@ -203,12 +197,12 @@ impl TanacodeApp {
                 if mine(self, id).is_none() {
                     return gone;
                 }
-                let Some(message) = self.core.scheduled.remove(id) else {
+                let Some(message) = self.scheduled.remove(id) else {
                     return gone;
                 };
                 if matches!(message.by, By::UsageLimit | By::Update | By::Resume) {
                     // 再開を待って止めていた受け箱を動かす。
-                    self.core.resume_inbox = true;
+                    self.resume_inbox = true;
                 }
                 json!({ "state": "done" })
             }
@@ -226,10 +220,10 @@ impl TanacodeApp {
             post: post.to_owned(),
             part,
         };
-        let view = self.core.quote_view(index, &quote, store::now_secs());
+        let view = self.quote_view(index, &quote, store::now_secs());
         json!({
             "state": "quoted",
-            "quote": entry_quote::for_phone(&self.core.l, (post, part), &view),
+            "quote": for_phone(&self.l, (post, part), &view),
         })
     }
 }

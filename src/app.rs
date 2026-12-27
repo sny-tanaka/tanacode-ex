@@ -9,26 +9,24 @@ use crate::core::tasks::flow_state;
 use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
     Core, Effect, Failure, Followers, Invited, KeptPosts, MAX_TITLE_CHARS, MasterSwapBlock,
-    NewPost, NoticeTarget, OpenConversations, PendingElicitation, PostChangeError, PostImages,
-    QueueEnd, QuitAnswer, RestoreRefusal, SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored,
-    ToolRow, ToolState, TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView,
-    aside_title, background_news_text, body_preview, elicitation_id, entry, first_line,
-    head_hidden, local_parts, master_note_text, one_line, os_locales, permission_title_key,
-    post_clock, settings_workspace, short_tokens, work_end_words,
+    NewPost, NoticeTarget, OpenConversations, PostChangeError, PostImages, QueueEnd, QuitAnswer,
+    RestoreRefusal, SYNC_TICK, ScheduleChange, SecretCard, Shown, Stored, ToolRow, ToolState,
+    TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, aside_title,
+    background_news_text, body_preview, entry, first_line, head_hidden, local_parts,
+    master_note_text, one_line, os_locales, permission_title_key, post_clock, settings_workspace,
+    short_tokens, work_end_words,
 };
 use crate::core::{
-    Called, ExportDialog, Hold, elicitation_problem, failure_reason, localized_text,
+    Called, ExportDialog, Hold, ScreenCommand, elicitation_problem, failure_reason, localized_text,
 };
 use crate::core::{
-    PhonePermission, QuoteView, ThreadSummary, WorkEndRow, card_id, info_line,
-    remote_permission_id, remote_question_id, shown_in, started_in_thread, wait_icon,
+    QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
 };
 // テストが、コアの処理を直接確かめるのに使う。
 use crate::judge::{InsertedText, Task, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
 use crate::l10n::L10n;
 use crate::last_place::LastPlace;
-use crate::remote_push::Waiting;
 use crate::review::ReviewComment;
 use crate::scheduled::By;
 use crate::virtual_rows::{self, VirtualRows};
@@ -52,7 +50,7 @@ use crate::{
     notify,
     overlay::{self, MenuRow, Tip},
     part::Part,
-    permission::{self, PermissionAnswer, PermissionDetail, PermissionEngine},
+    permission::{self, PermissionAnswer, PermissionDetail},
     persona::{self, Persona},
     prose::{self, Prose, ProseUi, wrapped},
     provider::{self, CliStatus},
@@ -79,13 +77,19 @@ use crate::{
     core::{AgentAttached, Answered, Asked, CardRef, PostSources, usage_limit_notice},
     permission::PermissionRequest,
 };
+#[cfg(test)]
+use crate::{
+    core::{elicitation_id, remote_permission_id, remote_question_id},
+    permission::PermissionEngine,
+    remote_push::Waiting,
+};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Role,
     Sense, Stroke, Ui, Vec2, WidgetInfo,
     text::{LayoutJob, TextWrapping},
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -435,9 +439,6 @@ const FLASH_HOLD_SECS: f64 = 0.5;
 /// 並びが動く操作のあと、同じ場所の 2 回目のクリックを受けない時間と、その面の一辺（`shield_click`）。
 const CLICK_SHIELD_SECS: f64 = 0.8;
 const CLICK_SHIELD_SIZE: f32 = 24.0;
-
-/// スマホからの依頼の結果を覚えておく数（同じ印の依頼が、もう一度届いたときに返す）。
-const PHONE_SENDS_KEPT: usize = 200;
 
 /// 入力欄から送る物。画面が 1 つにまとめて渡します。
 struct Typed {
@@ -1197,13 +1198,10 @@ pub(crate) struct TanacodeApp {
     remote_server: Option<crate::remote_server::RemoteServer>,
     /// 遠隔操作の設定の欄（保存するまでの入力）と、確認の数字の入力。
     remote_form: RemoteForm,
-    /// スマホで開いている会話の、やることとタスク・入力の候補の材料。
-    phone_talk: phone_talk::PhoneTalk,
-    phone_tools: phone_tools::PhoneTools,
+    /// スマホから取り込んだ、エージェント定義の画像（アイコンの ID）。保存のときに受け取ってよい物。
+    phone_pictures: HashSet<String>,
     /// スマホの Markdown のプレビューに出す図。
     phone_diagrams: crate::diagram::Diagrams,
-    /// スマホからの依頼の印と、その結果（新しい物が後ろ。`PHONE_SENDS_KEPT` まで）。
-    phone_sends: VecDeque<(String, crate::remote_app::SendOutcome)>,
     /// 続けてのクリックを受け止める場所と、いつまでか（画面の時刻。`shield_click`）。
     click_shield: Option<(egui::Pos2, f64)>,
     /// 受け止めたクリックで入力欄からキーが外れたら、戻す先（引用の操作のあと）。
@@ -1785,10 +1783,8 @@ impl TanacodeApp {
             remote_auth,
             remote_server: None,
             remote_form: RemoteForm::default(),
-            phone_talk: phone_talk::PhoneTalk::default(),
-            phone_tools: phone_tools::PhoneTools::default(),
+            phone_pictures: HashSet::new(),
             phone_diagrams: crate::diagram::Diagrams::default(),
-            phone_sends: VecDeque::new(),
             click_shield: None,
             shield_focus: None,
             licenses_page: None,
@@ -2569,9 +2565,7 @@ impl TanacodeApp {
     }
 
     fn answer_card(&mut self, index: usize, post: &str, reply: CardReply) {
-        if self.on_core(|core| core.answer_card(index, post, reply)) {
-            self.card_forms.borrow_mut().remove(post);
-        }
+        self.on_core(|core| core.answer_card(index, post, reply));
     }
 
     fn resend_unsure(&mut self, index: usize, id: &str) {
@@ -2647,6 +2641,9 @@ impl TanacodeApp {
                     }
                 }
                 Effect::McpConnected { agent, wait } => self.mcp_connected(&agent, wait),
+                Effect::CardAnswered(post) => {
+                    self.card_forms.borrow_mut().remove(&post);
+                }
                 Effect::WidenFailed { channel, reason } => {
                     if let Some(index) = self.core.channel_index(&channel) {
                         self.widen_failed(index, reason);
@@ -5740,47 +5737,6 @@ impl TanacodeApp {
         if matches!(cleared, Ok(Some(()))) {
             self.save_channel(index);
         }
-    }
-
-    /// 知らせた物の回答を、まだ待っているか。
-    fn still_waits(&self, waits: &Waiting) -> bool {
-        let agent = |key: &str| {
-            self.core
-                .agents
-                .iter()
-                .find(|agent| agent.key == key && !agent.archived)
-        };
-        match waits {
-            Waiting::Card(id) => self
-                .core
-                .channels
-                .iter()
-                .filter(|channel| !channel.archived)
-                .filter_map(|channel| channel.find(id))
-                .any(|post| post.card.as_ref().is_some_and(|card| card.waiting())),
-            Waiting::Elicitation { agent: key, id } => agent(key)
-                .and_then(|agent| agent.pending_elicitation.as_ref())
-                .is_some_and(|pending| elicitation_id(pending) == *id),
-            Waiting::Browser { agent: key, id } => {
-                agent(key).is_some_and(|agent| agent.browser_ask == Some(*id))
-            }
-        }
-    }
-
-    /// 回答待ちの知らせが、見ているはずのスマホに届いていなかった。まだ待っていれば、その端末へ送ります。送らない条件は、
-    /// はじめに知らせるとき（`push_notice`・`push_notify`）と同じです。
-    fn push_missed(&mut self, notice: crate::remote_push::Notice) {
-        if self.core.viewing.focused
-            || !self.core.settings.notifications
-            || !self.core.presence.status().pushes()
-            || !notice
-                .waits
-                .as_ref()
-                .is_some_and(|waits| self.still_waits(waits))
-        {
-            return;
-        }
-        self.core.send_push(notice);
     }
 
     /// ユーザーがいま見ているチャンネルと、開いているスレッド。ほかのアプリを使っている間と、チャンネル以外を
@@ -11947,7 +11903,7 @@ impl TanacodeApp {
             match id.kind {
                 tasks::TaskKind::Command => tasks::Detail::Lines(
                     background
-                        .output_tail(&id.id, tasks::DETAIL_LINES)
+                        .output_tail(&id.id, crate::core::tasks::DETAIL_LINES)
                         .unwrap_or_default()
                         .into_iter()
                         .map(|line| (None, line))
@@ -15620,122 +15576,33 @@ impl TanacodeApp {
         self.on_core(|core| core.publish_to_phone(now, selected));
     }
 
-    /// スマホからの依頼を送り、どうなったかを返事します。印（`PhoneRequest::token`）を覚えておき、同じ印の依頼がもう一度
-    /// 届いたら、始めずに前の結果を返します。つながりが切れたあとは、受け取っていたかだけを聞かれる（`PhoneRequest::ask`）。
-    /// 断った物は覚えません（わけが無くなれば、送り直して始められる）。
-    fn answer_phone_request(
-        &mut self,
-        index: Option<usize>,
-        request: &crate::remote_app::PhoneRequest,
-        now: f64,
-    ) {
-        use crate::remote_app::{PhonePlace, SendOutcome};
-        let known = request.token.as_ref().and_then(|token| {
-            let (_, outcome) = self.phone_sends.iter().find(|(known, _)| known == token)?;
-            Some(outcome.clone())
-        });
-        let outcome = known.unwrap_or_else(|| {
-            let outcome = match index {
-                _ if request.ask => SendOutcome::Unknown,
-                _ if let Some(place) = PhonePlace::parse(&request.agent) => {
-                    self.post_from_phone(&place, request, now)
-                }
-                Some(index) => self.send_from_phone_quoting(
-                    index,
-                    (&request.text, request.quote.clone()),
-                    request.inserted.as_deref(),
-                    &request.files,
-                    now,
-                ),
-                None => SendOutcome::refused(self.core.l.t("remote_app_not_found")),
-            };
-            // 受け取っていないと答えた印も覚える（切れる前に送った同じ依頼が、あとから届いても始めない。スマホは、新しい印で
-            // 送り直す）。
-            if let Some(token) = &request.token
-                && !matches!(outcome, SendOutcome::Refused { .. })
-            {
-                self.phone_sends.push_back((token.clone(), outcome.clone()));
-                if self.phone_sends.len() > PHONE_SENDS_KEPT {
-                    self.phone_sends.pop_front();
-                }
-            }
-            outcome
-        });
-        // 返事を待たない前の版の画面からの依頼は、断ったわけを Mac で知らせる。
-        if !request.answer.send(outcome.clone())
-            && request.token.is_none()
-            && let SendOutcome::Refused { reason, .. } = outcome
-        {
-            self.notify_error(reason);
+    /// スマホからの操作を 1 つ行い、返事をします。コアが行わなかった操作だけを、画面側で行います。
+    fn apply_remote_command(&mut self, command: crate::remote_app::Command, now: f64) {
+        let shown = self.shown_at(now);
+        let left = self.on_core(|core| core.apply_remote_command(command, &shown));
+        if let Some(command) = left {
+            self.apply_screen_command(command, now);
         }
     }
 
-    fn apply_remote_command(&mut self, command: crate::remote_app::Command, now: f64) {
-        use crate::remote_app::Command;
-        let find = |agents: &[Agent], key: &str| {
-            agents
-                .iter()
-                .position(|agent| agent.key == key && !agent.archived)
-        };
+    fn apply_screen_command(&mut self, command: ScreenCommand, now: f64) {
         match command {
-            Command::Missed(notice) => self.push_missed(notice),
-            Command::Send(request) => {
-                let index = find(&self.core.agents, &request.agent);
-                self.answer_phone_request(index, &request, now);
-            }
-            Command::Queue(request) => {
-                let value = match find(&self.core.agents, &request.agent) {
-                    Some(index) => self.answer_queue_request(index, &request.action),
-                    // アーカイブした会話。取り消していない依頼は受け箱に残っている。受け取ったあとなら、失わないよう
-                    // スマホに残させる。
-                    None => {
-                        let taken =
-                            matches!(request.action, crate::remote_app::QueueAction::Taken { .. });
-                        serde_json::json!({ "state": if taken { "returned" } else { "gone" } })
-                    }
-                };
-                request.answer.send(value);
-            }
-            Command::Post(request) => self.answer_post_request(&request, now),
-            Command::Definition(request) => self.answer_definition_request(&request),
-            Command::Member(request) => self.answer_member_request(&request),
-            Command::Ask(request) => self.answer_ask_request(&request),
-            Command::Agent(request) => self.answer_agent_request(&request, now),
-            Command::Channel(request) => self.answer_channel_request(&request),
-            Command::Schedule(request) => self.answer_schedule_request(&request),
-            Command::Talk(request) => self.answer_talk_request(&request, now),
-            Command::Me(request) => self.answer_me_request(&request, now),
-            Command::Memo(request) => self.answer_memo_request(&request),
-            Command::Code(request) => self.answer_code_request(&request, now),
-            Command::Settings(request) => self.answer_settings_request(&request, now),
-            Command::Import(request) => self.answer_import_request(&request),
-            // 以前のバージョンの画面からの回答。返事は待っていない。
-            Command::Permission { agent, id, reply } => {
-                self.answer_ask_request(&crate::remote_app::AskRequest {
-                    agent,
-                    id,
-                    deed: crate::remote_app::AskDeed::Permission {
-                        reply,
-                        whole: false,
-                    },
-                    answer: crate::remote_app::Answer::default(),
-                });
-            }
-            Command::Question { agent, id, answers } => {
-                self.answer_ask_request(&crate::remote_app::AskRequest {
-                    agent,
-                    id,
-                    deed: crate::remote_app::AskDeed::Question(answers),
-                    answer: crate::remote_app::Answer::default(),
-                });
-            }
-            Command::FilesChanged { agent, change } => {
+            ScreenCommand::Definition(request) => self.answer_definition_request(&request),
+            ScreenCommand::Member(request) => self.answer_member_request(&request),
+            ScreenCommand::Agent(request) => self.answer_agent_request(&request, now),
+            ScreenCommand::Channel(request) => self.answer_channel_request(&request),
+            ScreenCommand::Me(request) => self.answer_me_request(&request, now),
+            ScreenCommand::Memo(request) => self.answer_memo_request(&request),
+            ScreenCommand::Code(request) => self.answer_code_request(&request, now),
+            ScreenCommand::Settings(request) => self.answer_settings_request(&request, now),
+            ScreenCommand::Import(request) => self.answer_import_request(&request),
+            ScreenCommand::FilesChanged { agent, change } => {
                 use crate::remote_contents::Change;
                 // エクスプローラーとエディタが見ているのが、変えたエージェントの（チャンネルとスレッドで開いたファイルなら、
                 // チャンネルの）作業フォルダのときだけ伝える（ほかの作業フォルダなら、切り替えたときに読み直される）。
                 let folder = match crate::remote_app::PhonePlace::parse(&agent) {
                     Some(place) => self.core.phone_workspace(&place).map(|found| found.root),
-                    None => match find(&self.core.agents, &agent) {
+                    None => match self.core.live_agent(&agent) {
                         Some(index) => self.core.agents[index].workspace.clone(),
                         None => return,
                     },
@@ -63645,14 +63512,6 @@ mod picker;
 #[path = "picker_tests.rs"]
 mod picker_tests;
 
-/// 順番待ちの見出しと、スマホからの操作。
-#[path = "phone_queue.rs"]
-mod phone_queue;
-
-/// スマホの画面のチャンネル・スレッド・一覧と、スマホからの投稿と投稿への操作。
-#[path = "phone_channels.rs"]
-mod phone_channels;
-
 /// スマホからのエージェント定義の一覧・追加・編集。
 #[path = "phone_definitions.rs"]
 mod phone_definitions;
@@ -63668,16 +63527,6 @@ mod phone_me;
 mod phone_memo;
 #[path = "phone_settings.rs"]
 mod phone_settings;
-#[path = "phone_tools.rs"]
-mod phone_tools;
-
-/// スマホの、エージェントとの会話の操作。
-#[path = "phone_talk.rs"]
-mod phone_talk;
-
-/// スマホからの予約投稿と予約送信。
-#[path = "phone_schedule.rs"]
-mod phone_schedule;
 
 /// スマホからのチャンネルの操作（作成・編集・アーカイブと復元）。
 #[path = "phone_channel_edit.rs"]
@@ -63686,10 +63535,6 @@ mod phone_channel_edit;
 /// スマホからのエージェントの操作（編集・アーカイブ・マスターの交代）。
 #[path = "phone_agents.rs"]
 mod phone_agents;
-
-/// スマホに出す、人を待っている頼み（MCP の質問・ブラウザの操作など）と、その答え。
-#[path = "phone_asks.rs"]
-mod phone_asks;
 
 /// スマホからの、チャンネルへのエージェントの追加。
 #[path = "phone_members.rs"]

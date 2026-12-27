@@ -1098,3 +1098,42 @@ fn 返事の見本には_スマホからの伝文がすべてある() {
     assert!(known.len() > 90, "{known:?}");
     assert_eq!(known, asked);
 }
+
+/// コアが行う操作（過ぎた時刻の通知の予約）と、画面側が行う操作（設定）を交互に届け、返事の言葉で順番を確かめる。
+#[test]
+fn コアと画面側の操作が混ざっても_届いた順に_1_件ずつ終える() {
+    let mut sample = sample();
+    let channel = format!("channel:{}", sample.app.core.channels[0].id);
+    let post = id(&sample, "post-0");
+    let link = sample.app.core.remote_app.link();
+    let mut answers = Vec::new();
+    for language in ["en", "ja", "en"] {
+        let set = json!({ "kind": "settings_set", "row": "language", "value": language });
+        let (sender, answer) = oneshot::channel();
+        let to = ra::Answer::to(sender);
+        link.commands
+            .send(ra::parse_screen_command(&set, to).unwrap())
+            .unwrap();
+        answers.push((language, "settings", answer));
+        let remind = json!({ "kind": "post_remind", "agent": channel, "post": post, "at": 1 });
+        let (sender, answer) = oneshot::channel();
+        let mut request = ra::parse_post_request(&remind).unwrap();
+        request.answer = ra::Answer::to(sender);
+        link.commands.send(Command::Post(request)).unwrap();
+        answers.push((language, "post", answer));
+    }
+    // 描かずに進める（ウィンドウが隠れている間と同じ）。
+    let ctx = sample.app.ctx.clone();
+    sample.app.advance(&ctx);
+    for (language, kind, mut answer) in answers {
+        let reply = answer.try_recv().unwrap();
+        if kind == "settings" {
+            assert_eq!(reply["state"], "done");
+        } else {
+            let reason = reply["reason"].as_str().unwrap();
+            let japanese = reason.contains("過去");
+            assert_eq!(japanese, language == "ja", "{reason}");
+        }
+    }
+    assert_eq!(sample.app.core.settings.language, "en");
+}

@@ -1,21 +1,30 @@
 //! スマホの画面への公開。一覧、開いている会話、チャンネルなどの場所を作り、待ち受け（`remote_server`）へ渡します。
 //!
 //! 公開するのは、つながっている間だけです。中身を作るのは、スマホが開いている物と、先に作っておく一覧（`LISTS_AHEAD`）
-//! だけです。スマホからの操作は、まだ画面側（`phone_*.rs`）にあります。
+//! だけです。
+//!
+//! スマホからの操作は、ここ（`Core::apply_remote_command`）で 1 件ずつ行います。まだ画面側にある操作は `ScreenCommand` で返します。
 
+mod asks;
 mod heads;
 mod places;
+mod posts;
+mod queue;
+mod requests;
+mod schedule;
+mod talk;
+mod tools;
 
 pub(crate) use places::{PhonePermission, card_id, phone_questions};
 
 use super::{
-    Agent, ChatItem, Core, PendingPermission, PendingQuestion, SYNC_TICK, ToolState, aside_title,
-    for_phone, is_aside_like, permission_plain, permission_title_key, quotable, remote_card_id,
-    row_name, sent_files_notice, this_run,
+    Agent, ChatItem, Core, PendingPermission, PendingQuestion, SYNC_TICK, Shown, ToolState,
+    aside_title, for_phone, is_aside_like, permission_plain, permission_title_key, quotable,
+    remote_card_id, row_name, sent_files_notice, this_run,
 };
-use crate::{channel::Member, store};
+use crate::{channel::Member, remote_app as ra, store};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
@@ -38,6 +47,8 @@ pub(crate) struct Phone {
     /// ずれの備えの番号（`Snapshot::resync`）と、最後に進めた時刻（`REMOTE_RESYNC_EVERY` ごとに進める）。
     resync: u64,
     resynced_at: f64,
+    /// 送る物ごとの印と結果（`requests::PHONE_SENDS_KEPT` 件まで）。同じ物がもう一度届いたら、始めずに前の結果を返す。
+    sends: VecDeque<(String, crate::remote_app::SendOutcome)>,
     /// 自分のアイコン（ID と data URL）。アイコンが変わるまで使い回す。
     pub user_icon: std::cell::RefCell<Option<(String, Arc<str>)>>,
 }
@@ -51,12 +62,96 @@ impl Default for Phone {
             opened: HashSet::new(),
             resync: 0,
             resynced_at: f64::NEG_INFINITY,
+            sends: VecDeque::new(),
             user_icon: Default::default(),
         }
     }
 }
 
+/// スマホからの操作のうち、まだ画面側（`phone_*.rs`）で行う物。
+pub(crate) enum ScreenCommand {
+    Definition(ra::DefinitionRequest),
+    Member(ra::MemberRequest),
+    Agent(ra::AgentRequest),
+    Channel(ra::ChannelRequest),
+    Me(ra::MeRequest),
+    Memo(ra::MemoRequest),
+    Code(ra::CodeRequest),
+    Settings(ra::SettingsRequest),
+    Import(ra::ImportRequest),
+    /// スマホがエージェントの作業フォルダのファイルを変えた。
+    FilesChanged {
+        agent: String,
+        change: crate::remote_contents::Change,
+    },
+}
+
 impl Core {
+    /// スマホからの操作を 1 つ行い、返事をします。画面側で行う操作なら、何もせずに返します。
+    pub(crate) fn apply_remote_command(
+        &mut self,
+        command: ra::Command,
+        shown: &Shown,
+    ) -> Option<ScreenCommand> {
+        use ra::Command;
+        match command {
+            Command::Missed(notice) => self.push_missed(notice),
+            Command::Send(request) => {
+                let index = self.live_agent(&request.agent);
+                self.answer_phone_request(index, &request, shown);
+            }
+            Command::Queue(request) => {
+                let value = match self.live_agent(&request.agent) {
+                    Some(index) => self.answer_queue_request(index, &request.action),
+                    // アーカイブした会話。取り消していない依頼は受け箱に残っている。受け取ったあとなら、失わないよう
+                    // スマホに残させる。
+                    None => {
+                        let taken = matches!(request.action, ra::QueueAction::Taken { .. });
+                        serde_json::json!({ "state": if taken { "returned" } else { "gone" } })
+                    }
+                };
+                request.answer.send(value);
+            }
+            Command::Post(request) => self.answer_post_request(&request, shown),
+            Command::Ask(request) => self.answer_ask_request(&request),
+            Command::Schedule(request) => self.answer_schedule_request(&request),
+            Command::Talk(request) => self.answer_talk_request(&request, shown),
+            // 以前のバージョンの画面からの回答。返事は待っていない。
+            Command::Permission { agent, id, reply } => {
+                self.answer_ask_request(&ra::AskRequest {
+                    agent,
+                    id,
+                    deed: ra::AskDeed::Permission {
+                        reply,
+                        whole: false,
+                    },
+                    answer: ra::Answer::default(),
+                });
+            }
+            Command::Question { agent, id, answers } => {
+                self.answer_ask_request(&ra::AskRequest {
+                    agent,
+                    id,
+                    deed: ra::AskDeed::Question(answers),
+                    answer: ra::Answer::default(),
+                });
+            }
+            Command::Definition(request) => return Some(ScreenCommand::Definition(request)),
+            Command::Member(request) => return Some(ScreenCommand::Member(request)),
+            Command::Agent(request) => return Some(ScreenCommand::Agent(request)),
+            Command::Channel(request) => return Some(ScreenCommand::Channel(request)),
+            Command::Me(request) => return Some(ScreenCommand::Me(request)),
+            Command::Memo(request) => return Some(ScreenCommand::Memo(request)),
+            Command::Code(request) => return Some(ScreenCommand::Code(request)),
+            Command::Settings(request) => return Some(ScreenCommand::Settings(request)),
+            Command::Import(request) => return Some(ScreenCommand::Import(request)),
+            Command::FilesChanged { agent, change } => {
+                return Some(ScreenCommand::FilesChanged { agent, change });
+            }
+        }
+        None
+    }
+
     /// スマホがつながっている間、一覧と会話を出します。`selected` は、Mac で選んでいるエージェントの位置です。
     pub(crate) fn publish_to_phone(&mut self, now: f64, selected: usize) {
         if !self.remote_app.watched() {

@@ -33,7 +33,7 @@ impl Column {
     }
 }
 
-/// ワークフローの進み具合から、図の列を作ります。`run` はワークフローの状態（`conversation::flow_state`）。
+/// ワークフローの進み具合から、図の列を作ります。`run` はワークフローの状態（`tasks::flow_state`）。
 pub(crate) fn columns(view: &WorkflowView, run: RunState) -> Vec<Column> {
     let progress = &view.progress;
     workflow_groups(progress)

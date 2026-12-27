@@ -27,6 +27,8 @@ pub(crate) struct PhoneTalk {
     tasks: HashMap<String, Value>,
     /// タスクの始まった時刻（UNIX 秒）。経過時間から求めるとぶれるので、初めに求めた値を使い続ける。
     started: HashMap<String, u64>,
+    /// 入力の候補にするファイル（エージェントの鍵、読んだ時刻、一覧）。
+    pub(super) files: Option<(String, f64, Vec<crate::file_ref::FileEntry>)>,
 }
 
 impl Core {

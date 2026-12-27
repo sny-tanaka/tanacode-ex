@@ -83,9 +83,11 @@ pub(crate) use members::{
     ArchiveCause, Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,
 };
 pub(crate) use notices::NOTICE_TEXT_CHARS;
-pub(crate) use phone::{PhonePermission, card_id, remote_permission_id, remote_question_id};
+pub(crate) use phone::{PhonePermission, ScreenCommand, card_id};
 #[cfg(test)]
-pub(crate) use phone::{REMOTE_PUBLISH_GAP, REMOTE_RESYNC_EVERY};
+pub(crate) use phone::{
+    REMOTE_PUBLISH_GAP, REMOTE_RESYNC_EVERY, remote_permission_id, remote_question_id,
+};
 #[cfg(test)]
 pub(crate) use plugins::{
     CLAUDE_JSON, FolderCheck, MAX_CONCURRENT_LISTS, ProblemKey, find_offer, outcome_text,
@@ -226,6 +228,8 @@ pub(crate) enum Effect {
     BrowserAsked { agent: String },
     /// エージェントの MCP の接続が終わった。`wait` の番号で待っていた入力欄の文があれば、送り直す。
     McpConnected { agent: String, wait: Option<u64> },
+    /// 投稿（ID）のカードに答えたので、書きかけの回答を捨てる。
+    CardAnswered(String),
     /// スマホが開いているチャンネル（ID）の、前の投稿を読み足せなかった。
     WidenFailed { channel: String, reason: String },
     /// Mac で取り込んだ会話のエージェントを開く。

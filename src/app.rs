@@ -526,10 +526,6 @@ struct AgentView {
     /// 開いているツールのまとまり（`items` の位置）と、詳細を開いているツール（id）。
     open_groups: HashSet<usize>,
     open_tools: HashSet<String>,
-    /// 言語サーバーのプラグインのおすすめ（`plugin_panel`）。
-    lsp_recommendation: plugin_panel::Recommendation,
-    /// マーケットプレイスが決めたコマンドを動かして入れるかの確認（このエージェントで頼んだ物。`plugin_panel`）。
-    plugin_commands: Vec<plugin_panel::PendingCommand>,
 }
 
 impl AgentView {
@@ -1344,8 +1340,6 @@ pub(crate) struct TanacodeApp {
     mcp_secret_input: HashMap<String, String>,
     /// MCP の設定の `${secret:…}` の、入力中のキー（キーの名前ごと）。キーチェーンに置いたら消します。
     mcp_key_input: HashMap<String, String>,
-    /// エージェントの設定の「プラグイン」の欄（`plugin_panel`）。
-    plugin_panel: plugin_panel::PluginPanel,
     /// `${secret:…}` のキーを置けなかった訳。
     mcp_key_error: Option<mcp::SecretProblem>,
     /// secret をキーチェーンに置けなかったサーバーと訳。
@@ -1906,7 +1900,6 @@ impl TanacodeApp {
             mcp_config: None,
             mcp_secret_input: HashMap::new(),
             mcp_key_input: HashMap::new(),
-            plugin_panel: Default::default(),
             mcp_key_error: None,
             mcp_secret_error: None,
             mcp_secret_saved: HashMap::new(),
@@ -2734,11 +2727,6 @@ impl TanacodeApp {
                     }
                 }
                 Effect::McpConnected { agent, wait } => self.mcp_connected(&agent, wait),
-                Effect::UnservedFile { agent, path } => {
-                    if let Some(index) = self.core.agent_index(&agent) {
-                        self.consider_lsp_recommendation(index, &path);
-                    }
-                }
                 Effect::AgentSelected(key) => {
                     if let Some(index) = self.core.agent_index(&key) {
                         self.select_agent(index);
@@ -2754,11 +2742,6 @@ impl TanacodeApp {
                 }
                 Effect::CloseWindow => {
                     self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                Effect::PluginCommandsDropped(key) => {
-                    if let Some(index) = self.core.agent_index(&key) {
-                        self.drop_plugin_commands(index);
-                    }
                 }
                 Effect::ChannelDeleted(id) => self.forget_channel_drafts(&id),
                 Effect::ArchivesChanged => self.post_search.forget_archived(),
@@ -4343,65 +4326,6 @@ impl TanacodeApp {
             .items
             .push(ChatItem::Notice { text, kind });
         self.core.agents[index].latest += 1;
-    }
-
-    /// 入力欄の `/reload-plugins`（Claude Code と同じ）。プラグインの部品（スキル・コマンド・エージェント・出力の
-    /// スタイル・言語サーバーの設定）を読み直し、その作業フォルダの言語サーバーを止める（次に使うときに新しく起こす。
-    /// 起こし直す回数を使い切って止まった物も、0 から数え直す。文書の「stays stopped until you run
-    /// `/reload-plugins`」）。読めなかった言語サーバーの設定があれば、わけも出す。新しく入った言語サーバーの `lsp`
-    /// ツールは、立ち上げたままの Claude Code の CLI には次の依頼で渡る（ツールの一覧は起動の中身に入るので、
-    /// 変わったら CLI を `--resume` で起こし直す。`list_changed` で知らせる形は、CLI が読み直すかを確かめられないので
-    /// 入れない）。
-    fn reload_plugins(&mut self, index: usize) {
-        let Some(workspace) = self.core.agents[index].workspace.clone() else {
-            self.notify_error(self.core.l.t("channel_folder_choose"));
-            return;
-        };
-        let roots = crate::skills::Roots::of(&workspace, &self.core.agents[index].added_folders);
-        crate::skills::forget(&roots);
-        let retired = self.core.lsp.retire_workspace(&workspace);
-        let restarted = retired.len();
-        if !retired.is_empty() {
-            let manager = self.core.lsp.clone();
-            self.core.rt.spawn(async move {
-                manager.stop_servers(retired).await;
-            });
-        }
-        let (servers, skipped) = crate::lsp::servers(&roots);
-        let mut text = self
-            .core
-            .l
-            .t("plugins_reloaded")
-            .replace(
-                "{plugins}",
-                &crate::plugins::enabled_plugins(&roots).len().to_string(),
-            )
-            .replace("{servers}", &servers.len().to_string())
-            .replace("{restarted}", &restarted.to_string());
-        let kind = if skipped.is_empty() {
-            NoticeKind::Info
-        } else {
-            text.push('\n');
-            text.push_str(&self.core.l.t("plugins_reload_skipped"));
-            for reason in &skipped {
-                text.push_str("\n- ");
-                text.push_str(&reason.to_string());
-            }
-            NoticeKind::Error
-        };
-        self.core.agents[index]
-            .items
-            .push(ChatItem::Notice { text, kind });
-        // プラグインの操作が裏で終わったときにも通るので、上を見ている人は動かさない（打ったときは `send` が動かす）。
-        self.core.agents[index].news += 1;
-        // アプリの設定の「プラグイン」と右下の知らせも、この作業フォルダの分を読み直す。読めなかった言語サーバーの
-        // 設定は会話に出したので、右下では出さない（出したことにする）。
-        let added = self
-            .plugin_folder_set()
-            .remove(&workspace)
-            .map(|(_, added)| added)
-            .unwrap_or_default();
-        self.start_folder_check_shown(workspace, added);
     }
 
     /// 書き出しの窓を開きます（範囲は会話の全部）。
@@ -6393,7 +6317,7 @@ impl TanacodeApp {
                     crate::commands::Builtin::Export => self.open_export(current),
                     crate::commands::Builtin::OutputStyle => self.output_style_command(current, ""),
                     crate::commands::Builtin::ReloadPlugins => {
-                        self.reload_plugins(current);
+                        self.on_core(|core| core.reload_plugins(current));
                         self.core.agents[current].latest += 1;
                     }
                 }
@@ -7302,10 +7226,6 @@ impl TanacodeApp {
             self.editor.reload();
             self.post_files.get_mut().refresh();
         }
-        // 読めなかったプラグイン・言語サーバーを、今のエージェントの作業フォルダが変わったら確かめ直し（右下の知らせ）、
-        // プラグインを入れる仕事と、言語サーバーのおすすめの答えを受ける。
-        self.ensure_plugin_check();
-        self.poll_plugin_jobs();
         self.drop_stale_drafts();
         // スマホの画面の頼みを受け、出来事を反映したあとの様子を出す
         self.sync_remote_app(now);
@@ -55512,7 +55432,7 @@ mod tests {
         assert_eq!(ask(&mut app, "talk_builtin", builtin)["state"], "done");
         assert!(!app.core.agents[index].builtins.web_search);
         // おすすめは、見せた物にだけ答えられる
-        app.agent_view_mut(index).lsp_recommendation.offer = Some((
+        app.core.agents[index].lsp_recommendation.offer = Some((
             crate::plugin_cli::LspOffer {
                 id: "pyright-lsp@official".to_owned(),
                 marketplace: "official".to_owned(),
@@ -61762,7 +61682,7 @@ mod tests {
 
     /// プラグインを入れる操作が、裏で終わった形にする。
     fn finish_plugin(app: &mut TanacodeApp, ok: bool) {
-        let target = app.plugin_target(app.current()).unwrap();
+        let target = app.core.plugin_target(app.current()).unwrap();
         let action = crate::plugin_cli::Action {
             plugin: "x@m".to_owned(),
             accept: None,
@@ -61774,7 +61694,7 @@ mod tests {
             shown: None,
         };
         let items = app.agent().items.len();
-        app.finish_plugin_action(target, action, Ok(outcome), false);
+        app.on_core(|core| core.finish_plugin_action(target, action, Ok(outcome), false));
         assert_eq!(app.agent().items.len(), items + 1);
     }
 

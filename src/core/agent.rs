@@ -433,11 +433,15 @@ pub(crate) struct Agent {
     /// 「ログインしてください」のカードを出している MCP サーバーの名前（届いた順）。
     /// ログインが済むか、つなぎ直すか、「あとで」を押すと外します。
     pub(crate) login_cards: Vec<String>,
-    /// 言語サーバーのプラグインのおすすめを、このセッションで出したか（`plugin_panel`。1 回だけ出す）。
+    /// 言語サーバーのプラグインのおすすめを、このセッションで出したか（`plugins`。1 回だけ出す）。
     pub(crate) lsp_shown: bool,
     /// Runtime に、受け持つ言語サーバーの無いファイルを知らせてほしいか（おすすめを止めている・出し終えたら偽。
     /// `AgentEnv::lsp_unserved`）。
     pub(crate) lsp_unserved: Arc<std::sync::atomic::AtomicBool>,
+    /// 言語サーバーのプラグインのおすすめ。
+    pub(crate) lsp_recommendation: super::plugins::Recommendation,
+    /// マーケットプレイスが決めたコマンドを動かして入れるかの確認（このエージェントで頼んだ物）。
+    pub(crate) plugin_commands: Vec<super::plugins::PendingCommand>,
     /// 「キーを入れてください」のカード（MCP サーバーごと）。
     pub(crate) secret_cards: Vec<SecretCard>,
     /// 「あとで」を押したキーのカード（サーバーと、キーの名前の並び）。同じ物は次の依頼で出し直さない
@@ -656,6 +660,8 @@ impl Agent {
             secret_dismissed: Vec::new(),
             mcp_waits: crate::mcp_tools::McpWaits::default(),
             browser_ask: None,
+            lsp_recommendation: Default::default(),
+            plugin_commands: Vec::new(),
             cancel: None,
             stopped_by_quit: false,
             run_id: String::new(),

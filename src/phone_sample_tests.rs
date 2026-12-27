@@ -178,8 +178,8 @@ fn talk_extras(app: &mut TanacodeApp, index: usize, dir: &std::path::Path) {
             text: "名前を変えて".to_owned(),
         }],
     );
-    let target = app.plugin_target(index).unwrap();
-    let view = app.agent_view_mut(index);
+    let target = app.core.plugin_target(index).unwrap();
+    let view = &mut app.core.agents[index];
     view.lsp_recommendation.offer = Some((
         crate::plugin_cli::LspOffer {
             id: "sample-lsp@example".to_owned(),
@@ -190,7 +190,7 @@ fn talk_extras(app: &mut TanacodeApp, index: usize, dir: &std::path::Path) {
         },
         dir.join("src/sample.py"),
     ));
-    view.plugin_commands.push(plugin_panel::PendingCommand {
+    view.plugin_commands.push(crate::core::PendingCommand {
         target,
         action: crate::plugin_cli::Action {
             plugin: "sample-tools@example".to_owned(),
@@ -565,14 +565,14 @@ fn 公開する内容は_設定の画面も見本と同じ() {
     let mut sample = sample();
     settle_plugins(&mut sample.app);
     let folder = std::fs::canonicalize(sample.dir.path()).unwrap();
-    let mut check = plugin_panel::FolderCheck::default();
+    let mut check = crate::core::FolderCheck::default();
     check.listing = Some(Ok(crate::plugin_cli::parse_listing(
         &json!([{ "id": "sample@example", "version": "1.0.0", "scope": "user", "enabled": true,
             "errors": ["見つかりません: sample"] }])
         .to_string(),
     )
     .unwrap()));
-    sample.app.plugin_panel.folders.insert(folder, check);
+    sample.app.core.plugins.folders.insert(folder, check);
     let mut all = serde_json::Map::new();
     for kind in ["settings_open", "me_open"] {
         all.insert(
@@ -598,7 +598,7 @@ fn settle_plugins(app: &mut TanacodeApp) {
     crate::test_wait::until("プラグインの処理の終わり", || {
         now += 0.01;
         app.handle_events(now);
-        !app.plugin_panel.busy()
+        !app.core.plugins.busy()
     });
 }
 
@@ -661,7 +661,7 @@ fn 公開する内容は_共有の状態が変わった後も見本と同じ() {
     let cli = sample.dir.path().join("claude");
     std::fs::write(&cli, "#!/bin/sh\necho 入れられません >&2\nexit 1\n").unwrap();
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-    app.plugin_panel.fixed_cli = Some(cli);
+    app.core.plugins.fixed_cli = Some(cli);
     let install = json!({ "kind": "talk_offer", "agent": key, "offer": "sample-lsp@example", "reply": "install" });
     answers.insert("install".to_owned(), ask(app, install));
     settle_plugins(app);

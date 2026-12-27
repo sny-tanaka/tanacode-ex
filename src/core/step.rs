@@ -51,6 +51,9 @@ impl Core {
         self.sync_mcp_waits(shown);
         // 取り込んだエージェントは画面が開くので、見ている場所を使う処理の後に行う。
         self.finish_imports();
+        // 作業フォルダが変わったら、読めなかったプラグインと言語サーバーを確かめ直す。
+        self.ensure_plugin_check();
+        self.poll_plugin_jobs();
         files_changed
     }
 

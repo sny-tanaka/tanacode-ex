@@ -20,6 +20,7 @@ mod mcp_wakes;
 mod members;
 mod notices;
 mod online;
+mod plugins;
 mod posts;
 mod publish;
 mod quit;
@@ -71,6 +72,14 @@ pub(crate) use members::{
     ArchiveCause, Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,
 };
 pub(crate) use notices::NOTICE_TEXT_CHARS;
+#[cfg(test)]
+pub(crate) use plugins::{
+    CLAUDE_JSON, FolderCheck, MAX_CONCURRENT_LISTS, ProblemKey, find_offer, outcome_text,
+};
+pub(crate) use plugins::{
+    CliError, PendingCommand, ProblemLevel, RecommendAction, SectionPlace, failure_text,
+    plugin_sections, short_folder_name,
+};
 pub(crate) use posts::{AddedPost, PostChangeError, PostImages, PrefixEdit};
 pub(crate) use publish::{BODY_PREVIEW_CHARS, Followers, NewPost, body_preview, one_line};
 #[cfg(test)]
@@ -200,16 +209,12 @@ pub(crate) enum Effect {
     McpConnected { agent: String, wait: Option<u64> },
     /// Mac で取り込んだ会話のエージェントを開く。
     AgentSelected(String),
-    /// 受け持つ言語サーバーの無いファイルをエージェントが書いたので、プラグインを勧めるか確かめる。
-    UnservedFile { agent: String, path: PathBuf },
     /// 既定のブラウザで URL を開く。
     OpenUrl(String),
     /// 待ち合わせが長引いているので、Dock のアイコンで注意を引く。
     Attention,
     /// ウィンドウを閉じる（更新、再起動、終了の待ち合わせが済んだ）。
     CloseWindow,
-    /// エージェント（キー）をアーカイブしたので、付いているプラグインのコマンドの確認を捨てて知らせる。
-    PluginCommandsDropped(String),
     /// アーカイブしたチャンネルを削除したので、その中の下書きを捨てる。
     ChannelDeleted(String),
     /// アーカイブしたチャンネルが変わったので、投稿の検索が覚えている物を読み直す。
@@ -432,6 +437,8 @@ pub(crate) struct Core {
     pub background: crate::background::Background,
     /// エージェントごとのウォークスルー。
     pub walkthroughs: crate::walkthrough::Walkthroughs,
+    /// 読めなかったプラグインと、CLI への依頼。
+    pub plugins: plugins::Plugins,
     /// 既存の会話の取り込み。
     pub imports: imports::Imports,
     /// エージェントごとの、次の依頼に添えるレビューのコメント。Mac のエディタとスマホの両方で付けます。
@@ -609,6 +616,7 @@ impl Core {
             browsers,
             background,
             walkthroughs: Default::default(),
+            plugins: Default::default(),
             imports: Default::default(),
             review_comments: HashMap::new(),
             lsp: crate::lsp::LspManager::shared(),

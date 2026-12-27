@@ -989,6 +989,31 @@ fn 長いコマンドの後ろの秘密の変数と取り消せない操作を�
     }
 }
 
+/// 後ろのコマンドの中身を調べる所で上限に達しても、安全としない。
+#[test]
+fn 中のコマンドを調べ残した文は安全としない() {
+    let place = Place::new();
+    let after =
+        |count: usize| place.outcome(&format!("{}tsc git push --force", "ls; ".repeat(count)));
+    assert_eq!(after(1_998), Outcome::Human(RewriteRemote));
+    // 部分の数が上限ちょうどになり、中の `git push` を調べられない。
+    assert!(matches!(after(1_999), Outcome::Judge(_)));
+}
+
+/// 語の数の上限より少ない長いコマンドは、後ろまで調べた結果になる。
+#[test]
+fn 上限より少ない長いコマンドは後ろまで調べた結果になる() {
+    let place = Place::new();
+    let long = format!("echo {}", "a ".repeat(19_000));
+    assert_eq!(place.outcome(&long), Outcome::Safe);
+    let judged = place.outcome(&format!("{long}; docker build ."));
+    assert!(matches!(judged, Outcome::Judge(_)), "{judged:?}");
+    assert_eq!(
+        place.outcome(&format!("{long}; npm publish")),
+        Outcome::Human(Publish)
+    );
+}
+
 /// 調べる量が増えすぎる文でも短い時間で終わり、調べきれない物を安全としない。
 #[test]
 fn 量の増えすぎる文は短い時間で終わり安全としない() {

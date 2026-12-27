@@ -463,7 +463,11 @@ impl<'a> Checker<'a> {
         self.parts > MAX_PARTS || self.paths > MAX_PATHS || self.started.elapsed() > MAX_TIME
     }
 
-    fn finish(self) -> Checked {
+    fn finish(mut self) -> Checked {
+        // 上限で抜ける所や、中の文だけが上限に達した所が、理由を残していないことがある。調べ残しを安全としない。
+        if self.is_over() {
+            self.unreadable();
+        }
         let outcome = match (self.human, self.judge) {
             (Some(kind), _) => Outcome::Human(kind),
             (None, Some(risk)) => Outcome::Judge(risk),

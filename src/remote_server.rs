@@ -860,7 +860,7 @@ struct Shared {
     logo: Vec<u8>,
     link: Link,
     /// 承認を待つ頼みが届いたときなどに、Mac の画面を描き直す。
-    repaint: Option<eframe::egui::Context>,
+    repaint: Option<crate::wake::Repaint>,
     /// スマホからの git の操作を断るときの文（Mac のソース管理と同じロケールの文）。
     git_texts: crate::remote_git::Texts,
     /// 作業フォルダごとに、書く git の操作を 1 つずつ動かすための鍵。
@@ -881,7 +881,7 @@ pub(crate) fn start(
     port: u16,
     link: Link,
     messages: impl Fn(&str) -> String,
-    repaint: Option<eframe::egui::Context>,
+    repaint: Option<crate::wake::Repaint>,
 ) -> RemoteServer {
     let status = Arc::new(Mutex::new(ServerStatus::Starting));
     let watchers = Watchers::default();
@@ -893,8 +893,8 @@ pub(crate) fn start(
             if let Ok(mut status) = shared_status.lock() {
                 *status = value;
             }
-            if let Some(ctx) = &repaint {
-                ctx.request_repaint();
+            if let Some(repaint) = &repaint {
+                repaint.request_repaint();
             }
         };
         let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
@@ -1074,7 +1074,7 @@ fn router_with(
     rp: RelyingParty,
     link: Link,
     messages: &dyn Fn(&str) -> String,
-    repaint: Option<eframe::egui::Context>,
+    repaint: Option<crate::wake::Repaint>,
     watchers: Watchers,
 ) -> Router {
     let host = rp
@@ -3186,9 +3186,9 @@ fn text<'a>(body: &'a Value, key: &str) -> &'a str {
 }
 
 fn repaint(shared: &Shared) {
-    if let Some(ctx) = &shared.repaint {
+    if let Some(repaint) = &shared.repaint {
         shared.link.stall.asked();
-        ctx.request_repaint();
+        repaint.request_repaint();
     }
 }
 
@@ -3637,7 +3637,7 @@ mod tests {
     async fn serve_repainting(
         auth: RemoteAuth,
         link: Link,
-        repaint: Option<eframe::egui::Context>,
+        repaint: Option<crate::wake::Repaint>,
     ) -> String {
         serve_watching(auth, link, repaint, Watchers::default()).await
     }
@@ -3646,7 +3646,7 @@ mod tests {
     async fn serve_watching(
         auth: RemoteAuth,
         link: Link,
-        repaint: Option<eframe::egui::Context>,
+        repaint: Option<crate::wake::Repaint>,
         watchers: Watchers,
     ) -> String {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -3659,7 +3659,7 @@ mod tests {
         listener: tokio::net::TcpListener,
         auth: RemoteAuth,
         link: Link,
-        repaint: Option<eframe::egui::Context>,
+        repaint: Option<crate::wake::Repaint>,
         watchers: Watchers,
     ) -> String {
         let clock = watchers.pulse.clock.clone();
@@ -4047,7 +4047,8 @@ mod tests {
                 .clear();
         }
         assert!(!ctx.has_requested_repaint());
-        let base = serve_repainting(auth.clone(), app.link(), Some(ctx.clone())).await;
+        let base =
+            serve_repainting(auth.clone(), app.link(), Some(crate::app::repaint_of(&ctx))).await;
         let rp = rp();
         let mut phone = Phone::new();
         phone.pair(&auth, &rp);
@@ -4236,7 +4237,8 @@ mod tests {
         let app = crate::remote_app::AppSide::default();
         // 待ち受けが起こす Mac の画面
         let ctx = eframe::egui::Context::default();
-        let base = serve_repainting(auth.clone(), app.link(), Some(ctx.clone())).await;
+        let base =
+            serve_repainting(auth.clone(), app.link(), Some(crate::app::repaint_of(&ctx))).await;
         let rp = rp();
         let mut phone = Phone::new();
         phone.pair(&auth, &rp);
@@ -5951,7 +5953,8 @@ mod tests {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message as Ws;
         let ctx = eframe::egui::Context::default();
-        let (app, mut stream) = opened_through(Pulse::default(), None, Some(ctx.clone())).await;
+        let (app, mut stream) =
+            opened_through(Pulse::default(), None, Some(crate::app::repaint_of(&ctx))).await;
         let data = tempfile::tempdir().unwrap();
         let path = crate::stall::path_in(data.path());
         app.stall().save_to(path.clone());
@@ -6868,7 +6871,7 @@ mod tests {
     async fn opened_through(
         pulse: Pulse,
         buffer: Option<u32>,
-        repaint: Option<eframe::egui::Context>,
+        repaint: Option<crate::wake::Repaint>,
     ) -> (crate::remote_app::AppSide, WsStream) {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message as Ws;

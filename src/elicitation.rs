@@ -96,6 +96,43 @@ pub(crate) struct ElicitationRequest {
     pub answer: oneshot::Sender<Reply>,
 }
 
+/// 質問の中身（カードに出す物）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Asked {
+    /// 質問した MCP サーバーの名前（設定の名前）。
+    pub server: String,
+    pub message: String,
+    pub mode: Mode,
+}
+
+/// 答えを待っている質問。中身は画面にも渡すので、`Arc` で持ちます。
+pub(crate) struct Held {
+    pub asked: std::sync::Arc<Asked>,
+    pub answer: oneshot::Sender<Reply>,
+}
+
+impl From<ElicitationRequest> for Held {
+    fn from(request: ElicitationRequest) -> Self {
+        let asked = Asked {
+            server: request.server,
+            message: request.message,
+            mode: request.mode,
+        };
+        Self {
+            asked: std::sync::Arc::new(asked),
+            answer: request.answer,
+        }
+    }
+}
+
+impl std::ops::Deref for Held {
+    type Target = Asked;
+
+    fn deref(&self) -> &Asked {
+        &self.asked
+    }
+}
+
 /// 入力の誤り。画面の文言は `app.rs` が種類から決めます。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Problem {

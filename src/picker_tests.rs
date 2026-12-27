@@ -9,6 +9,7 @@ use egui_kittest::{Harness, kittest::Queryable};
 /// 進行中の選択に結果を届ける。空ならキャンセル。
 fn answer(app: &mut TanacodeApp, paths: &[PathBuf]) {
     app.picker.open_for_test().send(paths.to_vec()).unwrap();
+    app.update_public();
     app.settle_picker();
     assert!(!app.picker.active());
 }
@@ -146,6 +147,7 @@ fn エージェントの作業フォルダは_選び始めたエージェント�
     // 選択中に、作業が始まった。終わっていても変えない。
     for busy in [true, false] {
         app.core.agents[1].busy = false;
+        app.update_public();
         app.select_workspace();
         app.core.agents[1].busy = busy;
         app.core.agents[1].run_id = store::new_id();

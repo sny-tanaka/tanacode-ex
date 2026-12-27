@@ -138,6 +138,7 @@ impl Core {
     pub(crate) fn open_agent(&mut self, index: usize) {
         self.failed_reads.remove(&self.agents[index].key);
         self.read_conversation(index);
+        self.show_talk(index);
         let agent = &mut self.agents[index];
         agent.unread = false;
         agent.latest += 1;

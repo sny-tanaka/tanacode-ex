@@ -1587,6 +1587,7 @@
   "queue_send_again": "Send again",
   "command_busy": "You can't use this command while the agent is working. Try again after it finishes.",
   "prompt_moved_to_input": "Couldn't send it right away, so it's in the input box",
+  "send_archived": "You can't send to an archived agent",
   "queued_header": "Request from the queue",
   "send_queue_tip": "Add to the queue (⌘Enter)",
   "cancel_then_next": "Stop (the next queued request then starts)",

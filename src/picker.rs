@@ -243,6 +243,7 @@ impl TanacodeApp {
         }
         // シートは、ここで呼んだ時点で画面のスレッドから開く。実行環境では結果だけを待つ。
         let (tx, rx) = crate::wake::channel();
+        let public = self.snapshot();
         let one = |picked: Option<rfd::FileHandle>| -> Vec<PathBuf> {
             picked
                 .into_iter()
@@ -252,25 +253,25 @@ impl TanacodeApp {
         match options.mode {
             Mode::Folder => {
                 let picked = dialog.pick_folder();
-                self.core.rt.spawn(async move {
+                public.runtime.spawn(async move {
                     let _ = tx.send(one(picked.await));
                 });
             }
             Mode::File => {
                 let picked = dialog.pick_file();
-                self.core.rt.spawn(async move {
+                public.runtime.spawn(async move {
                     let _ = tx.send(one(picked.await));
                 });
             }
             Mode::Save => {
                 let picked = dialog.save_file();
-                self.core.rt.spawn(async move {
+                public.runtime.spawn(async move {
                     let _ = tx.send(one(picked.await));
                 });
             }
             Mode::Files => {
                 let picked = dialog.pick_files();
-                self.core.rt.spawn(async move {
+                public.runtime.spawn(async move {
                     let files = picked.await.unwrap_or_default();
                     let _ = tx.send(files.iter().map(|file| file.path().to_path_buf()).collect());
                 });
@@ -311,19 +312,17 @@ impl TanacodeApp {
         match purpose {
             Purpose::AgentFolder { agent, run } => match self.present_agent(&agent) {
                 None => self.notify_error(self.public.l.t("picker_agent_gone")),
-                Some(index)
-                    if self.core.agents[index].busy || self.core.agents[index].run_id != run =>
-                {
+                Some((_, agent)) if agent.busy || agent.input.run_id != run => {
                     self.notify_error(self.public.l.t("picker_agent_started"));
                 }
-                Some(index) => self.set_agent_folder(index, path),
+                Some((index, _)) => self.set_agent_folder(index, path),
             },
             Purpose::AddedFolder { agent } => match self.present_agent(&agent) {
                 None => self.notify_error(self.public.l.t("picker_agent_gone")),
-                Some(index) => match self.core.agents[index].workspace.clone() {
+                Some((index, agent)) => match &agent.workspace {
                     None => self.notify_error(self.public.l.t("added_folder_no_workspace")),
                     Some(workspace) => {
-                        let added = self.add_folder_path(index, &workspace, &path);
+                        let added = self.add_folder_path(index, workspace, &path);
                         self.tell_folder_failure(added);
                     }
                 },
@@ -331,24 +330,18 @@ impl TanacodeApp {
             Purpose::ChannelFolder { channel } => match self.present_channel(&channel) {
                 None => self.notify_error(self.public.l.t("picker_channel_gone")),
                 Some(index) => {
-                    self.set_channel_folder(index, path);
+                    self.set_channel_folder(index, path.clone());
                     // 「エージェントを追加」を開いていれば、新しいフォルダの定義を読み直す。
-                    let workspace = self.core.channel_workspace(&self.core.channels[index]);
                     if let Some(adding) = &mut self.add_agents
                         && adding.channel == channel
                     {
-                        if let Some(workspace) = workspace {
-                            adding.personas = persona::load(&workspace);
-                        }
+                        adding.personas = persona::load(&path);
                         adding.error = None;
                     }
                 }
             },
             Purpose::WelcomeFolder => {
-                if self.core.channels.is_empty() {
-                    self.core.settings.workspace = Some(path);
-                    self.save_settings();
-                }
+                self.request(Command::Input(InputCommand::SetFirstFolder(path)));
             }
             Purpose::Field { form, opening } => {
                 if self.picker.opening(form) == opening {
@@ -417,7 +410,7 @@ impl TanacodeApp {
                 }
             }
             Form::ProfileStep => {
-                if self.core.channels.is_empty() && self.profile_step.is_open() {
+                if self.snapshot().channels.is_empty() && self.profile_step.is_open() {
                     self.import_avatar(&Member::User, &path);
                 }
             }
@@ -434,7 +427,7 @@ impl TanacodeApp {
             ComposerKey::Thread(root) => channel
                 .as_deref()
                 .and_then(|id| self.present_channel(id))
-                .is_some_and(|index| self.core.channels[index].find_any(root).is_some()),
+                .is_some_and(|index| self.snapshot().channels[index].find_any(root).is_some()),
         };
         if !present {
             self.notify_error(self.public.l.t("picker_place_gone"));
@@ -464,18 +457,22 @@ impl TanacodeApp {
         self.attach_files(key, &files);
     }
 
-    /// アーカイブしていないエージェント（ID）の、いまの位置。
-    fn present_agent(&self, key: &str) -> Option<usize> {
-        self.core
-            .agent_index(key)
-            .filter(|&index| !self.core.agents[index].archived)
+    /// アーカイブしていないエージェント（ID）の、いまの位置と見出し。
+    fn present_agent(&self, key: &str) -> Option<(usize, Arc<AgentHead>)> {
+        let public = self.snapshot();
+        let index = public.agents.iter().position(|agent| agent.key == key)?;
+        let agent = Arc::clone(&public.agents[index]);
+        (!agent.archived).then_some((index, agent))
     }
 
     /// アーカイブしていないチャンネル（ID）の、いまの位置。
     fn present_channel(&self, id: &str) -> Option<usize> {
-        self.core
-            .channel_index(id)
-            .filter(|&index| !self.core.channels[index].archived)
+        let public = self.snapshot();
+        let index = public
+            .channels
+            .iter()
+            .position(|channel| channel.id == id)?;
+        (!public.channels[index].archived).then_some(index)
     }
 }
 

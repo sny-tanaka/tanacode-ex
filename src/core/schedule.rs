@@ -3,7 +3,10 @@
 use super::{Core, Effect};
 use crate::core::InputEffect;
 use crate::scheduled::{By, Message, Origin, OriginOf, State};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// 予約の一覧で変わった物。画面は、この予約から作った文を捨てます。
 #[derive(Debug, PartialEq, Eq)]
@@ -13,6 +16,20 @@ pub(crate) enum ScheduleChange {
     All,
     /// 変わった予約の ID。
     Ids(HashSet<String>),
+}
+
+/// 予約 `messages` のうち、利用枠からの再開を待っているエージェントと、その時刻。
+pub(crate) fn usage_resume_times(messages: &[Message]) -> HashMap<String, u64> {
+    let mut times = HashMap::new();
+    for message in messages {
+        if message.by == By::UsageLimit && message.state != State::Missed {
+            times
+                .entry(message.agent.clone())
+                .and_modify(|at: &mut u64| *at = (*at).min(message.at))
+                .or_insert(message.at);
+        }
+    }
+    times
 }
 
 impl Core {
@@ -28,14 +45,14 @@ impl Core {
 
     fn read_schedule_changes(&mut self) -> ScheduleChange {
         let Some((revision, changed)) = self.scheduled.changes_since(self.schedule_cache.0) else {
-            self.schedule_cache = (self.scheduled.revision(), self.scheduled.list(None));
+            self.schedule_cache = (self.scheduled.revision(), self.scheduled.list(None).into());
             return ScheduleChange::All;
         };
         if changed.is_empty() {
             return ScheduleChange::None;
         }
         let ids: HashSet<String> = changed.into_iter().map(|(_, id)| id).collect();
-        let cache = &mut self.schedule_cache.1;
+        let cache = Arc::make_mut(&mut self.schedule_cache.1);
         cache.retain(|message| !ids.contains(&message.id));
         cache.extend(ids.iter().filter_map(|id| self.scheduled.get(id)));
         cache.sort_by_key(|message| (message.at, message.created_at));
@@ -57,20 +74,6 @@ impl Core {
         self.schedule_cache.1.iter().any(|message| {
             message.agent == agent && kinds.contains(&message.by) && message.state != State::Missed
         })
-    }
-
-    /// 利用枠からの再開を待っているエージェントと、その時刻（左の一覧の印）。`scheduled_ahead` と同じく控えを見ます。
-    pub(crate) fn usage_resume_times(&self) -> HashMap<String, u64> {
-        let mut times = HashMap::new();
-        for message in &self.schedule_cache.1 {
-            if message.by == By::UsageLimit && message.state != State::Missed {
-                times
-                    .entry(message.agent.clone())
-                    .and_modify(|at: &mut u64| *at = (*at).min(message.at))
-                    .or_insert(message.at);
-            }
-        }
-        times
     }
 
     /// 利用枠からの再開の予約を取り消します（`agent` が `None` なら全員の分）。取り消した物があれば真を返します。

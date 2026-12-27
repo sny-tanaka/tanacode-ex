@@ -3,7 +3,6 @@
 use super::{
     AgentAttached, Asked, ChatItem, Core, Effect, Shown, elicitation_id, first_line, last_reply,
 };
-use crate::core::InputEffect;
 use crate::{
     ProviderKind, channel,
     judge::Task,
@@ -227,11 +226,9 @@ impl Core {
             UiEvent::McpConnected => {
                 let agent = &mut self.agents[index];
                 agent.mcp_connecting = false;
-                // 待つ間にサーバーを止めていれば（オフライン・アーカイブ）、番号が無いので送り直さない。
-                let wait = agent.connect_wait.take();
+                // 待っていた文は、閉じるかを決める前に送り直す（`Core::step`）。
                 let agent = agent.key.clone();
-                self.effects
-                    .push(Effect::Input(InputEffect::McpConnected { agent, wait }));
+                self.mcp_connected.push(agent);
                 return false;
             }
             // `@` で添えたつもりの resource を読めなかった。依頼はそのまま送ったので、会話と知らせに出す。

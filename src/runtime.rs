@@ -2443,26 +2443,66 @@ fn recount_refusals(env: &AgentEnv) {
 /// CLI が途中の依頼を受け取るのを待つ上限。過ぎたらツールの結果を先に返す（依頼は次の切れ目で届く）。
 const STEER_TAKEN_WAIT: Duration = Duration::from_secs(2);
 
-/// 自分でループを回す Provider に、ツールの結果を返します。`news` なら作業の切れ目として、順番待ちの依頼を渡し、作業中に
+/// CLI が自分で動かすツールの 1 回分。通してよいかを答え、動かし終えたら添え書きを返します。
+#[allow(clippy::too_many_arguments)] // 1 か所から、その場の材料をそのまま渡すため。
+async fn serve_builtin(
+    env: &AgentEnv,
+    label: &str,
+    call: &ToolCall,
+    run: BuiltinRun,
+    is_root: bool,
+    gate: &tokio::sync::Mutex<()>,
+    target: (&Connection, &str),
+    to: ResultTo<'_>,
+) {
+    // 判定し直しの答えは CLI にだけ返る。モデルへの知らせは添えない。
+    let returned = run.judging.is_returned();
+    let result = run_builtin(env, label, call, run, is_root, gate).await;
+    // 断ったとき（決まりでも、人でも、止まったときでも）は、受け手が添え書きを読まないので、知らせも添えない。
+    let cut = if !is_root || returned {
+        Cut::None
+    } else if result.is_error {
+        Cut::Steer
+    } else {
+        Cut::News
+    };
+    return_result(env, target, to, result, cut).await;
+}
+
+/// ツールの結果の渡し先: 途中の依頼を渡す先、作業で添えた画像の大きさ、結果を渡す先。
+type ResultTo<'a> = (
+    &'a tokio::sync::mpsc::Sender<provider::Steer>,
+    &'a std::sync::atomic::AtomicU64,
+    tokio::sync::oneshot::Sender<ToolResult>,
+);
+
+/// ツールの結果を返すときに、一緒に渡す物。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// 何も渡さない（作業の切れ目ではない）。
+    None,
+    /// 順番待ちの依頼。
+    Steer,
+    /// 順番待ちの依頼と、作業中に届いた裏のコマンドの知らせ。
+    News,
+}
+
+/// 自分でループを回す Provider に、ツールの結果を返します。作業の切れ目（`cut`）なら、順番待ちの依頼を渡し、作業中に
 /// 届いた裏のコマンドの知らせを結果に添えます（Claude Code と同じく今のターンで届ける。届けた物は起こしの予約から
 /// 消えるので、ターンのあとに二重に起こさない）。
 async fn return_result(
     env: &AgentEnv,
     target: (&Connection, &str),
-    (steers, attached, reply): (
-        &tokio::sync::mpsc::Sender<provider::Steer>,
-        &std::sync::atomic::AtomicU64,
-        tokio::sync::oneshot::Sender<ToolResult>,
-    ),
+    (steers, attached, reply): ResultTo<'_>,
     mut result: ToolResult,
-    news: bool,
+    cut: Cut,
 ) {
     env.handover.hold(result.posts.take());
-    if news {
+    if cut != Cut::None {
         pass_steer(env, steers, target, attached).await;
     }
     // 待つ間に止まっても失わないよう、知らせは返す直前に受け取る。
-    let notice = news
+    let notice = (cut == Cut::News)
         .then(|| add_background_news(env, &mut result))
         .flatten();
     // 受け手がいなければ（CLI が先に終わった）、知らせは戻る。
@@ -4876,16 +4916,12 @@ async fn run_provider_loop(
             reply,
         } = request;
         let (gate, steers, attached) = (&gate, &steers, &attached);
-        let finish = move |result: ToolResult, news: bool| async move {
-            let to = (steers, attached, reply);
-            return_result(env, (connection, model), to, result, is_root && news).await;
-        };
+        let used = (connection, model);
+        let to = (steers, attached, reply);
+        let cut = if is_root { Cut::News } else { Cut::None };
         match by_cli {
             Some(CliTool::Builtin(run)) => builtin.push(async move {
-                // 判定し直しの答えは CLI にだけ返る。モデルへの知らせは添えない。
-                let returned = run.judging.is_returned();
-                let result = run_builtin(env, label, &call, run, is_root, gate).await;
-                finish(result, !returned).await;
+                serve_builtin(env, label, &call, run, is_root, gate, used, to).await;
             }),
             by_cli => serving.push(async move {
                 let _turn = gate.lock().await;
@@ -4893,12 +4929,13 @@ async fn run_provider_loop(
                     // CLI のツールの確認の答えはモデルに渡らないので、知らせは添えない。
                     Some(CliTool::Mcp(target, judging)) => {
                         let asking = approve_cli_mcp(env, label, &call, &target, is_root);
-                        finish(with_cli_judge(judging, asking).await, false).await;
+                        let result = with_cli_judge(judging, asking).await;
+                        return_result(env, used, to, result, Cut::None).await;
                     }
                     _ => {
                         let result =
                             run_tool(env, label, &call, is_root, (connection, model)).await;
-                        finish(result, true).await;
+                        return_result(env, used, to, result, cut).await;
                     }
                 }
             }),
@@ -5453,12 +5490,6 @@ async fn place_images(
         Some(extra) => format!("{prompt}\n\n{extra}"),
         None => prompt,
     };
-    // 会話に入れただけで、まだ接続には渡っていない（渡ったかはアダプターが知らせる）。
-    env.handover.entered(&prompt, history.len());
-    // ここからは、止まっても `Handover::finish` がこの文を会話に残すので、文に入れた知らせは戻さない。
-    if let Some(notice) = notice {
-        notice.delivered();
-    }
     // 前に渡らなかった依頼も、この依頼で渡す。画像は、今回の分を置いた残りに入るだけを添える（人が添えた物なので、
     // ふだんの `own` と同じく、履歴に添えてある分は引かない）。
     let used = images_bytes(images.iter());
@@ -5468,6 +5499,13 @@ async fn place_images(
             .await
             .map(|room| room.saturating_sub(used)),
     };
+    // 会話に入れただけで、まだ接続には渡っていない（渡ったかはアダプターが知らせる）。
+    env.handover.entered(&prompt, history.len());
+    // 知らせは文に入った。ここから会話に残すまでは待つ所が無いので、途中で止まらない（控えない依頼は `Handover` が会話に
+    // 残さないので、待つ所は必ずこれより前に置く）。
+    if let Some(notice) = notice {
+        notice.delivered();
+    }
     env.handover.lend(history, prompt, images, room)
 }
 
@@ -16805,7 +16843,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             let (reply, answer) = tokio::sync::oneshot::channel();
             let to = (&steers, &attached, reply);
             let result = ToolResult::ok("結果");
-            let returning = return_result(&env, (&connection, "m"), to, result, true);
+            let returning = return_result(&env, (&connection, "m"), to, result, Cut::News);
             if received {
                 // 画面が途中の依頼を答える前に、作業ごと捨てる。
                 tokio::pin!(returning);
@@ -16816,6 +16854,97 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
                 drop(answer);
                 returning.await;
             }
+            news_is_left(&background, &scheduled);
+        }
+    }
+
+    /// 控えない依頼（アプリが入れた再開の依頼など）で、前に渡らなかった大きな画像の置き方を決めるのを待つ間に止める。
+    #[tokio::test]
+    async fn 控えない依頼が画像の置き方を待つ間に止まっても_終わったコマンドの知らせを失わない() {
+        let dir = tempfile::tempdir().unwrap();
+        use_bedrock(dir.path());
+        // 画像に使える大きさを数えるときに、MCP サーバーの起動の確認で待つ。
+        let config = r#"{"mcpServers": {"s": {"command": "sleep", "args": ["600"]}}}"#;
+        std::fs::write(dir.path().join(".mcp.json"), config).unwrap();
+        let (mut env, _rx, background, scheduled) = env_with_news(dir.path());
+        let store = dir.path().join("post_images");
+        let earlier: Vec<_> = (0..4)
+            .map(|index| {
+                let mut image = largest_image(index);
+                image.data[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+                image
+            })
+            .collect();
+        let item = Undelivered {
+            prompt: "前の依頼".to_owned(),
+            images: crate::post_image::save(&store, "post", &earlier).unwrap(),
+            ..Undelivered::default()
+        };
+        let carried = Carried::load(vec![item], Some(&store));
+        env.handover = Handover::new(env.tx.clone(), carried, None);
+        let notice = background_notice(&env);
+        assert!(
+            scheduled.list(Some("me")).is_empty(),
+            "知らせを受け取っていない"
+        );
+        let connection = api_connection(ProviderKind::Claude);
+        let mut images = Vec::new();
+        {
+            let ask = (&[] as &[Message], "続けて".to_owned());
+            let placing = place_images(&env, (&connection, "m"), ask, &mut images, 0, notice);
+            tokio::pin!(placing);
+            assert!(futures_util::poll!(&mut placing).is_pending());
+        }
+        news_is_left(&background, &scheduled);
+    }
+
+    /// CLI が自分で動かすツールを断ると、受け手は添え書きを読まない。決まりで断ったときも、人が断ったときも同じ。
+    #[tokio::test]
+    async fn cli_の組み込みのツールを断っても_終わったコマンドの知らせを失わない() {
+        let connection = api_connection(ProviderKind::Claude);
+        for by_rule in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut env, rx, background, scheduled) = env_with_news(dir.path());
+            if by_rule {
+                let denied = vec![tools::RUN_COMMAND.to_owned()];
+                env.tools = crate::persona::ToolPolicy::new(None, denied);
+            }
+            // 人への確認が出たら断る。
+            let answering = std::thread::spawn(move || {
+                let mut asked = 0;
+                while let Ok(event) = rx.recv() {
+                    if let UiEvent::Permission(request) = event {
+                        asked += 1;
+                        let _ = request.answer.send(PermissionAnswer::Deny(None));
+                    }
+                }
+                asked
+            });
+            let call = ToolCall {
+                id: "t1".to_owned(),
+                name: tools::RUN_COMMAND.to_owned(),
+                arguments: json!({ "command": "git push --force" }),
+                metadata: None,
+            };
+            let (decided, decision) = tokio::sync::oneshot::channel();
+            let (_finished, wait) = tokio::sync::oneshot::channel();
+            let run = BuiltinRun {
+                also: Vec::new(),
+                own_outputs: None,
+                judging: Judging::Ours,
+                decided,
+                finished: wait,
+            };
+            let (steers, _steered) = tokio::sync::mpsc::channel(1);
+            let (attached, gate) = (Default::default(), Default::default());
+            // 受け手は、断られたと分かってから添え書きの受け口を捨てる。
+            let (reply, _notes) = tokio::sync::oneshot::channel();
+            let to = (&steers, &attached, reply);
+            let target = (&connection, "m");
+            serve_builtin(&env, "a", &call, run, true, &gate, target, to).await;
+            assert!(decision.await.unwrap().is_err());
+            drop(env);
+            assert_eq!(answering.join().unwrap(), usize::from(!by_rule));
             news_is_left(&background, &scheduled);
         }
     }

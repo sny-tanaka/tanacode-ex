@@ -208,7 +208,7 @@ impl TanacodeApp {
             .iter()
             .map(|&retention| {
                 let id = retention.id().to_owned();
-                (id, self.retention_label(retention, &preview))
+                (id, self.core.retention_label(retention, &preview))
             })
             .collect();
         let chosen = self
@@ -219,7 +219,7 @@ impl TanacodeApp {
             .id();
         let title = self.core.l.t("archive_retention");
         let mut rows = vec![choice("archive_retention", title.clone(), chosen, options)];
-        rows.extend(self.retention_lines(&preview).into_iter().map(note));
+        rows.extend(self.core.retention_lines(&preview).into_iter().map(note));
         json!({ "id": "archive", "title": title, "rows": rows })
     }
 
@@ -238,7 +238,7 @@ impl TanacodeApp {
                     .chain(
                         provider::efforts(profile.kind)
                             .iter()
-                            .map(|id| json!({ "id": id, "label": self.effort_label(id) })),
+                            .map(|id| json!({ "id": id, "label": self.core.effort_label(id) })),
                     )
                     .collect();
                 json!({ "id": profile.id, "label": profile.name, "efforts": efforts })

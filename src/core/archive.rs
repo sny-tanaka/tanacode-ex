@@ -192,7 +192,7 @@ pub(crate) enum WorktreesDone {
     },
 }
 
-/// アーカイブのウィンドウに出すもの。チャンネルと、チャンネルごとのエージェントは別々の窓にします。
+/// アーカイブのウィンドウに出すもの。チャンネルと、チャンネルごとのエージェントは別々のダイアログにします。
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum ArchiveKind {
     Channels,
@@ -846,5 +846,70 @@ impl Core {
         self.effects.push(Effect::ArchivesChanged);
         // 開いているアーカイブの一覧を読み直す（消した行を外す）。
         self.effects.push(Effect::ArchiveListChanged);
+    }
+
+    /// 古いアーカイブを消す日数の名前（今なら消える数があれば添える）。
+    pub(crate) fn retention_label(
+        &self,
+        retention: crate::archive_retention::Retention,
+        preview: &crate::archive_retention::Preview,
+    ) -> String {
+        let text = match retention.days() {
+            Some(days) => self
+                .l
+                .t("archive_retention_days")
+                .replace("{count}", &days.to_string()),
+            None => self.l.t("archive_retention_never"),
+        };
+        let count = preview.counts[retention.index()];
+        if count == 0 {
+            return text;
+        }
+        let would = self.l.t("archive_retention_would_delete");
+        format!("{text} · {}", would.replace("{count}", &count.to_string()))
+    }
+
+    /// 古いアーカイブを消す設定の下に出す文（決まり・次に消えるもの・残すもの）。
+    pub(crate) fn retention_lines(
+        &self,
+        preview: &crate::archive_retention::Preview,
+    ) -> Vec<String> {
+        use crate::archive_retention::Hold;
+        let separator = self.l.t("list_separator");
+        let mut lines = vec![self.l.t("archive_retention_help")];
+        if !preview.names.is_empty() {
+            // 名前はチャンネルなら `#名前`、エージェントなら `@名前` の形で届く。
+            lines.push(
+                self.l
+                    .t("archive_retention_next")
+                    .replace(
+                        "{delay}",
+                        &crate::archive_retention::first_delay_minutes().to_string(),
+                    )
+                    .replace(
+                        "{interval}",
+                        &crate::archive_retention::interval_hours().to_string(),
+                    )
+                    .replace("{names}", &preview.names.join(&separator)),
+            );
+        }
+        // 消す頃だが残すものを、わけごとの数で出す（作業中・予約・用意中・読み込んだまま・時刻が読めない）。
+        let held: Vec<String> = Hold::ALL
+            .iter()
+            .filter(|hold| preview.held[hold.index()] > 0)
+            .map(|hold| {
+                self.l
+                    .t(hold.label_key())
+                    .replace("{count}", &preview.held[hold.index()].to_string())
+            })
+            .collect();
+        if !held.is_empty() {
+            lines.push(
+                self.l
+                    .t("archive_retention_held")
+                    .replace("{reasons}", &held.join(&separator)),
+            );
+        }
+        lines
     }
 }

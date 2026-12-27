@@ -69,10 +69,10 @@ impl TanacodeApp {
                             "title": card.title,
                             // 進捗はエージェントごとの 1 枚なので、持ち主を出す。
                             "owner": (section == Section::Progress)
-                                .then(|| self.overview_who(&card.author)),
+                                .then(|| self.core.overview_who(&card.author)),
                             "assignee": card.assignee.as_ref()
                                 .filter(|_| section == Section::Remaining)
-                                .map(|id| self.overview_who(id)),
+                                .map(|id| self.core.overview_who(id)),
                             "thread": card.thread.as_ref()
                                 .map(|root| format!("thread:{channel}:{root}")),
                             "checked": card.checked,
@@ -112,7 +112,7 @@ impl TanacodeApp {
                     .unwrap_or_default()
                     .iter()
                     .map(
-                        |note| json!({ "who": self.overview_who(&note.author), "text": crate::memo::shown_note(&note.author, &note.text, &self.core.l) }),
+                        |note| json!({ "who": self.core.overview_who(&note.author), "text": crate::memo::shown_note(&note.author, &note.text, &self.core.l) }),
                     )
                     .collect();
                 return Some(json!({

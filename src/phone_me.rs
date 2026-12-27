@@ -36,7 +36,7 @@ impl TanacodeApp {
         let value = match &request.deed {
             MeDeed::Open => self.me_for_phone(),
             MeDeed::Usage => self.usages_for_phone(),
-            MeDeed::Rename { name } => match self.check_user_name(name) {
+            MeDeed::Rename { name } => match self.core.check_user_name(name) {
                 Ok(_) => {
                     self.rename_user(name);
                     done

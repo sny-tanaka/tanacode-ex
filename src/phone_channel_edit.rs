@@ -53,7 +53,7 @@ impl TanacodeApp {
     fn new_channel_form(&self) -> Value {
         let mut value = self.definition_list();
         value["state"] = json!("ready");
-        value["name"] = json!(self.next_channel_name());
+        value["name"] = json!(self.core.next_channel_name());
         value["folder"] = json!(settings_workspace(&self.core.settings));
         value["master"] = match self.core.templates.as_slice() {
             [only] => json!(only.id),

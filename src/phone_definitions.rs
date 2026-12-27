@@ -30,11 +30,11 @@ impl TanacodeApp {
             DefinitionDeed::List => self.definition_list(),
             DefinitionDeed::Personas => self.personas_for_phone(),
             DefinitionDeed::Persona { id } => {
-                let imports = self.persona_imports();
+                let imports = self.core.persona_imports();
                 match imports.iter().find(|import| persona_id(import) == *id) {
                     Some(import) => {
-                        let mut draft = self.blank_template(store::new_id());
-                        self.import_persona(&mut draft, &import.persona);
+                        let mut draft = self.core.blank_template(store::new_id());
+                        self.core.import_persona(&mut draft, &import.persona);
                         self.definition_form(&draft, false)
                     }
                     None => json!({ "state": "gone" }),
@@ -59,7 +59,7 @@ impl TanacodeApp {
                     Some(template) => self.definition_form(template, true),
                     None => json!({ "state": "gone" }),
                 },
-                None => self.definition_form(&self.blank_template(store::new_id()), false),
+                None => self.definition_form(&self.core.blank_template(store::new_id()), false),
             },
             DefinitionDeed::OpenAgent { agent } => match self.core.live_agent(agent) {
                 Some(index) => {
@@ -99,6 +99,7 @@ impl TanacodeApp {
     /// 取り込めるファイルの定義。
     fn personas_for_phone(&self) -> Value {
         let rows: Vec<Value> = self
+            .core
             .persona_imports()
             .iter()
             .map(|import| {
@@ -183,16 +184,15 @@ impl TanacodeApp {
             ),
             None => self.core.l.t("template_default_connection"),
         };
-        let efforts = |kind: Option<ProviderKind>| -> Vec<Value> {
-            let known = kind.map(provider::efforts).unwrap_or_default();
-            std::iter::once(json!({ "id": null, "label": self.effort_follow_label(kind) }))
-                .chain(
-                    known
-                        .iter()
-                        .map(|effort| json!({ "id": effort, "label": self.effort_label(effort) })),
-                )
-                .collect()
-        };
+        let efforts =
+            |kind: Option<ProviderKind>| -> Vec<Value> {
+                let known = kind.map(provider::efforts).unwrap_or_default();
+                std::iter::once(json!({ "id": null, "label": self.core.effort_follow_label(kind) }))
+                    .chain(known.iter().map(
+                        |effort| json!({ "id": effort, "label": self.core.effort_label(effort) }),
+                    ))
+                    .collect()
+            };
         let connections: Vec<Value> = std::iter::once(json!({
             "id": null,
             "label": follow,
@@ -276,7 +276,7 @@ impl TanacodeApp {
         let name = |name: &str| {
             if !channel::valid_name(name) {
                 Err(self.core.l.t("name_invalid"))
-            } else if self.template_name_taken(&draft.id, name) {
+            } else if self.core.template_name_taken(&draft.id, name) {
                 Err(self.core.l.t("name_taken"))
             } else {
                 Ok(())
@@ -413,7 +413,7 @@ impl TanacodeApp {
         };
         let base = before
             .cloned()
-            .unwrap_or_else(|| self.blank_template(draft.id.clone()));
+            .unwrap_or_else(|| self.core.blank_template(draft.id.clone()));
         Ok(StoredTemplate {
             name: name.to_owned(),
             icon: draft.icon.clone(),

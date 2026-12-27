@@ -237,6 +237,27 @@ pub(crate) enum Effect {
     BrowserAsked { agent: String },
     /// エージェントの MCP の接続が終わった。`wait` の番号で待っていた入力欄の文があれば、送り直す。
     McpConnected { agent: String, wait: Option<u64> },
+    /// アーカイブしたチャンネル（ID）を一覧から外したので、見ていたら表示を移す。`position` は、一覧の中の元の位置。
+    ChannelClosed { channel: String, position: usize },
+    /// チャンネル（ID）をアーカイブしたことを、「元に戻す」付きのトーストで知らせる。`position` は、一覧の中の元の位置。
+    ChannelArchived {
+        channel: String,
+        position: usize,
+        text: String,
+    },
+    /// チャンネル（ID）のマスターを交代したことを、「元に戻す」付きのトーストで知らせる（前のマスターと、交代した相手のキー）。
+    MasterSwapped {
+        channel: String,
+        previous: String,
+        replaced_by: String,
+        text: String,
+    },
+    /// 自作のスタンプを隠したことを、「元に戻す」付きのトーストで知らせる。トーストが消えたら、本当に消す。
+    StampRemoved { name: String, text: String },
+    /// 消すのを待っていたスタンプと同じ名前の物を追加したので、「元に戻す」のトーストを消す。
+    StampReplaced(String),
+    /// ユーザーの名前を変えたので、名前を決める案内を閉じる。
+    UserRenamed,
     /// 投稿（ID）のカードに答えたので、書きかけの回答を捨てる。
     CardAnswered(String),
     /// スマホが開いているチャンネル（ID）の、前の投稿を読み足せなかった。

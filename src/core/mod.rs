@@ -16,6 +16,8 @@ mod config;
 mod conversations;
 mod delivery;
 mod events;
+mod exports;
+pub(crate) mod flow;
 mod imports;
 mod mcp_wakes;
 mod members;
@@ -31,6 +33,7 @@ mod quotes;
 mod remote_control;
 mod resumes;
 mod schedule;
+mod sending;
 mod settings;
 mod start;
 mod steering;
@@ -74,14 +77,17 @@ pub(crate) use delivery::{
 pub(crate) use delivery::{SKILL_HEAD, of_delivery, unmentioned_note};
 #[cfg(test)]
 pub(crate) use events::answers_without_conversation;
+pub(crate) use exports::ExportDialog;
 pub(crate) use imports::PhoneImport;
 pub(crate) use members::{
     ArchiveCause, Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,
 };
 pub(crate) use notices::NOTICE_TEXT_CHARS;
-pub(crate) use phone::{PhonePermission, card_id, remote_permission_id, remote_question_id};
+pub(crate) use phone::{PhonePermission, ScreenCommand, card_id};
 #[cfg(test)]
-pub(crate) use phone::{REMOTE_PUBLISH_GAP, REMOTE_RESYNC_EVERY};
+pub(crate) use phone::{
+    REMOTE_PUBLISH_GAP, REMOTE_RESYNC_EVERY, remote_permission_id, remote_question_id,
+};
 #[cfg(test)]
 pub(crate) use plugins::{
     CLAUDE_JSON, FolderCheck, MAX_CONCURRENT_LISTS, ProblemKey, find_offer, outcome_text,
@@ -104,15 +110,17 @@ pub(crate) use quotes::{People, QuoteView, Rows, for_phone, row_name};
 #[cfg(test)]
 pub(crate) use resumes::usage_limit_notice;
 pub(crate) use schedule::ScheduleChange;
+pub(crate) use sending::{Attachment, Called, Hold, Outgoing, Placed, QUEUE_HEAD};
 pub(crate) use start::{MAX_TITLE_CHARS, find_persona};
 #[cfg(test)]
 pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};
 #[cfg(test)]
 pub(crate) use texts::utc_parts;
 pub(crate) use texts::{
-    MAX_QUOTE_CHARS, aside_title, closed_quote, first_line, inline_images, is_aside_like,
-    last_reply, local_parts, permission_plain, permission_summary, permission_title_key, place,
-    post_clock, quotable, sent_files_notice, work_end_words,
+    MAX_QUOTE_CHARS, aside_title, closed_quote, elicitation_problem, failure_reason, first_line,
+    inline_images, is_aside_like, last_reply, local_parts, localized_text, permission_plain,
+    permission_summary, permission_title_key, place, post_clock, quotable, sent_files_notice,
+    work_end_words,
 };
 pub(crate) use timers::background_news_text;
 #[cfg(test)]
@@ -220,6 +228,8 @@ pub(crate) enum Effect {
     BrowserAsked { agent: String },
     /// エージェントの MCP の接続が終わった。`wait` の番号で待っていた入力欄の文があれば、送り直す。
     McpConnected { agent: String, wait: Option<u64> },
+    /// 投稿（ID）のカードに答えたので、書きかけの回答を捨てる。
+    CardAnswered(String),
     /// スマホが開いているチャンネル（ID）の、前の投稿を読み足せなかった。
     WidenFailed { channel: String, reason: String },
     /// Mac で取り込んだ会話のエージェントを開く。
@@ -462,9 +472,9 @@ pub(crate) struct Core {
     pub attached_shown: std::cell::RefCell<HashMap<String, crate::post_file::Shown>>,
     /// 停止を押して、終わるのを待っているバックグラウンドのコマンドの ID。
     pub task_stopping: HashSet<String>,
-    /// スマホの待ち受けとやり取りする口。
+    /// スマホの待ち受け（API サーバー）とのやり取り。
     pub remote_app: crate::remote_app::AppSide,
-    /// スマホに出す物の覚え。
+    /// スマホに公開するために作っておいた内容と、公開の状態。
     pub phone: phone::Phone,
     /// 既存の会話の取り込み。
     pub imports: imports::Imports,

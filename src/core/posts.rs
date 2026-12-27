@@ -633,4 +633,32 @@ impl Core {
             }
         }
     }
+
+    /// 人が自分の投稿を書き直します（Mac とスマホで同じ。どの古さの投稿でも）。本文が変わったら真。投稿が無ければ
+    /// `None`、直せないわけは中の `Err` で返します。
+    pub(crate) fn edit_own_post(
+        &mut self,
+        index: usize,
+        post: &str,
+        text: String,
+    ) -> Result<Option<Result<bool, String>>, PostChangeError> {
+        let now = store::now_secs();
+        let changed = self.change_post(index, post, |post| {
+            let before = post.text.clone();
+            let edited = channel::edit_post(post, &Member::User, text.clone(), now);
+            let modified = edited == Ok(true);
+            ((edited, before), modified)
+        })?;
+        let Some((edited, before)) = changed else {
+            return Ok(None);
+        };
+        if edited == Ok(true) {
+            self.works.log.edited(post, &before, &text);
+            self.channels[index].updated_at = now;
+            self.save_channel(index);
+            // 前の本文の訳は、消したときと同じく忘れる（新しい本文は別の文として訳す）。
+            self.forget_translation(&before);
+        }
+        Ok(Some(edited))
+    }
 }

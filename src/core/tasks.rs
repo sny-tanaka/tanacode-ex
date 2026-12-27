@@ -19,6 +19,9 @@ pub(crate) const TASK_TICK: std::time::Duration = std::time::Duration::from_secs
 /// パネルに出す、終わったものの数の上限（会話の履歴から読んだものが溜まっても重くしない）。
 pub(crate) const MAX_FINISHED: usize = 50;
 
+/// 開いたカードの下に出す、コマンドの出力の終わりの行数。
+pub(crate) const DETAIL_LINES: usize = 8;
+
 /// 進み具合の一言にする、裏のコマンドの出力の最後の行の長さの上限（字数）。
 const PROGRESS_CHARS: usize = 120;
 
@@ -332,5 +335,19 @@ impl Core {
             &self.task_stopping,
             now,
         )
+    }
+
+    /// タスクを止めます（今は裏のコマンドだけ。ほかは止める口が無いので何もしない）。止める頼みを送れたら、
+    /// 終わるまで「止めている途中」にして、ボタンを押せなくします。
+    pub(crate) fn stop_task(&mut self, id: &TaskId) {
+        if id.kind != TaskKind::Command || self.task_stopping.contains(&id.id) {
+            return;
+        }
+        if self.background.stop(&id.id) {
+            self.task_stopping.insert(id.id.clone());
+        } else {
+            // 押したときにはもう終わっていた。一覧は次の描画で終わったものに移る。
+            self.inform(self.l.t("task_already_finished"));
+        }
     }
 }

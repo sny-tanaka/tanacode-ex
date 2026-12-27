@@ -1643,3 +1643,77 @@ fn スマホへの公開は_画面が無くても進み_間を空け_つなが�
     core.publish_to_phone(30.0, 0);
     assert_eq!(published(&core), left);
 }
+
+#[test]
+fn スマホが開いた場所の前の投稿を読み足せなければ_待ちを外してから_1_度だけ伝える() {
+    use crate::channel_summary::{ChunkCounts, SUMMARY_CHUNK};
+    use crate::remote_app::PhonePlace;
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, channel) = core_with_agent(dir.path());
+    for number in 0..SUMMARY_CHUNK + 5 {
+        core.add_post(0, post(Member::User, &format!("投稿 {number}"), None));
+    }
+    core.save_channel(0);
+    let held = &mut core.channels[0];
+    let older = ChunkCounts::scan(0, &held.posts[..SUMMARY_CHUNK]);
+    held.shrink(SUMMARY_CHUNK, vec![older]);
+    // データベースのファイルが無ければ、読む依頼は失敗する。
+    core.window = Worker::new(None);
+    let link = core.remote_app.link();
+    link.clients.fetch_add(1, Ordering::Relaxed);
+    let place = PhonePlace::Channel(channel.clone()).key();
+    link.viewing.update(1, |seen| seen.agent = Some(place));
+    let failures = |core: &mut Core| {
+        core.take_effects()
+            .into_iter()
+            .filter(|effect| matches!(effect, Effect::WidenFailed { channel: id, .. } if *id == channel))
+            .count()
+    };
+    core.take_effects();
+    core.publish_to_phone(10.0, 0);
+    assert_eq!(core.window_wants, []);
+    assert_eq!(failures(&mut core), 1);
+    // すぐには依頼し直さない。
+    core.publish_to_phone(10.0 + REMOTE_PUBLISH_GAP, 0);
+    assert_eq!(core.window_wants, []);
+    assert_eq!(failures(&mut core), 0);
+}
+
+#[test]
+fn スマホからの投稿と予約は_画面が無くても進み_送り直しても_1_回だけ() {
+    use crate::remote_app as ra;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, channel) = core_with_channel(dir.path());
+    let place = format!("channel:{channel}");
+    let shown = Shown::default();
+    let send = |core: &mut Core, token: &str| {
+        let message = serde_json::json!({ "agent": place, "text": "画面なし", "token": token, "inserted": [] });
+        let (sender, mut outcome) = tokio::sync::oneshot::channel();
+        let request = ra::parse_request(&message).unwrap().answered_to(sender);
+        assert!(
+            core.apply_remote_command(ra::Command::Send(request), &shown)
+                .is_none()
+        );
+        outcome.try_recv().unwrap()
+    };
+    for (token, posts) in [("a", 1), ("a", 1), ("b", 2)] {
+        assert_eq!(send(&mut core, token), ra::SendOutcome::Started);
+        assert_eq!(core.channels[0].posts.len(), posts);
+    }
+    assert_eq!(stored(dir.path()).posts.len(), 2);
+    let ask = |core: &mut Core, message: serde_json::Value| {
+        let (sender, mut answer) = tokio::sync::oneshot::channel();
+        let command = ra::parse_screen_command(&message, ra::Answer::to(sender)).unwrap();
+        let left = core.apply_remote_command(command, &shown);
+        (left.is_none(), answer.try_recv().ok())
+    };
+    let add = serde_json::json!({ "kind": "schedule_add", "agent": place, "text": "予約",
+        "inserted": [], "at": 4_000_000_000_u64 });
+    let done = serde_json::json!({ "state": "done" });
+    assert_eq!(ask(&mut core, add), (true, Some(done)));
+    assert_eq!(core.scheduled.posts(Some(&channel)).len(), 1);
+    // まだ画面側で行う操作は、返事をせずに返す。
+    let open = serde_json::json!({ "kind": "settings_open" });
+    assert_eq!(ask(&mut core, open), (false, None));
+}

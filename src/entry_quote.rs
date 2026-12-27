@@ -10,8 +10,7 @@
 //!   そのまま行の ID になって保存されます。どの画面から引用しても同じ行は同じ ID で、見ただけの行は保存の形が変わりません。
 
 use super::*;
-pub(super) use crate::core::{People, Rows, for_phone, of_delivery, place, quotable};
-use crate::part::Fit;
+pub(super) use crate::core::{People, Rows, of_delivery, place, quotable};
 
 impl Rows<'_> {
     /// 字を選んだ行の名前（`agent` はエージェントの画面の番号）。
@@ -161,62 +160,6 @@ impl TanacodeApp {
         self.save_agent(index);
         self.quotes.insert(key.clone(), PostQuote { post, part });
         self.focus_composer(key);
-    }
-
-    /// スマホの画面で行 `row` を引用した: 候補を行の ID にして保存し、札に出す中身を返します（Mac の入力欄には触らない）。
-    /// Mac を起動し直した・行が無くなったあとに古い画面から届いた物は、別の行に当てずに `gone` と答えます。`pick` は、選んだ所
-    /// だけの引用（今の行の文に当てられなければ、全体の引用になる）。
-    pub(super) fn quote_phone_row(
-        &mut self,
-        index: usize,
-        row: &str,
-        pick: crate::remote_app::Pick,
-    ) -> serde_json::Value {
-        use crate::remote_app::{Pick, clip};
-        let named = self.read_conversation(index).then(|| {
-            let agent = &self.core.agents[index];
-            let (at, text) = agent.named_row(row)?;
-            let fit = match pick {
-                Pick::Whole => Fit::All,
-                Pick::Spot(spot) => {
-                    let plain = matches!(agent.items[at], ChatItem::User(_));
-                    spot.fit(text, &clip(text), plain)
-                }
-                Pick::Kept(part) => Fit::Part(part),
-            };
-            Some((at, fit))
-        });
-        let Some((at, fit)) = named.flatten() else {
-            return serde_json::json!({ "state": "gone" });
-        };
-        if self.core.agents[index]
-            .item_marks
-            .get(&at)
-            .is_none_or(|mark| mark.id.is_none())
-        {
-            self.core.agents[index].item_id(at);
-            self.save_agent(index);
-        }
-        let part = fit.part();
-        let quote = PostQuote {
-            post: row.to_owned(),
-            part,
-        };
-        let view = self.core.entry_quote_view(index, &quote);
-        let quote = for_phone(&self.core.l, (row, part), &view);
-        // `fit` は、全体の引用になったのが、選んだとおりか、当てられなかったからか（前の版の画面は読み飛ばす）。
-        serde_json::json!({ "state": "quoted", "quote": quote, "fit": fit.name() })
-    }
-
-    /// スマホの画面で行 `row` の全文をコピーする: 切っていない文を返します。
-    pub(super) fn phone_row_text(&mut self, index: usize, row: &str) -> serde_json::Value {
-        let text = self
-            .read_conversation(index)
-            .then(|| self.core.agents[index].named_row(row).map(|(_, text)| text));
-        match text.flatten() {
-            Some(text) => serde_json::json!({ "state": "text", "text": text }),
-            None => serde_json::json!({ "state": "gone" }),
-        }
     }
 
     /// 引用の箱を押した: 元の行へ送ります。

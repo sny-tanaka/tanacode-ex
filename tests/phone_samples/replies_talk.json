@@ -1,0 +1,1076 @@
+{
+  "after": {
+    "always_allow": [
+      "mcp:sample/create_issue"
+    ],
+    "mcp_tools_off": [
+      "mcp:sample/create_issue"
+    ],
+    "state": {
+      "agents": {
+        "000": {
+          "asks": [
+            false,
+            true,
+            false
+          ],
+          "busy": true,
+          "folders": [],
+          "inbox": {},
+          "items": 0,
+          "last": null,
+          "name": "claude",
+          "stopping": false
+        },
+        "001": {
+          "asks": [
+            false,
+            false,
+            false
+          ],
+          "busy": true,
+          "folders": [],
+          "inbox": {},
+          "items": 8,
+          "last": "Assistant { label: \"\", text: \"続けます。\" }",
+          "name": "a",
+          "stopping": false
+        },
+        "002": {
+          "asks": [
+            true,
+            false,
+            false
+          ],
+          "busy": true,
+          "folders": [],
+          "inbox": {},
+          "items": 0,
+          "last": null,
+          "name": "b",
+          "stopping": false
+        },
+        "003": {
+          "asks": [
+            false,
+            false,
+            true
+          ],
+          "busy": false,
+          "folders": [],
+          "inbox": {},
+          "items": 0,
+          "last": null,
+          "name": "claude",
+          "stopping": false
+        },
+        "004": {
+          "asks": [
+            false,
+            false,
+            false
+          ],
+          "busy": false,
+          "folders": [],
+          "inbox": {},
+          "items": 0,
+          "last": null,
+          "name": "old",
+          "stopping": false
+        }
+      },
+      "posts": {
+        "000": {
+          "author": "User",
+          "card": null,
+          "deleted": false,
+          "edited": false,
+          "images": [],
+          "parent": null,
+          "quote": null,
+          "reactions": {
+            "OK": 2
+          },
+          "text": "1 つ目"
+        },
+        "001": {
+          "author": "User",
+          "card": null,
+          "deleted": false,
+          "edited": false,
+          "images": [],
+          "parent": null,
+          "quote": null,
+          "reactions": {},
+          "text": "2 つ目"
+        },
+        "002": {
+          "author": "Agent(\"agent-1\")",
+          "card": null,
+          "deleted": false,
+          "edited": false,
+          "images": [],
+          "parent": "post-0",
+          "quote": null,
+          "reactions": {},
+          "text": "@user 直しました。`src/sample.rs` です"
+        },
+        "003": {
+          "author": "Agent(\"agent-2\")",
+          "card": null,
+          "deleted": false,
+          "edited": false,
+          "images": [],
+          "parent": "post-0",
+          "quote": null,
+          "reactions": {},
+          "text": "確認します"
+        },
+        "004": {
+          "author": "Agent(\"agent-1\")",
+          "card": null,
+          "deleted": false,
+          "edited": false,
+          "images": [],
+          "parent": "post-0",
+          "quote": null,
+          "reactions": {},
+          "text": "許可してください"
+        },
+        "005": {
+          "author": "Agent(\"agent-1\")",
+          "card": null,
+          "deleted": false,
+          "edited": false,
+          "images": [],
+          "parent": null,
+          "quote": null,
+          "reactions": {},
+          "text": "選んでください"
+        },
+        "006": {
+          "author": "Agent(\"agent-2\")",
+          "card": null,
+          "deleted": false,
+          "edited": true,
+          "images": [],
+          "parent": null,
+          "quote": "post-0",
+          "reactions": {},
+          "text": "これのことです"
+        },
+        "007": {
+          "author": "Agent(\"agent-2\")",
+          "card": null,
+          "deleted": true,
+          "edited": false,
+          "images": [],
+          "parent": null,
+          "quote": null,
+          "reactions": {},
+          "text": "消した投稿"
+        }
+      },
+      "saved": {
+        "000": "SavedPost { post: \"post-0\", channel: \"channel-0\", saved_at: 1600000100, remind_at: None, notified: false, done_at: None }",
+        "001": "SavedPost { post: \"post-1\", channel: \"channel-0\", saved_at: 1600000200, remind_at: Some(4000000000), notified: false, done_at: None }"
+      },
+      "scheduled": {
+        "000": {
+          "at": 4000000000,
+          "by": "User",
+          "text": "すぐ送る"
+        }
+      },
+      "scheduled_posts": {
+        "000": {
+          "at": 4000000000,
+          "images": [],
+          "parent": null,
+          "text": "すぐ送る"
+        }
+      }
+    },
+    "web_search": false
+  },
+  "asks": {
+    "000": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "at": 1,
+        "inserted": [],
+        "kind": "schedule_add",
+        "quote": "post-0",
+        "text": "昔の予約"
+      },
+      "reply": {
+        "reason": "過去の時刻は予約できません",
+        "state": "refused"
+      }
+    },
+    "001": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "at": 4000000000,
+        "inserted": [],
+        "kind": "schedule_add",
+        "quote": "post-0",
+        "text": "明日の確認"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "002": {
+      "ask": {
+        "agent": "thread:channel-0:post-0",
+        "at": 0,
+        "kind": "schedule_cancel",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "003": {
+      "ask": {
+        "agent": "agent-2",
+        "at": 0,
+        "kind": "schedule_cancel",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "004": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "at": 1,
+        "kind": "schedule_move",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "reason": "過去の時刻は予約できません",
+        "state": "refused"
+      }
+    },
+    "005": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "at": 4000000060,
+        "kind": "schedule_move",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "006": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "at": 0,
+        "kind": "schedule_take",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "files": [],
+        "inserted": [],
+        "lost": [],
+        "quote": {
+          "cited": null,
+          "clock": "<clock>",
+          "code": false,
+          "gone": false,
+          "head": "1 つ目",
+          "id": "post-0",
+          "part": null,
+          "tag": null,
+          "text": "引用: @user <clock> 1 つ目",
+          "who": "@user"
+        },
+        "state": "ready",
+        "text": "明日の確認"
+      }
+    },
+    "007": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "at": 0,
+        "kind": "schedule_take",
+        "scheduled": "scheduled-secret"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "008": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "at": 0,
+        "kind": "schedule_now",
+        "scheduled": "scheduled-secret"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "009": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "at": 0,
+        "kind": "schedule_cancel",
+        "scheduled": "scheduled-secret"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "010": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "at": 0,
+        "kind": "schedule_cancel",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "011": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "at": 0,
+        "kind": "schedule_cancel",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "012": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "at": 4000000000,
+        "inserted": [],
+        "kind": "schedule_add",
+        "quote": "post-0",
+        "text": "すぐ送る"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "013": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "at": 0,
+        "kind": "schedule_now",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "014": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "at": 0,
+        "kind": "schedule_now",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "015": {
+      "ask": {
+        "agent": "agent-3",
+        "at": 1,
+        "inserted": [],
+        "kind": "schedule_add",
+        "quote": null,
+        "text": "昔の予約"
+      },
+      "reply": {
+        "reason": "過去の時刻は予約できません",
+        "state": "refused"
+      }
+    },
+    "016": {
+      "ask": {
+        "agent": "agent-3",
+        "at": 4000000000,
+        "inserted": [],
+        "kind": "schedule_add",
+        "quote": null,
+        "text": "明日の確認"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "017": {
+      "ask": {
+        "agent": "thread:channel-0:post-0",
+        "at": 0,
+        "kind": "schedule_cancel",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "018": {
+      "ask": {
+        "agent": "agent-2",
+        "at": 0,
+        "kind": "schedule_cancel",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "019": {
+      "ask": {
+        "agent": "agent-3",
+        "at": 1,
+        "kind": "schedule_move",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "reason": "過去の時刻は予約できません",
+        "state": "refused"
+      }
+    },
+    "020": {
+      "ask": {
+        "agent": "agent-3",
+        "at": 4000000060,
+        "kind": "schedule_move",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "021": {
+      "ask": {
+        "agent": "agent-3",
+        "at": 0,
+        "kind": "schedule_take",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "files": [],
+        "inserted": [],
+        "lost": [],
+        "quote": null,
+        "state": "ready",
+        "text": "明日の確認"
+      }
+    },
+    "022": {
+      "ask": {
+        "agent": "agent-3",
+        "at": 0,
+        "kind": "schedule_take",
+        "scheduled": "scheduled-secret"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "023": {
+      "ask": {
+        "agent": "agent-3",
+        "at": 0,
+        "kind": "schedule_now",
+        "scheduled": "scheduled-secret"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "024": {
+      "ask": {
+        "agent": "agent-3",
+        "at": 0,
+        "kind": "schedule_cancel",
+        "scheduled": "scheduled-secret"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "025": {
+      "ask": {
+        "agent": "agent-3",
+        "at": 0,
+        "kind": "schedule_cancel",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "026": {
+      "ask": {
+        "agent": "agent-3",
+        "at": 0,
+        "kind": "schedule_cancel",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "027": {
+      "ask": {
+        "agent": "agent-3",
+        "at": 4000000000,
+        "inserted": [],
+        "kind": "schedule_add",
+        "quote": null,
+        "text": "すぐ送る"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "028": {
+      "ask": {
+        "agent": "agent-3",
+        "at": 0,
+        "kind": "schedule_now",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "029": {
+      "ask": {
+        "agent": "agent-3",
+        "at": 0,
+        "kind": "schedule_now",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "030": {
+      "ask": {
+        "agent": "agent-1",
+        "at": 0,
+        "kind": "schedule_take",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "031": {
+      "ask": {
+        "agent": "agent-1",
+        "at": 0,
+        "kind": "schedule_cancel",
+        "scheduled": "<id>"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "032": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_tools"
+      },
+      "reply": {
+        "builtins": [
+          {
+            "id": "web_search",
+            "label": "Web 検索",
+            "on": true
+          },
+          {
+            "id": "image_generation",
+            "label": "画像生成",
+            "on": true
+          }
+        ],
+        "empty": ".tanacode/mcp.json・.mcp.json・すべての作業フォルダに共通の設定に、MCP サーバーがありません。",
+        "servers": [
+          {
+            "act": null,
+            "name": "broken",
+            "on_mac": true,
+            "state": "設定を読み込めません",
+            "tone": "danger",
+            "tools": [],
+            "transport": ""
+          },
+          {
+            "act": "stop",
+            "name": "sample",
+            "on_mac": false,
+            "state": "接続中（ツール 1 個）",
+            "tone": "ok",
+            "tools": [
+              {
+                "allowed": false,
+                "name": "create_issue",
+                "note": "読み取りのみ",
+                "offered": true
+              }
+            ],
+            "transport": "HTTP"
+          }
+        ],
+        "state": "ready",
+        "warnings": []
+      }
+    },
+    "033": {
+      "ask": {
+        "act": "offer",
+        "agent": "agent-1",
+        "kind": "talk_server",
+        "on": false,
+        "server": "sample",
+        "tool": "create_issue"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "034": {
+      "ask": {
+        "act": "allow",
+        "agent": "agent-1",
+        "kind": "talk_server",
+        "on": true,
+        "server": "sample",
+        "tool": "create_issue"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "035": {
+      "ask": {
+        "act": "allow",
+        "agent": "agent-1",
+        "kind": "talk_server",
+        "on": true,
+        "server": "sample",
+        "tool": "none"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "036": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_builtin",
+        "name": "web_search",
+        "on": false
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "037": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_builtin",
+        "name": "none",
+        "on": false
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "038": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_tools"
+      },
+      "reply": {
+        "builtins": [
+          {
+            "id": "web_search",
+            "label": "Web 検索",
+            "on": false
+          },
+          {
+            "id": "image_generation",
+            "label": "画像生成",
+            "on": true
+          }
+        ],
+        "empty": ".tanacode/mcp.json・.mcp.json・すべての作業フォルダに共通の設定に、MCP サーバーがありません。",
+        "servers": [
+          {
+            "act": null,
+            "name": "broken",
+            "on_mac": true,
+            "state": "設定を読み込めません",
+            "tone": "danger",
+            "tools": [],
+            "transport": ""
+          },
+          {
+            "act": "stop",
+            "name": "sample",
+            "on_mac": false,
+            "state": "接続中（ツール 1 個）",
+            "tone": "ok",
+            "tools": [
+              {
+                "allowed": true,
+                "name": "create_issue",
+                "note": "読み取りのみ",
+                "offered": false
+              }
+            ],
+            "transport": "HTTP"
+          }
+        ],
+        "state": "ready",
+        "warnings": []
+      }
+    },
+    "039": {
+      "ask": {
+        "act": "stop",
+        "agent": "agent-1",
+        "kind": "talk_server",
+        "on": false,
+        "server": "sample",
+        "tool": ""
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "040": {
+      "ask": {
+        "act": "offer",
+        "agent": "agent-1",
+        "kind": "talk_server",
+        "on": true,
+        "server": "sample",
+        "tool": "create_issue"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "041": {
+      "ask": {
+        "act": "retry",
+        "agent": "agent-1",
+        "kind": "talk_server",
+        "on": false,
+        "server": "sample",
+        "tool": ""
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "042": {
+      "ask": {
+        "act": "stop",
+        "agent": "agent-1",
+        "kind": "talk_server",
+        "server": "none"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "043": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_offer",
+        "offer": "other@example",
+        "reply": "not_now"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "044": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_offer",
+        "offer": "sample-lsp@example",
+        "reply": "not_now"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "045": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_offer",
+        "offer": "sample-lsp@example",
+        "reply": "not_now"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "046": {
+      "ask": {
+        "agent": "agent-1",
+        "command": "old",
+        "kind": "talk_plugin_command",
+        "plugin": "sample-tools@example",
+        "run": true
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "047": {
+      "ask": {
+        "agent": "agent-1",
+        "command": "sample-sha",
+        "kind": "talk_plugin_command",
+        "plugin": "sample-tools@example",
+        "run": false
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "048": {
+      "ask": {
+        "agent": "agent-1",
+        "command": "sample-sha",
+        "kind": "talk_plugin_command",
+        "plugin": "sample-tools@example",
+        "run": false
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "049": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_compact"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "050": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_online",
+        "on": true
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "051": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_online",
+        "on": false
+      },
+      "reply": {
+        "reason": "作業中はオンライン／オフラインを切り替えられません",
+        "state": "refused"
+      }
+    },
+    "052": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_task",
+        "task": "task-running"
+      },
+      "reply": {
+        "lines": [
+          "ready"
+        ],
+        "progress": "ready",
+        "state": "ready",
+        "status": "実行中"
+      }
+    },
+    "053": {
+      "ask": {
+        "agent": "agent-1",
+        "diffs": true,
+        "kind": "talk_export",
+        "tilde": true,
+        "tool_output": false
+      },
+      "reply": {
+        "html": [
+          true,
+          false,
+          2
+        ],
+        "name": true,
+        "state": "ready"
+      }
+    },
+    "054": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_task",
+        "task": "none"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "055": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_stop_task",
+        "task": "none"
+      },
+      "reply": {
+        "reason": "既に終了していました",
+        "state": "refused"
+      }
+    },
+    "056": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_stop_task",
+        "task": "task-running"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "057": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_suggest",
+        "text": "見て @invo"
+      },
+      "reply": {
+        "rows": [
+          {
+            "detail": "invoice.md",
+            "label": "@invoice.md",
+            "text": "見て @invoice.md "
+          }
+        ],
+        "state": "ready"
+      }
+    },
+    "058": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_suggest",
+        "text": "/compac"
+      },
+      "reply": {
+        "rows": [
+          {
+            "detail": "会話を圧縮し、メモから続けます",
+            "label": "/compact",
+            "text": "/compact "
+          }
+        ],
+        "state": "ready"
+      }
+    },
+    "059": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_suggest",
+        "text": "ふつうの文"
+      },
+      "reply": {
+        "rows": [],
+        "state": "ready"
+      }
+    },
+    "060": {
+      "ask": {
+        "agent": "agent-1",
+        "folder": "/etc",
+        "kind": "talk_add_folder"
+      },
+      "reply": {
+        "reason": "作業フォルダの外は開けません。",
+        "state": "refused"
+      }
+    },
+    "061": {
+      "ask": {
+        "agent": "agent-1",
+        "folder": "/none",
+        "kind": "talk_remove_folder"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "062": {
+      "ask": {
+        "agent": "agent-1",
+        "folder": "/work/own",
+        "kind": "talk_remove_folder"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "063": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "talk_translate",
+        "retry": false,
+        "row": "none"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "064": {
+      "ask": {
+        "agent": "agent-3",
+        "kind": "talk_compact"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "065": {
+      "ask": {
+        "agent": "agent-3",
+        "kind": "talk_online",
+        "on": true
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "066": {
+      "ask": {
+        "agent": "agent-4",
+        "kind": "talk_tools"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    }
+  }
+}

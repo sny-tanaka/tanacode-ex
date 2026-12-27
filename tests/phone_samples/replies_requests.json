@@ -1,0 +1,1435 @@
+{
+  "after": {
+    "agents": {
+      "000": {
+        "asks": [
+          false,
+          false,
+          false
+        ],
+        "busy": true,
+        "folders": [],
+        "inbox": {},
+        "items": 0,
+        "last": null,
+        "name": "claude",
+        "stopping": false
+      },
+      "001": {
+        "asks": [
+          false,
+          false,
+          false
+        ],
+        "busy": true,
+        "folders": [],
+        "inbox": {
+          "000": {
+            "images": [],
+            "leaving": false,
+            "quotes": 0,
+            "text": "その次"
+          },
+          "001": {
+            "images": [],
+            "leaving": false,
+            "quotes": 0,
+            "text": "以前の画面から"
+          }
+        },
+        "items": 8,
+        "last": "Assistant { label: \"\", text: \"続けます。\" }",
+        "name": "a",
+        "stopping": false
+      },
+      "002": {
+        "asks": [
+          false,
+          false,
+          false
+        ],
+        "busy": true,
+        "folders": [],
+        "inbox": {},
+        "items": 0,
+        "last": null,
+        "name": "b",
+        "stopping": false
+      },
+      "003": {
+        "asks": [
+          false,
+          false,
+          false
+        ],
+        "busy": true,
+        "folders": [],
+        "inbox": {},
+        "items": 1,
+        "last": "User(\"始めて\")",
+        "name": "claude",
+        "stopping": false
+      },
+      "004": {
+        "asks": [
+          false,
+          false,
+          false
+        ],
+        "busy": false,
+        "folders": [],
+        "inbox": {},
+        "items": 0,
+        "last": null,
+        "name": "old",
+        "stopping": false
+      }
+    },
+    "posts": {
+      "000": {
+        "author": "User",
+        "card": null,
+        "deleted": false,
+        "edited": false,
+        "images": [],
+        "parent": null,
+        "quote": null,
+        "reactions": {
+          "OK": 2
+        },
+        "text": "1 つ目"
+      },
+      "001": {
+        "author": "User",
+        "card": null,
+        "deleted": true,
+        "edited": true,
+        "images": [],
+        "parent": null,
+        "quote": null,
+        "reactions": {},
+        "text": "書き直した"
+      },
+      "002": {
+        "author": "Agent(\"agent-1\")",
+        "card": null,
+        "deleted": false,
+        "edited": false,
+        "images": [],
+        "parent": "post-0",
+        "quote": null,
+        "reactions": {},
+        "text": "@user 直しました。`src/sample.rs` です"
+      },
+      "003": {
+        "author": "Agent(\"agent-2\")",
+        "card": null,
+        "deleted": false,
+        "edited": false,
+        "images": [],
+        "parent": "post-0",
+        "quote": null,
+        "reactions": {},
+        "text": "確認します"
+      },
+      "004": {
+        "author": "Agent(\"agent-1\")",
+        "card": [
+          "回答しました",
+          true
+        ],
+        "deleted": false,
+        "edited": false,
+        "images": [],
+        "parent": "post-0",
+        "quote": null,
+        "reactions": {},
+        "text": "許可してください"
+      },
+      "005": {
+        "author": "Agent(\"agent-1\")",
+        "card": [
+          "回答しました",
+          true
+        ],
+        "deleted": false,
+        "edited": false,
+        "images": [],
+        "parent": null,
+        "quote": null,
+        "reactions": {},
+        "text": "選んでください"
+      },
+      "006": {
+        "author": "Agent(\"agent-2\")",
+        "card": null,
+        "deleted": false,
+        "edited": true,
+        "images": [],
+        "parent": null,
+        "quote": "post-0",
+        "reactions": {},
+        "text": "これのことです"
+      },
+      "007": {
+        "author": "Agent(\"agent-2\")",
+        "card": null,
+        "deleted": true,
+        "edited": false,
+        "images": [],
+        "parent": null,
+        "quote": null,
+        "reactions": {},
+        "text": "消した投稿"
+      },
+      "008": {
+        "author": "User",
+        "card": null,
+        "deleted": false,
+        "edited": false,
+        "images": [
+          "post-<id>-0-1.png",
+          "post-<id>~data.csv"
+        ],
+        "parent": null,
+        "quote": "post-0",
+        "reactions": {},
+        "text": "画像です"
+      },
+      "009": {
+        "author": "User",
+        "card": null,
+        "deleted": false,
+        "edited": false,
+        "images": [],
+        "parent": "post-0",
+        "quote": null,
+        "reactions": {},
+        "text": "返信です"
+      },
+      "010": {
+        "author": "User",
+        "card": null,
+        "deleted": false,
+        "edited": false,
+        "images": [],
+        "parent": null,
+        "quote": null,
+        "reactions": {},
+        "text": "無い添付"
+      }
+    },
+    "saved": {
+      "000": "SavedPost { post: \"post-0\", channel: \"channel-0\", saved_at: 1600000100, remind_at: None, notified: false, done_at: None }"
+    },
+    "scheduled": {
+      "000": {
+        "at": 4000000000,
+        "by": "Agent",
+        "text": "あとで見る"
+      }
+    },
+    "scheduled_posts": {}
+  },
+  "asks": {
+    "000": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "files": [
+          "draft-<id>~shot.png",
+          "draft-<id>~data.csv"
+        ],
+        "inserted": [],
+        "kind": "send",
+        "quote": "post-0",
+        "text": "画像です",
+        "token": "p1"
+      },
+      "reply": "started"
+    },
+    "001": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "files": [
+          "draft-<id>~shot.png",
+          "draft-<id>~data.csv"
+        ],
+        "inserted": [],
+        "kind": "send",
+        "quote": "post-0",
+        "text": "画像です",
+        "token": "p1"
+      },
+      "reply": "started"
+    },
+    "002": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "ask": true,
+        "inserted": [],
+        "kind": "send",
+        "text": "画像です",
+        "token": "p1"
+      },
+      "reply": "started"
+    },
+    "003": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "ask": true,
+        "inserted": [],
+        "kind": "send",
+        "text": "後で届く",
+        "token": "p2"
+      },
+      "reply": "unknown"
+    },
+    "004": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "inserted": [],
+        "kind": "send",
+        "text": "後で届く",
+        "token": "p2"
+      },
+      "reply": "unknown"
+    },
+    "005": {
+      "ask": {
+        "agent": "thread:channel-0:post-0",
+        "inserted": [],
+        "kind": "send",
+        "text": "返信です",
+        "token": "p3"
+      },
+      "reply": "started"
+    },
+    "006": {
+      "ask": {
+        "agent": "thread:channel-0:none",
+        "inserted": [],
+        "kind": "send",
+        "text": "迷子",
+        "token": "p4"
+      },
+      "reply": {
+        "missing": [],
+        "refused": "このエージェントは見つかりません（アーカイブされた可能性があります）。"
+      }
+    },
+    "007": {
+      "ask": {
+        "agent": "channel:none",
+        "inserted": [],
+        "kind": "send",
+        "text": "迷子",
+        "token": "p5"
+      },
+      "reply": {
+        "missing": [],
+        "refused": "このエージェントは見つかりません（アーカイブされた可能性があります）。"
+      }
+    },
+    "008": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "files": [
+          "draft-<id>~gone.csv"
+        ],
+        "inserted": [],
+        "kind": "send",
+        "text": "無い添付",
+        "token": "p6"
+      },
+      "reply": {
+        "missing": [
+          "draft-<id>~gone.csv"
+        ],
+        "refused": "Mac に保存した添付ファイルが見つからないため、送信していません: gone.csv。スマホから再度アップロードするのでもう一度送信してください"
+      }
+    },
+    "009": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "inserted": [],
+        "kind": "send",
+        "text": "無い添付",
+        "token": "p6"
+      },
+      "reply": "started"
+    },
+    "010": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_react",
+        "on": true,
+        "post": "post-0",
+        "stamp": "LGTM"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "011": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_react",
+        "on": true,
+        "post": "post-0",
+        "stamp": "LGTM"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "012": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_react",
+        "on": false,
+        "post": "post-0",
+        "stamp": "LGTM"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "013": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_react",
+        "on": true,
+        "post": "post-0",
+        "stamp": "無い"
+      },
+      "reply": {
+        "reason": "スタンプ「無い」はありません。使えるスタンプ: LGTM, No, 続けて, 待って, やり直し, ？, 短く, テストして, PR にして",
+        "state": "refused"
+      }
+    },
+    "014": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_edit",
+        "post": "post-1",
+        "text": "書き直した"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "015": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_edit",
+        "post": "post-6",
+        "text": "書き直した"
+      },
+      "reply": {
+        "reason": "編集や削除ができるのは自分のメッセージだけです。",
+        "state": "refused"
+      }
+    },
+    "016": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_delete",
+        "post": "post-6"
+      },
+      "reply": {
+        "reason": "編集や削除ができるのは自分のメッセージだけです。",
+        "state": "refused"
+      }
+    },
+    "017": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_text",
+        "post": "post-6"
+      },
+      "reply": {
+        "state": "text",
+        "text": "これのことです"
+      }
+    },
+    "018": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_text",
+        "post": "post-7"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "019": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_text",
+        "post": "post-secret"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "020": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_quote",
+        "post": "post-secret"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "021": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_quote",
+        "post": "post-0"
+      },
+      "reply": {
+        "quote": {
+          "cited": null,
+          "clock": "<clock>",
+          "code": false,
+          "gone": false,
+          "head": "1 つ目",
+          "id": "post-0",
+          "part": null,
+          "tag": null,
+          "text": "引用: @user <clock> 1 つ目",
+          "who": "@user"
+        },
+        "state": "quoted"
+      }
+    },
+    "022": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_read",
+        "post": "post-6"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "023": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_save",
+        "on": true,
+        "post": "post-1"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "024": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "at": 1,
+        "kind": "post_remind",
+        "post": "post-1"
+      },
+      "reply": {
+        "reason": "過去の時刻は予約できません",
+        "state": "refused"
+      }
+    },
+    "025": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "at": 4000000000,
+        "kind": "post_remind",
+        "post": "post-1"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "026": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "at": null,
+        "kind": "post_remind",
+        "post": "post-1"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "027": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_done",
+        "on": true,
+        "post": "post-1"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "028": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_done",
+        "on": false,
+        "post": "post-1"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "029": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_save",
+        "on": false,
+        "post": "post-1"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "030": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_done",
+        "on": true,
+        "post": "post-1"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "031": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_thread_name",
+        "name": "新しい名前",
+        "post": "post-0"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "032": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_thread_name",
+        "name": "返信には付けない",
+        "post": "post-4"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "033": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_delete",
+        "post": "post-1"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "034": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "kind": "post_delete",
+        "post": "post-1"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "035": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "card": "old",
+        "kind": "post_permission",
+        "post": "post-4",
+        "reply": "allow"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "036": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "card": "old",
+        "kind": "post_card_text",
+        "post": "post-4"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "037": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "card": "<mark>",
+        "kind": "post_card_text",
+        "post": "post-4"
+      },
+      "reply": {
+        "body": "make sample",
+        "description": "サンプルをビルドします",
+        "state": "text"
+      }
+    },
+    "038": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "card": "<mark>",
+        "kind": "post_permission",
+        "post": "post-5",
+        "reply": "allow"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "039": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "card": "<mark>",
+        "kind": "post_permission",
+        "post": "post-4",
+        "reply": "allow"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "040": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "card": "<mark>",
+        "kind": "post_permission",
+        "post": "post-4",
+        "reply": "allow"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "041": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "answers": [
+          {
+            "picked": [
+              "速さ"
+            ],
+            "text": ""
+          }
+        ],
+        "card": "old",
+        "kind": "post_question",
+        "post": "post-5"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "042": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "answers": [
+          {
+            "picked": [
+              "無い"
+            ],
+            "text": ""
+          }
+        ],
+        "card": "<mark>",
+        "kind": "post_question",
+        "post": "post-5"
+      },
+      "reply": {
+        "reason": "依頼の形式が正しくありません。",
+        "state": "refused"
+      }
+    },
+    "043": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "answers": [],
+        "card": "<mark>",
+        "kind": "post_question",
+        "post": "post-5"
+      },
+      "reply": {
+        "reason": "依頼の形式が正しくありません。",
+        "state": "refused"
+      }
+    },
+    "044": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "answers": [
+          {
+            "picked": [
+              "速さ"
+            ],
+            "text": ""
+          }
+        ],
+        "card": "<mark>",
+        "kind": "post_question",
+        "post": "post-5"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "045": {
+      "ask": {
+        "agent": "channel:channel-0",
+        "answers": [
+          {
+            "picked": [
+              "丁寧さ"
+            ],
+            "text": ""
+          }
+        ],
+        "card": "<mark>",
+        "kind": "post_question",
+        "post": "post-5"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "046": {
+      "ask": {
+        "agent": "agent-0",
+        "answers": [
+          {
+            "picked": [
+              "速さ"
+            ],
+            "text": ""
+          }
+        ],
+        "card": "old",
+        "kind": "ask_question"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "047": {
+      "ask": {
+        "agent": "agent-0",
+        "answers": [
+          {
+            "picked": [
+              "無い"
+            ],
+            "text": ""
+          }
+        ],
+        "card": "<mark>",
+        "kind": "ask_question"
+      },
+      "reply": {
+        "reason": "依頼の形式が正しくありません。",
+        "state": "refused"
+      }
+    },
+    "048": {
+      "ask": {
+        "agent": "agent-0",
+        "answers": [
+          {
+            "picked": [
+              "速さ"
+            ],
+            "text": ""
+          }
+        ],
+        "card": "<mark>",
+        "kind": "ask_question"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "049": {
+      "ask": {
+        "agent": "agent-0",
+        "answers": [
+          {
+            "picked": [
+              "速さ"
+            ],
+            "text": ""
+          }
+        ],
+        "card": "<mark>",
+        "kind": "ask_question"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "050": {
+      "ask": {
+        "agent": "agent-2",
+        "card": "old",
+        "kind": "ask_permission",
+        "reply": "allow"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "051": {
+      "ask": {
+        "agent": "agent-2",
+        "card": "old",
+        "kind": "ask_text"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "052": {
+      "ask": {
+        "agent": "agent-2",
+        "card": "<mark>",
+        "kind": "ask_text"
+      },
+      "reply": {
+        "body": "rm sample.txt",
+        "description": "サンプルを消します",
+        "state": "text"
+      }
+    },
+    "053": {
+      "ask": {
+        "agent": "agent-1",
+        "card": "<mark>",
+        "kind": "ask_permission",
+        "reply": "allow"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "054": {
+      "ask": {
+        "agent": "agent-2",
+        "card": "<mark>",
+        "kind": "ask_permission",
+        "reply": "allow"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "055": {
+      "ask": {
+        "agent": "agent-2",
+        "card": "<mark>",
+        "kind": "ask_permission",
+        "reply": "allow"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "056": {
+      "ask": {
+        "agent": "agent-3",
+        "card": "old",
+        "kind": "ask_elicitation",
+        "reply": "send",
+        "values": [
+          [
+            "東"
+          ]
+        ]
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "057": {
+      "ask": {
+        "agent": "agent-3",
+        "card": "<mark>",
+        "kind": "ask_elicitation",
+        "reply": "send",
+        "values": [
+          [
+            "北"
+          ]
+        ]
+      },
+      "reply": {
+        "reason": "依頼の形式が正しくありません。",
+        "state": "refused"
+      }
+    },
+    "058": {
+      "ask": {
+        "agent": "agent-3",
+        "card": "<mark>",
+        "kind": "ask_elicitation",
+        "reply": "send",
+        "values": [
+          []
+        ]
+      },
+      "reply": {
+        "problems": [
+          "入力してください"
+        ],
+        "state": "invalid"
+      }
+    },
+    "059": {
+      "ask": {
+        "agent": "agent-3",
+        "card": "<mark>",
+        "kind": "ask_elicitation",
+        "reply": "send",
+        "values": [
+          [
+            "東"
+          ]
+        ]
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "060": {
+      "ask": {
+        "agent": "agent-3",
+        "card": "<mark>",
+        "kind": "ask_elicitation",
+        "reply": "send",
+        "values": [
+          [
+            "東"
+          ]
+        ]
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "061": {
+      "ask": {
+        "agent": "agent-2",
+        "card": "8",
+        "done": false,
+        "kind": "ask_browser",
+        "reason": "番号が届きません"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "062": {
+      "ask": {
+        "agent": "agent-2",
+        "card": "7",
+        "done": false,
+        "kind": "ask_browser",
+        "reason": "番号が届きません"
+      },
+      "reply": {
+        "state": "done"
+      }
+    },
+    "063": {
+      "ask": {
+        "agent": "agent-2",
+        "card": "7",
+        "done": false,
+        "kind": "ask_browser",
+        "reason": "番号が届きません"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "064": {
+      "ask": {
+        "agent": "agent-1",
+        "files": [
+          "draft-<id>~queued.csv"
+        ],
+        "inserted": [],
+        "kind": "send",
+        "quote": "<id>",
+        "text": "次にこれを",
+        "token": "a1"
+      },
+      "reply": {
+        "queued": "<id>",
+        "seq": 1
+      }
+    },
+    "065": {
+      "ask": {
+        "agent": "agent-1",
+        "files": [
+          "draft-<id>~queued.csv"
+        ],
+        "inserted": [],
+        "kind": "send",
+        "quote": "<id>",
+        "text": "次にこれを",
+        "token": "a1"
+      },
+      "reply": {
+        "queued": "<id>",
+        "seq": 1
+      }
+    },
+    "066": {
+      "ask": {
+        "agent": "agent-1",
+        "inserted": [],
+        "kind": "send",
+        "text": "その次",
+        "token": "a2"
+      },
+      "reply": {
+        "queued": "<id>",
+        "seq": 2
+      }
+    },
+    "067": {
+      "ask": {
+        "agent": "agent-1",
+        "inserted": [],
+        "kind": "send",
+        "text": "/compact",
+        "token": "a3"
+      },
+      "reply": {
+        "missing": [],
+        "refused": "作業中は圧縮できません。作業が終わってからもう一度お試しください。"
+      }
+    },
+    "068": {
+      "ask": {
+        "agent": "agent-1",
+        "ask": true,
+        "inserted": [],
+        "kind": "send",
+        "text": "確かめ",
+        "token": "a4"
+      },
+      "reply": "unknown"
+    },
+    "069": {
+      "ask": {
+        "agent": "agent-3",
+        "inserted": [],
+        "kind": "send",
+        "text": "始めて",
+        "token": "a5"
+      },
+      "reply": "started"
+    },
+    "070": {
+      "ask": {
+        "agent": "agent-3",
+        "inserted": [],
+        "kind": "send",
+        "text": "始めて",
+        "token": "a5"
+      },
+      "reply": "started"
+    },
+    "071": {
+      "ask": {
+        "agent": "agent-4",
+        "inserted": [],
+        "kind": "send",
+        "text": "アーカイブした相手",
+        "token": "a6"
+      },
+      "reply": {
+        "missing": [],
+        "refused": "このエージェントは見つかりません（アーカイブされた可能性があります）。"
+      }
+    },
+    "072": {
+      "ask": {
+        "agent": "agent-1",
+        "text": "以前の画面から",
+        "type": "send"
+      },
+      "reply": null
+    },
+    "073": {
+      "ask": {
+        "agent": "none",
+        "text": "以前の画面から",
+        "type": "send"
+      },
+      "mac": [
+        "このエージェントは見つかりません（アーカイブされた可能性があります）。"
+      ],
+      "reply": null
+    },
+    "074": {
+      "ask": {
+        "agent": "agent-2",
+        "id": "old",
+        "reply": "allow",
+        "type": "permission"
+      },
+      "reply": null
+    },
+    "075": {
+      "ask": {
+        "agent": "agent-0",
+        "answers": null,
+        "id": "old",
+        "type": "question"
+      },
+      "reply": null
+    },
+    "076": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "queue_take",
+        "queued": "<id>",
+        "token": "b1"
+      },
+      "reply": {
+        "files": [
+          {
+            "file": "draft-<id>~queued.csv",
+            "name": "queued.csv"
+          }
+        ],
+        "inserted": [
+          {
+            "quote": "```\nlet a = 1;\n```"
+          }
+        ],
+        "lost": [],
+        "quote": {
+          "cited": null,
+          "clock": null,
+          "code": false,
+          "gone": true,
+          "head": "引用した発言はこの会話に残っていません",
+          "id": "<id>",
+          "part": null,
+          "tag": null,
+          "text": "引用: 引用した発言はこの会話に残っていません",
+          "who": ""
+        },
+        "state": "returning",
+        "text": "次にこれを\n\n以下はコードへのレビューコメントです。それぞれ対応してください。\n\n[1] src/sample.rs:2-3\n```\nlet a = 1;\n```\n名前を変えて"
+      }
+    },
+    "077": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "queue_take",
+        "queued": "<id>",
+        "token": "b2"
+      },
+      "reply": {
+        "files": [
+          {
+            "file": "draft-<id>~queued.csv",
+            "name": "queued.csv"
+          }
+        ],
+        "inserted": [
+          {
+            "quote": "```\nlet a = 1;\n```"
+          }
+        ],
+        "lost": [],
+        "quote": {
+          "cited": null,
+          "clock": null,
+          "code": false,
+          "gone": true,
+          "head": "引用した発言はこの会話に残っていません",
+          "id": "<id>",
+          "part": null,
+          "tag": null,
+          "text": "引用: 引用した発言はこの会話に残っていません",
+          "who": ""
+        },
+        "state": "returning",
+        "text": "次にこれを\n\n以下はコードへのレビューコメントです。それぞれ対応してください。\n\n[1] src/sample.rs:2-3\n```\nlet a = 1;\n```\n名前を変えて"
+      }
+    },
+    "078": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "queue_taken",
+        "queued": "<id>",
+        "token": "b1"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "079": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "queue_taken",
+        "queued": "<id>",
+        "token": "b2"
+      },
+      "reply": {
+        "state": "returned"
+      }
+    },
+    "080": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "queue_taken",
+        "queued": "<id>",
+        "token": "b2"
+      },
+      "reply": {
+        "state": "returned"
+      }
+    },
+    "081": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "queue_take",
+        "queued": "<id>",
+        "token": "b3"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "082": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "queue_start",
+        "queued": "<id>",
+        "token": "b4"
+      },
+      "reply": {}
+    },
+    "083": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "queue_resend",
+        "queued": "<id>",
+        "token": "b4"
+      },
+      "reply": {}
+    },
+    "084": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "resume_offer",
+        "resume": true
+      },
+      "reply": {}
+    },
+    "085": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "stop_run",
+        "run": "old"
+      },
+      "reply": {}
+    },
+    "086": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "quote_row",
+        "row": "<id>"
+      },
+      "reply": {
+        "fit": "all",
+        "quote": {
+          "cited": null,
+          "clock": "<clock>",
+          "code": false,
+          "gone": false,
+          "head": "サンプルを直して",
+          "id": "<id>",
+          "part": null,
+          "tag": null,
+          "text": "引用: @user <clock> サンプルを直して",
+          "who": "@user"
+        },
+        "state": "quoted"
+      }
+    },
+    "087": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "quote_row",
+        "row": "none"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "088": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "row_text",
+        "row": "<id>"
+      },
+      "reply": {
+        "state": "text",
+        "text": "サンプルを直して"
+      }
+    },
+    "089": {
+      "ask": {
+        "agent": "agent-1",
+        "kind": "row_text",
+        "row": "none"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "090": {
+      "ask": {
+        "agent": "agent-4",
+        "kind": "queue_take",
+        "queued": "<id>",
+        "token": "b5"
+      },
+      "reply": {
+        "state": "gone"
+      }
+    },
+    "091": {
+      "ask": {
+        "agent": "agent-4",
+        "kind": "queue_taken",
+        "queued": "<id>",
+        "token": "b5"
+      },
+      "reply": {
+        "state": "returned"
+      }
+    }
+  }
+}

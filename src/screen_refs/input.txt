@@ -21,7 +21,6 @@ app.rs release_typed 1
 app.rs resend_unsure 1
 app.rs resume_interrupted 1
 app.rs resume_offer_banner 1
-app.rs save_drafts 2 共有
 app.rs schedule_input 8
 app.rs scheduled_list 8
 app.rs select_workspace 1 共有
@@ -33,11 +32,11 @@ app.rs start_run 1
 app.rs stop_from_composer 1
 app.rs submit 22
 app.rs sync_drafts_at 1 共有
+app.rs try_save_drafts 2
 app.rs typed_resource_mentions 1
 app.rs usage_resume_times 1 共有
-attach.rs composer_text 2
+attach.rs open_stored 1
 attach.rs place_attachments 1 共有
-attach.rs reopen 1
 attach.rs settle_attachments 1 共有
 attach.rs start_copy 1
 entry_quote.rs restore_entry_quote 1 共有

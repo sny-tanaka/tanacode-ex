@@ -14746,6 +14746,7 @@ impl TanacodeApp {
             .corner_radius(tokens::radius(tokens::R_SM))
             .inner_margin(tokens::pad(tokens::SP_12, tokens::SP_12))
             .show(ui, |ui| {
+                hold_input(ui, waiting);
                 let inner = width - 2.0 * tokens::SP_12;
                 ui.set_width(inner);
                 ui.label(secondary(self.public.l.t(if form.editing.is_some() {
@@ -16343,6 +16344,7 @@ impl TanacodeApp {
         .dirty(dirty)
         .show(ui.ctx(), |parts| {
             parts.body(|ui| {
+                hold_input(ui, waiting);
                 let caption = |ui: &mut Ui, text: String| widgets::form_label(ui, &text, None);
                 caption(ui, self.public.l.t("channel_create_name"));
                 let width = ui.available_width();
@@ -16444,6 +16446,7 @@ impl TanacodeApp {
         .dirty(editing.draft != editing.original)
         .show(ui.ctx(), |parts| {
             parts.body(|ui| {
+                hold_input(ui, waiting);
                 ui.horizontal(|ui| {
                     let (rect, _) =
                         ui.allocate_exact_size(Vec2::splat(tokens::AV_48), Sense::hover());
@@ -16539,6 +16542,7 @@ impl TanacodeApp {
         .dirty(dirty)
         .show(ui.ctx(), |parts| {
             parts.body(|ui| {
+                hold_input(ui, waiting);
                 ui.horizontal(|ui| {
                     let (rect, _) =
                         ui.allocate_exact_size(Vec2::splat(tokens::AV_48), Sense::hover());
@@ -18449,6 +18453,7 @@ impl TanacodeApp {
             if draft.adding {
                 // 2 段目: エージェントを足す（Slack の「メンバーを追加」。飛ばせる）。
                 parts.body(|ui| {
+                    hold_input(ui, waiting);
                     ui.add(Prose::new(
                         RichText::new(l.t("channel_create_add_help"))
                             .size(tokens::TextRole::Label.size())
@@ -18550,6 +18555,7 @@ impl TanacodeApp {
                 return;
             }
             parts.body(|ui| {
+                hold_input(ui, waiting);
                 let caption = |ui: &mut Ui, text: String| widgets::form_label(ui, &text, None);
                 caption(ui, l.t("channel_create_name"));
                 let width = ui.available_width();
@@ -18910,6 +18916,7 @@ impl TanacodeApp {
             None => public.user_name().to_owned(),
             Some(agent) => agent.name.clone(),
         };
+        let waiting = self.saves.waits(SaveForm::Profile);
         let mut input = user_profile::ProfileInput::default();
         let close_label = self.public.l.t("close");
         let response = Dialog::new(
@@ -18922,6 +18929,7 @@ impl TanacodeApp {
         .dirty(draft != original)
         .show(ui.ctx(), |parts| {
             parts.body(|ui| {
+                hold_input(ui, waiting);
                 input =
                     self.profile_fields(ui, &member, &mut draft, user_profile::ProfileNotes::Dialog)
             });
@@ -18935,7 +18943,7 @@ impl TanacodeApp {
         let save = input.entered || response.inner == Some(DialogChoice::Confirm);
         let open = !response.close;
         self.apply_profile_avatar(&member, &input, picker::Form::ProfileDialog);
-        if save && !self.saves.waits(SaveForm::Profile) {
+        if save && !waiting {
             let ticket = self.saves.begin(SaveForm::Profile);
             let name = draft.clone();
             self.request(Command::Settings(match agent {
@@ -19534,6 +19542,21 @@ fn thread_name_field(
 
 /// 「確認しない」としたコマンドの全文を出す高さの上限（超えたら中でスクロールする）。
 const ALLOWED_COMMAND_HEIGHT: f32 = 160.0;
+
+/// 保存の結果を待つ間（`waiting`）は、欄を入力できなくします。結果が届くと欄を閉じるので、待つ間に打った文字を失わない
+/// ためです。ふつうは 1 フレームで届くので見た目は変えません。
+fn hold_input(ui: &mut Ui, waiting: bool) {
+    if waiting {
+        // 入力中の欄は、使えなくした最初のフレームでも文字を受け取る。
+        ui.memory_mut(|memory| {
+            if let Some(field) = memory.focused() {
+                memory.surrender_focus(field);
+            }
+        });
+        ui.visuals_mut().disabled_alpha = 1.0;
+        ui.disable();
+    }
+}
 
 /// 画面 `ctx` の描き直しを頼む口。
 pub(crate) fn repaint_of(ctx: &egui::Context) -> crate::wake::Repaint {

@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     app_update::Updater,
-    core::thread::{CoreThread, NotSaved, SaveOrder, Stopped, Update},
+    core::thread::{Common, CoreThread, Message, NotSaved, Runner, SaveOrder, Stopped, Update},
     remote_app::{self as ra, Answer, Link, PhonePlace},
     runtime::UiEvent,
     test_wait::{LIMIT, until},
@@ -262,6 +262,74 @@ fn 続けて頼んだ操作は_送った順に_1_回ずつ行う() {
         mac.public.agents[0].name == "renamed"
     });
     assert_eq!(added(&mac)[1..], names[1..]);
+}
+
+/// スレッドを使わずに動かす物。`wake` で起こされないので、ほかのテストに左右されない。
+fn runner(core: Core, repaint: Repaint) -> (Runner, Arc<Common>) {
+    let common = Arc::new(Common::default());
+    let public = Arc::new(Public::of(&core));
+    let first = screen(Shown::default());
+    let runner = Runner::new(core, public, first, Arc::clone(&common), repaint);
+    (runner, common)
+}
+
+#[test]
+fn 時間を決めて起こされたら_その時刻までは進めない() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut runner, common) = runner(core_with_channel(dir.path()).0, Repaint::default());
+    let steps = || common.steps.load(Ordering::SeqCst);
+    // 続けて頼まれても、送り口が無くなって終わるまで 1 度も進めない。
+    let (sender, messages) = std::sync::mpsc::channel();
+    for _ in 0..3 {
+        sender.send(Message::WakeAfter(LIMIT)).unwrap();
+    }
+    drop(sender);
+    runner.run(&messages);
+    assert_eq!(steps(), 0);
+    // いちばん早い時刻が来たら進める。
+    let wait = Duration::from_millis(100);
+    let (sender, messages) = std::sync::mpsc::channel();
+    sender.send(Message::WakeAfter(LIMIT)).unwrap();
+    sender.send(Message::WakeAfter(wait)).unwrap();
+    let asked = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(move || runner.run(&messages));
+        until("時刻", || steps() > 0);
+        assert!(asked.elapsed() >= wait);
+        drop(sender);
+    });
+}
+
+#[test]
+fn 投稿を読めなかった後は_読み直す時刻に_1_度だけ起こし_回り続けない() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_with_channel(dir.path());
+    core.post_archive = PostArchive::new(Db::memory().unwrap());
+    let archive = core.post_archive.clone();
+    let woken = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&woken);
+    let repaint = Repaint::new(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    let (mut runner, _) = runner(core, repaint);
+    runner.step(None);
+    // 頼んだ時刻が残っていれば、次に進めるまで待たずに回る。
+    let asks_again = |runner: &mut Runner| {
+        runner.wake_at = None;
+        runner.step(None);
+        runner.wake_at.is_some()
+    };
+    assert!(!asks_again(&mut runner));
+    archive.fail();
+    assert!(asks_again(&mut runner));
+    let before = woken.load(Ordering::SeqCst);
+    until("読み直す時刻", || {
+        archive.retry_in() == Some(Duration::ZERO)
+    });
+    for _ in 0..3 {
+        assert!(!asks_again(&mut runner));
+    }
+    assert_eq!(woken.load(Ordering::SeqCst), before + 1);
 }
 
 #[test]

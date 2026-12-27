@@ -100,11 +100,13 @@ impl TanacodeApp {
             (SaveForm::ChannelDraft, Ok(())) => self.channel_draft = None,
             (SaveForm::ChannelEdit, Ok(())) => self.channel_edit = None,
             (SaveForm::Profile, Ok(())) => self.profile = None,
+            (SaveForm::ProfilePage, Ok(())) => {}
             (
                 SaveForm::Agent
                 | SaveForm::ChannelDraft
                 | SaveForm::ChannelEdit
-                | SaveForm::Profile,
+                | SaveForm::Profile
+                | SaveForm::ProfilePage,
                 Err(refusal),
             ) => self.notify_error(refusal.reason),
         }

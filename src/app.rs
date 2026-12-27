@@ -39473,6 +39473,190 @@ mod tests {
     }
 
     #[test]
+    fn レビューのコメントは_押すとその行を開き_削除しても元の位置に戻せる() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        let key = app.agent().key.clone();
+        let comment = |path: &str, text: &str| crate::review::ReviewComment {
+            path: path.to_owned(),
+            start: 1,
+            end: 1,
+            quote: String::new(),
+            text: text.to_owned(),
+        };
+        let comments = vec![
+            comment("README.md", "Shorten this"),
+            comment("src/main.rs", "Add a test"),
+        ];
+        app.core.review_comments.insert(key.clone(), comments);
+        app.select_agent(0);
+        let texts = |app: &TanacodeApp| -> Vec<String> {
+            let list = app.core.review_comments[&key].iter();
+            list.map(|comment| comment.text.clone()).collect()
+        };
+        let mut harness = frame_harness(app);
+        harness.run_steps(2);
+        harness.get_by_label_contains("Add a test").click();
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().editor.active_path(),
+            Some(dir.path().join("src/main.rs").as_path())
+        );
+        // 1 件目を削除し、トーストから戻す。
+        let title = harness.state().core.l.t("review_list_title");
+        let delete = harness.state().core.l.t("review_delete");
+        harness
+            .get_by_label(&title)
+            .get_all_by_label(&delete)
+            .next()
+            .unwrap()
+            .click();
+        harness.run_steps(2);
+        assert_eq!(texts(harness.state()), ["Add a test"]);
+        let undo = harness.state().core.l.t("undo");
+        harness.get_by_label(&undo).click();
+        harness.run_steps(2);
+        assert_eq!(texts(harness.state()), ["Shorten this", "Add a test"]);
+    }
+
+    #[test]
+    fn 閉じたウォークスルーは_ソース管理から同じステップで開き直せる() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.select_agent(0);
+        app.tab = WorkbenchTab::Scm;
+        let key = app.agent().key.clone();
+        let step = |path: &str| crate::walkthrough::Step {
+            path: path.to_owned(),
+            start: 1,
+            end: 1,
+            title: path.to_owned(),
+            body: String::new(),
+            view: crate::walkthrough::View::File,
+        };
+        app.core.walkthroughs.set(
+            &key,
+            crate::walkthrough::Walkthrough {
+                title: "Tour".to_owned(),
+                steps: vec![step("README.md"), step("src/main.rs")],
+                open: false,
+                current: 1,
+                aside: None,
+                visited: vec![0, 1],
+                moved_by: crate::walkthrough::Mover::Human,
+                seq: 1,
+                shown: None,
+            },
+        );
+        let open = app.core.l.t("walkthrough_open");
+        let mut harness = frame_harness(app);
+        harness.run_steps(2);
+        assert!(harness.state().editor.active_path().is_none());
+        harness.get_by_role_and_label(Role::Button, &open).click();
+        harness.run_steps(2);
+        let app = harness.state();
+        let walk = app.core.walkthroughs.get(&key).unwrap();
+        assert!(walk.open);
+        assert_eq!(walk.current, 1);
+        assert_eq!(
+            app.editor.active_path(),
+            Some(dir.path().join("src/main.rs").as_path())
+        );
+    }
+
+    #[test]
+    fn ほかのエージェントのウォークスルーは_そのエージェントを選んだときに開く() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.invite_new_agent(0, None, None);
+        app.core.agents[1].workspace = Some(dir.path().to_path_buf());
+        app.select_agent(0);
+        let key = app.core.agents[1].key.clone();
+        let step = crate::walkthrough::Step {
+            path: "README.md".to_owned(),
+            start: 1,
+            end: 1,
+            title: "Readme".to_owned(),
+            body: String::new(),
+            view: crate::walkthrough::View::File,
+        };
+        app.core.walkthroughs.set(
+            &key,
+            crate::walkthrough::Walkthrough {
+                title: "Tour".to_owned(),
+                steps: vec![step],
+                open: true,
+                current: 0,
+                aside: None,
+                visited: vec![0],
+                moved_by: crate::walkthrough::Mover::Agent,
+                seq: 1,
+                shown: None,
+            },
+        );
+        let mut harness = frame_harness(app);
+        harness.run_steps(2);
+        // 見ていないエージェントの物は開かず、見ていないと答える。
+        assert!(harness.state().editor.active_path().is_none());
+        let shown = |app: &TanacodeApp| app.core.walkthroughs.get(&key).unwrap().shown;
+        assert_eq!(
+            shown(harness.state()),
+            Some((1, crate::walkthrough::Shown::Unseen))
+        );
+        harness.state_mut().select_agent(1);
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().editor.active_path(),
+            Some(dir.path().join("README.md").as_path())
+        );
+    }
+
+    #[test]
+    fn ソース管理の見せ方を選ぶと_設定に保存する() {
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        app.tab = WorkbenchTab::Scm;
+        let tree = app.core.l.t("scm_view_tree");
+        let mut harness = frame_harness(app);
+        harness.run_steps(2);
+        harness.get_by_label(&tree).click();
+        harness.run_steps(2);
+        let app = harness.state();
+        let wanted = Some(crate::scm_tree::ScmLayout::Tree);
+        assert_eq!(app.core.settings.scm_layout, wanted);
+        let stored = app.core.db.as_ref().unwrap().load_settings().unwrap();
+        assert_eq!(stored.unwrap().scm_layout, wanted);
+    }
+
+    #[test]
+    fn アーカイブの一覧から戻すと_その行だけが一覧から消える() {
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        app.invite_new_agent(0, None, Some("first".to_owned()));
+        app.invite_new_agent(0, None, Some("second".to_owned()));
+        app.archive_agent_with_undo(1, ArchiveCause::Archive);
+        app.archive_agent_with_undo(2, ArchiveCause::Archive);
+        app.toasts = Toasts::default();
+        let kind = ArchiveKind::Agents(app.core.channels[0].id.clone());
+        app.apply_list_action(Some(ListAction::Archived(kind)), 0.0);
+        let restore = app.core.l.t("restore");
+        let mut harness = frame_harness(app);
+        harness.run_steps(2);
+        assert_eq!(harness.get_all_by_label_contains(&restore).count(), 2);
+        harness
+            .get_all_by_label_contains(&restore)
+            .next()
+            .unwrap()
+            .click();
+        harness.run_steps(3);
+        assert_eq!(harness.get_all_by_label_contains(&restore).count(), 1);
+        let agents = &harness.state().core.agents;
+        assert_eq!(agents[1..].iter().filter(|agent| agent.archived).count(), 1);
+    }
+
+    #[test]
     fn 作ったチャンネルとアーカイブの後に移る先は_移るときに公開してある() {
         let dir = workspace();
         let mut app = empty_app(true, dir.path());

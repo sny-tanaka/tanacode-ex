@@ -56,8 +56,11 @@ impl Core {
         if std::mem::take(&mut self.attention) && !self.viewing.focused {
             self.effects.push(Effect::Attention);
         }
-        // 読めなかった会話は、読み直してよくなる時刻にもう一度進める。
-        if let Some(wait) = self.read_retry_in(now) {
+        // 読めなかった会話は、読み直してよくなる時刻にもう一度進める。終了が決まった後は読み直さないので、頼むと
+        // 時刻を過ぎたまま休まず回り続ける。
+        if !self.quit.leaving
+            && let Some(wait) = self.read_retry_in(now)
+        {
             self.wake_after(wait);
         }
         self.awake = self.remote_app.watched() || self.update_waits_for_any();

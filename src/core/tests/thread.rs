@@ -300,6 +300,24 @@ fn 時間を決めて起こされたら_その時刻までは進めない() {
     });
 }
 
+#[test]
+fn 読めない会話の読み直しは期限に入れ_終了が決まった後は頼まない() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_with_agent(dir.path());
+    // 会話を読めないまま、まだ当てていない出来事が残っている。
+    core.agents[0].unapplied.push_back(UiEvent::Finished);
+    core.agents[0].read_retry = Some((1000.0, 1));
+    let (mut runner, _) = runner(core, Repaint::default());
+    runner.step(None);
+    assert!(runner.wake_at.is_some());
+    runner.wake_at = None;
+    // もう過ぎた時刻が残っていても、終了が決まれば回り続けない。
+    runner.core.agents[0].read_retry = Some((0.0, 1));
+    runner.core.quit.leaving = true;
+    runner.step(None);
+    assert_eq!(runner.wake_at, None);
+}
+
 /// 画面からもエージェントからも何も届かなくても、消す時刻に起きる。
 #[test]
 fn アーカイブしたら_worktree_を消す時刻を期限に入れる() {

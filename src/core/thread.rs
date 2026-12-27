@@ -274,7 +274,7 @@ impl Timeline {
 
 /// スレッドで動く側。
 pub(super) struct Runner {
-    core: Core,
+    pub core: Core,
     public: Arc<Public>,
     clock: Timeline,
     /// 画面の最後の様子。
@@ -411,12 +411,6 @@ impl Runner {
             self.wake_after(wait);
         }
         self.wait_for_retry();
-        let now = self.screen.shown.now;
-        // 読み直す時刻を過ぎた物は `step` が済ませているので、待ち時間が 0 なら頼まない。
-        let conversation = self.core.read_retry_in(now);
-        if let Some(wait) = conversation.filter(|wait| !wait.is_zero()) {
-            self.wake_after(wait);
-        }
         let shown = Arc::clone(&self.public);
         self.core.update_public(&mut self.public);
         let changed = !Arc::ptr_eq(&shown, &self.public);

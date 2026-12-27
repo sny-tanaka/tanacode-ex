@@ -6,7 +6,30 @@ use crate::app::*;
 impl TanacodeApp {
     pub(crate) fn show_input_effect(&mut self, effect: InputEffect) {
         match effect {
-            InputEffect::McpConnected { agent, wait } => self.mcp_connected(&agent, wait),
+            InputEffect::Sent(place) => {
+                let (key, _) = input_key(place);
+                // 断られた物は、戻したときに外して保存してある。
+                if self.in_flight.remove(&key).is_some() && !matches!(key, ComposerKey::Agent(_)) {
+                    self.save_drafts();
+                }
+            }
+            InputEffect::Waiting { agent, written } => {
+                // 欄には次の文も書かれているかもしれないので、欄ではなく、待っている文を覚える。
+                let waiting = WaitingPrompt::of(&written);
+                self.agent_views.of_mut(&agent).waiting_prompt = Some(waiting);
+            }
+            InputEffect::WaitEnded { agent, sent } => {
+                self.agent_views.of_mut(&agent).waiting_prompt = None;
+                if let Some(sent) = sent {
+                    self.remove_sent(&ComposerKey::Agent(agent), &sent);
+                }
+            }
+            InputEffect::OpenExport { agent } => {
+                let agents = &self.snapshot().agents;
+                if let Some(index) = agents.iter().position(|head| head.key == agent) {
+                    self.open_export(index);
+                }
+            }
             InputEffect::ScheduleChanged(ScheduleChange::None) => {}
             InputEffect::ScheduleChanged(ScheduleChange::All) => self.schedule_texts.clear(),
             InputEffect::ScheduleChanged(ScheduleChange::Ids(ids)) => {
@@ -28,11 +51,11 @@ impl TanacodeApp {
             files,
             quote,
         } = returned;
-        let (key, channel) = match place {
-            InputPlace::Agent(agent) => (ComposerKey::Agent(agent), None),
-            InputPlace::Channel(id) => (ComposerKey::Channel(id.clone()), Some(id)),
-            InputPlace::Thread { channel, root } => (ComposerKey::Thread(root), Some(channel)),
-        };
+        let (key, channel) = input_key(place);
+        if at == Returned::Front {
+            // 断られた。欄に戻すので、二重に保存しないよう控えを外す。
+            self.in_flight.remove(&key);
+        }
         self.put_input(&key, channel, (&text, inserted), at);
         if let Some(quote) = quote {
             self.quotes.entry(key.clone()).or_insert(quote);
@@ -51,6 +74,15 @@ impl TanacodeApp {
         if !matches!(key, ComposerKey::Agent(_)) {
             self.save_drafts();
         }
+    }
+}
+
+/// 入力欄の場所と、属するチャンネルの ID（1 対 1 の会話には無い）。
+fn input_key(place: InputPlace) -> (ComposerKey, Option<String>) {
+    match place {
+        InputPlace::Agent(agent) => (ComposerKey::Agent(agent), None),
+        InputPlace::Channel(id) => (ComposerKey::Channel(id.clone()), Some(id)),
+        InputPlace::Thread { channel, root } => (ComposerKey::Thread(root), Some(channel)),
     }
 }
 

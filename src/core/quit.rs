@@ -7,7 +7,6 @@
 //! 4. ウィンドウが閉じた後に `Core::shutdown`: CLI とバックグラウンドのコマンドの停止
 
 use super::{Core, Effect, Shown};
-use crate::core::InputEffect;
 use crate::{mcp, permission::PermissionDetail, store, tools, update_wait::AfterWait};
 use std::{collections::BTreeMap, path::PathBuf, sync::mpsc, time::Duration};
 
@@ -31,8 +30,6 @@ pub(crate) enum QuitAnswer {
     WaitPause,
     /// 作業中のエージェントがいるので、止めて閉じるかをユーザーに聞く。
     AskBusy,
-    /// まだ判定しない。次の回に判定するよう、コアが閉じるよう頼み直す。
-    PutOff,
     /// 終了してよい。続けて `prepare_quit` を呼ぶ。
     Ready,
     /// もう終了の処理を済ませた（閉じる要求が重ねて届いた）。
@@ -56,8 +53,6 @@ pub(crate) struct Quit {
     pub busy_ok: bool,
     /// ウィンドウを閉じるよう頼み、閉じる要求が届くのを待っている（重ねて頼まない）。
     asked: bool,
-    /// 閉じる要求と更新の待ちの判定を、次の回に延ばした（続けては延ばさない）。
-    pub(super) put_off: bool,
     /// 終了してよいと決めた。ここからは、新しい作業も片付けも始めない。
     pub leaving: bool,
     /// 入れ替えか起動し直しの準備を済ませた（1 度だけ行う）。
@@ -95,28 +90,6 @@ impl Core {
         }
         self.quit.leaving = true;
         QuitAnswer::Ready
-    }
-
-    /// 閉じる要求と更新の待ちの判定を、次の回に延ばすかを決めます。MCP の接続を待っていた入力欄の文は、この回の後に画面が
-    /// 送り直すので、先に判定すると、始まる作業を見落とします。続けては延ばさないので、終了も更新も必ず進みます。
-    pub(super) fn put_off_judging(&mut self) {
-        let resends = (self.effects.iter()).any(|effect| {
-            matches!(
-                effect,
-                Effect::Input(InputEffect::McpConnected { wait: Some(_), .. })
-            )
-        });
-        self.quit.put_off = resends && !self.quit.put_off;
-    }
-
-    /// 閉じる要求に答えます。判定を延ばす回なら、次の回に閉じるよう頼み直します。
-    pub(super) fn answer_close(&mut self, now: f64, unsaved: &Unsaved) -> QuitAnswer {
-        if !self.quit.put_off {
-            return self.request_quit(now, unsaved);
-        }
-        self.quit.asked = false;
-        self.ask_close();
-        QuitAnswer::PutOff
     }
 
     /// 確認で「保存せずに終了」を選んだ。`unsaved` の内容は、保存しないまま閉じてよいことにします。

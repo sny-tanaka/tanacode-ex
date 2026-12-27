@@ -811,9 +811,7 @@ fn sample_more() -> Sample {
 fn talk_more(app: &mut TanacodeApp, files: &[String]) {
     let agent = &mut app.core.agents[1];
     let old = (0..60).map(|at| ChatItem::User(format!("前の依頼 {at}")));
-    let mut items: Vec<ChatItem> = old.collect();
-    items.append(&mut agent.items);
-    agent.items = items;
+    agent.items.prepend(old);
     let aside = |name: &str| {
         ChatItem::Aside(crate::aside::Aside::new(
             crate::aside::AsideKind::Warning,
@@ -848,7 +846,7 @@ fn talk_more(app: &mut TanacodeApp, files: &[String]) {
     agent.item_marks.entry(quoted).or_default().id = Some(id.clone());
     agent.item_marks.entry(quoted + 1).or_default().quote = Some(id);
     // 引用には発言の時刻が出るので、決まった時刻にする。
-    agent.item_times = vec![BASE; agent.items.len()];
+    *agent.item_times = vec![BASE; agent.items.len()];
     agent
         .tx
         .send(UiEvent::ToolStarted {

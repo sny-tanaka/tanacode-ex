@@ -63276,6 +63276,19 @@ mod tests {
                 other(),
             ),
             (
+                delivery(user, &[user, agent], bundle(&[user, agent])),
+                other(),
+            ),
+            // 束の途中の投稿が 1 件でも見つからなければ、だれの文か分からないので、アプリの知らせとみなす。
+            (
+                delivery(user, &[user, "none"], bundle(&[user, "none"])),
+                Task::App,
+            ),
+            (
+                delivery(user, &[agent, "none", user], bundle(&[agent, "none", user])),
+                Task::App,
+            ),
+            (
                 delivery("", &[], typed),
                 Task::User(UserText::own("直して")),
             ),

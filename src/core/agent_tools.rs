@@ -1,6 +1,7 @@
 //! エージェントのツールからの頼み（投稿、スタンプ、投稿の変更、読むこと、マスターへの確認）。
 
 use super::{ChatItem, Core, Effect, NewPost, PostChangeError, PostImages, Shown};
+use crate::core::ChannelsEffect;
 use crate::{
     channel::{self, Channel, Member, Post, PostQuote},
     judge::UserText,
@@ -527,7 +528,10 @@ impl Core {
         if *by == Member::User {
             self.works.log.deleted(post);
         }
-        self.effects.push(Effect::PostDeleted(post.to_owned()));
+        self.effects
+            .push(Effect::Channels(ChannelsEffect::PostDeleted(
+                post.to_owned(),
+            )));
         self.channels[index].updated_at = now;
         // 保存した物からは、消したことを書くときに DB の側が落とす（`db` の `forget_quoted_parts`）。
         self.forget_quoted_parts(post);
@@ -538,7 +542,7 @@ impl Core {
     }
 
     /// 消した投稿 `post` を引用した物（投稿、受け箱、渡らなかった依頼の控え）から、引用した所の場所と指紋を落とします（入力欄の引用は、
-    /// `Effect::PostDeleted` で画面が落とす）。走っている依頼が持つ分は、戻ってきたときに落とします（`settle_quotes`）。
+    /// `ChannelsEffect::PostDeleted` で画面が落とす）。走っている依頼が持つ分は、戻ってきたときに落とします（`settle_quotes`）。
     pub(crate) fn forget_quoted_parts(&mut self, post: &str) {
         let gone = |source: &str| source == post;
         for channel in &mut self.channels {
@@ -573,7 +577,7 @@ impl Core {
 
     /// 消した投稿の原文の訳を、画面の覚えとデータベースから消します。
     pub(crate) fn forget_translation(&mut self, text: &str) {
-        self.translations.get_mut().forget(text);
+        self.translations.lock().forget(text);
         if let Some(db) = self.db.as_mut()
             && let Err(error) = db.delete_translation(text)
         {
@@ -1053,7 +1057,7 @@ impl Core {
             .take(limit)
             .map(|(at, post)| {
                 let root = post.parent.as_deref().unwrap_or(&post.id);
-                let answered = channel.posts[at + 1..].iter().any(|other| {
+                let answered = channel.posts.iter().skip(at + 1).any(|other| {
                     other.author == me && !other.deleted() && other.parent.as_deref() == Some(root)
                 });
                 (post.clone(), answered)

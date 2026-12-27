@@ -335,7 +335,7 @@ impl TanacodeApp {
             .map(|(account, limits)| {
                 let rings = limits.limits.iter();
                 rings
-                    .map(|limit| Cell::new(ui, &self.core.l, account.kind, limit, now))
+                    .map(|limit| Cell::new(ui, &self.public.l, account.kind, limit, now))
                     .collect()
             })
             .collect();
@@ -410,7 +410,7 @@ impl TanacodeApp {
         let place = (card.rect.min.x as i32, card.rect.min.y as i32);
         let id = ui.scope_id().with(("usage_card", &account.name, place));
         let response = ui.interact(rect, id, Sense::click());
-        let hint = usage_hint(&self.core.l, &account.name, limits, now);
+        let hint = usage_hint(&self.public.l, &account.name, limits, now);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &hint));
         if ui.is_rect_visible(rect) {
             let border = if response.hovered() {

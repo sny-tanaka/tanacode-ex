@@ -12,6 +12,7 @@
 
 use crate::channel::{Member, PlaceUnread, Post};
 use crate::channel_counts::ThreadFold;
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -106,19 +107,19 @@ pub(crate) struct ChunkCounts {
 
 impl ChunkCounts {
     /// 全体の位置 `start` から始まる投稿 `posts`（区切り 1 つ分）をなめて要約にします。
-    pub(crate) fn scan(start: usize, posts: &[Post]) -> Self {
+    pub(crate) fn scan(start: usize, posts: &[impl Borrow<Post>]) -> Self {
         let mut chunk = Self {
             start,
             end: start + posts.len(),
             ..Self::default()
         };
         for (offset, post) in posts.iter().enumerate() {
-            chunk.add(start + offset, post, false);
+            chunk.add(start + offset, post.borrow(), false);
         }
         // なめ終えたので、最後の返信の ID を入れる（この区切りの投稿は手元に残さないので、あとで ID で引くため）。
         for thread in chunk.threads.values_mut() {
             if let Some(last) = &mut Arc::make_mut(thread).last {
-                last.id = Some(Arc::from(posts[last.at - start].id.as_str()));
+                last.id = Some(Arc::from(posts[last.at - start].borrow().id.as_str()));
             }
         }
         chunk
@@ -401,7 +402,7 @@ impl Merged {
 impl PrefixCounts {
     /// 窓より前の投稿 `posts`（全体の位置 0 から）を、区切りごとに要約にします。
     #[cfg(test)]
-    pub(crate) fn scan(posts: &[Post]) -> Self {
+    pub(crate) fn scan(posts: &[impl Borrow<Post>]) -> Self {
         Self::of(
             posts
                 .chunks(SUMMARY_CHUNK)

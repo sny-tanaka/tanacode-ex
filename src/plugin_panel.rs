@@ -14,7 +14,7 @@ impl TanacodeApp {
         if self.core.agents[index].plugin_commands.is_empty() {
             return;
         }
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         let name = self.core.agents[index].name.clone();
         let busy = self.core.plugin_busy_for(&self.core.agents[index].key);
         let mut answer = None;
@@ -37,7 +37,7 @@ impl TanacodeApp {
         // 入れている途中と、このエージェントでほかの仕事が動いている間は、操作を出さない（2 回動かさない）。
         let installing = self.core.agents[index].lsp_recommendation.installing
             || self.core.plugin_busy_for(&self.core.agents[index].key);
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         if let Some(action) =
             conversation::lsp_recommendation_card(ui, &l, &offer, &path, installing)
         {
@@ -49,7 +49,7 @@ impl TanacodeApp {
     /// Claude Code の `/plugin`）。読めなかった言語サーバーの設定と、CLI が読めなかったと言う
     /// プラグインだけを出し、何も無ければそう書く。
     pub(super) fn plugins_section(&mut self, ui: &mut Ui) {
-        let l = self.core.l.clone();
+        let l = self.public.l.clone();
         let busy = self.core.plugins.busy();
         let mut reload = false;
         ui.add_enabled_ui(!busy, |ui| {

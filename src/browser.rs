@@ -1879,6 +1879,13 @@ pub(crate) struct RememberOffer {
     pub link: String,
 }
 
+/// 中身ではなく、同じ物を指しているかを比べます。
+impl PartialEq for Browsers {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
 impl Browsers {
     /// `data` はアプリのデータのフォルダ。中に専用のプロファイルと、スクリーンショットを置きます。
     pub(crate) fn new(data: Option<PathBuf>) -> Self {
@@ -2873,6 +2880,23 @@ impl Browsers {
     /// エージェントに出している「次からも使う」の帯。
     pub(crate) fn remember_offer(&self, agent: &str) -> Option<RememberOffer> {
         lock(&self.offers).get(agent).cloned()
+    }
+
+    /// 1Password の提案を出している形にします。
+    #[cfg(test)]
+    pub(crate) fn insert_offer_for_test(
+        &self,
+        agent: &str,
+        link: crate::onepassword::CredentialLink,
+    ) -> u64 {
+        let offer = RememberOffer {
+            id: 1,
+            site: link.site,
+            title: "example".to_owned(),
+            link: link.link,
+        };
+        lock(&self.offers).insert(agent.to_owned(), offer);
+        1
     }
 
     /// 帯への人の返事。今出している帯への「使う」なら、控えに足すリンクを返します。

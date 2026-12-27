@@ -248,7 +248,7 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
             Ok(list.into_iter().map(str::to_owned).collect()),
         );
     }
-    app.core.templates = vec![
+    *app.core.templates = vec![
         template(
             "t-review",
             "reviewer",
@@ -753,6 +753,7 @@ fn screenshots_steer() {
     for (name, is_ja) in [("steer-waiting", true), ("steer-waiting-en", false)] {
         shoot_with(name, |app, _| {
             app.core.l = L10n::load(is_ja);
+            app.update_public();
             scene(app);
         });
     }
@@ -854,6 +855,7 @@ fn screenshots_thread_work() {
     for (name, is_ja) in [("thread-work", true), ("thread-work-en", false)] {
         shoot_with(name, |app, _| {
             app.core.l = L10n::load(is_ja);
+            app.update_public();
             let root_post = post_id(app, "`src/tax.ts` を直しました");
             let at = (app.core.channels[0].id.clone(), root_post.clone());
             for (name, stops) in [("coder", false), ("reviewer", true)] {
@@ -1153,6 +1155,7 @@ fn screenshots_post_files() {
     ] {
         shoot_with(name, |app, root| {
             app.core.l = L10n::load(ja);
+            app.update_public();
             post_files_scene(app, root, thread);
         });
     }
@@ -1226,10 +1229,12 @@ fn screenshots_quote() {
     });
     shoot_with_width("13e-quote-thread-1100-en", 1100.0, |app, _| {
         app.core.l = L10n::load(false);
+        app.update_public();
         quote_scene(app, true);
     });
     shoot_with("13f-quote-channel-en", |app, _| {
         app.core.l = L10n::load(false);
+        app.update_public();
         quote_scene(app, false);
     });
     shoot_acting(
@@ -1351,6 +1356,7 @@ fn screenshots_part_quote() {
     for (ja, suffix) in [(true, ""), (false, "-en")] {
         let scene = move |app: &mut TanacodeApp, thread, lost| {
             app.core.l = L10n::load(ja);
+            app.update_public();
             part_scene(app, thread, lost);
         };
         shoot_acting(
@@ -1398,6 +1404,7 @@ fn screenshots_part_quote() {
             &format!("15g-part-quote-direct{suffix}"),
             |app, _| {
                 app.core.l = L10n::load(ja);
+                app.update_public();
                 let coder = direct_quote_scene(app, false);
                 let part = Part::find(&crate::part::shown(DIRECT_REPLY, false), "税率ごと");
                 assert!(part.is_some());
@@ -1888,7 +1895,7 @@ fn screenshots_direct_quote() {
         "14g-direct-quote-translate",
         |app, _| {
             app.core.translations =
-                std::cell::RefCell::new(crate::translate::Translations::with_runner(Some(
+                crate::shared::Shared::new(crate::translate::Translations::with_runner(Some(
                     std::sync::Arc::new(|texts: &[String]| crate::translate::Outcome::Done {
                         texts: texts.to_vec(),
                     }),
@@ -1909,6 +1916,7 @@ fn screenshots_direct_quote() {
     );
     shoot_with("14h-direct-quote-en", |app, _| {
         app.core.l = L10n::load(false);
+        app.update_public();
         direct_quote_scene(app, true);
     });
 }
@@ -2064,6 +2072,7 @@ fn screenshots() {
     shoot_with("03c-thread-master-log-en", |app, root| {
         // 英語は長くなりやすいので、英語でも撮る。
         app.core.l = L10n::load(false);
+        app.update_public();
         master_log(app);
         let root_post = post_id(app, "`src/tax.ts` を直しました");
         app.open_thread(root_post);
@@ -2721,8 +2730,11 @@ fn screenshots() {
             agents: vec![row(coder), row(reviewer)],
             channels: Vec::new(),
             worktrees: [app.core.agents[coder].key.clone()].into_iter().collect(),
+            ..Archived::default()
         };
-        app.archive_window = Some((ArchiveKind::Agents(channel), list));
+        let kind = ArchiveKind::Agents(channel);
+        app.archive_window = Some(kind.clone());
+        app.core.archive_list = crate::shared::Kept::new(Some((kind, list)));
     });
     // 既存の会話を開く窓。Claude の接続が 2 つあるので、上の段は 接続（色の点つき）・入れるチャンネル・検索の順。
     // 候補の 2 行目を選んでいて（紫）、右下の「取り込む」が押せる。左の列の「新規チャンネル」の下に入口がある。
@@ -3894,6 +3906,7 @@ fn screenshots_public_notices() {
             &format!("08s-settings-about{language}"),
             |app, _| {
                 app.core.l = L10n::load(is_ja);
+                app.update_public();
                 app.settings_page = Some(SettingsPage::General);
             },
             |h| show(h, &l.t("about_unofficial")),
@@ -3902,6 +3915,7 @@ fn screenshots_public_notices() {
             &format!("08w-settings-notifications{language}"),
             |app, _| {
                 app.core.l = L10n::load(is_ja);
+                app.update_public();
                 app.settings_page = Some(SettingsPage::General);
             },
             |h| show(h, &l.t("notifications_on")),
@@ -3911,6 +3925,7 @@ fn screenshots_public_notices() {
                 &format!("{name}{language}"),
                 |app, _| {
                     app.core.l = L10n::load(is_ja);
+                    app.update_public();
                     app.settings_page = Some(SettingsPage::Remote);
                     let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
                     app.core.settings.remote_port = free.local_addr().unwrap().port();
@@ -4116,10 +4131,13 @@ fn window_harness() -> (
         .set(channel::ReadPlace::Top, last);
     // 書き手は人にする（写真用のエージェントは保存しない画面で作った物で、保存する画面へ移しても同じ鍵では戻らない
     // ため、開き直すと書き手の名前が出ない。写真で見たいのは窓の動き）。
-    sample.core.channels[0].posts.update_each(|post| {
-        post.author = Member::User;
-        true
-    });
+    sample.core.channels[0].posts.update_each(
+        |_| true,
+        |post| {
+            post.author = Member::User;
+            true
+        },
+    );
     let settings = sample.core.settings.clone();
     let mut store = TanacodeApp::with_store(
         &egui::Context::default(),
@@ -4435,6 +4453,7 @@ fn screenshots_agent_remote_request() {
     });
     shoot_with("04s-agent-remote-request-en", |app, _| {
         app.core.l = L10n::load(false);
+        app.update_public();
         remote_request_conversation(
             app,
             "Make the invoice tax rate 10% everywhere and add a test",
@@ -4936,6 +4955,7 @@ fn screenshots_attached_files() {
         let (dir, files, csv) = (dir.clone(), files.clone(), csv.clone());
         shoot_with(name, move |app, root| {
             app.core.l = L10n::load(japanese);
+            app.update_public();
             app.core.post_images_dir = Some(dir.clone());
             let channel = &mut app.core.channels[0];
             channel.post(
@@ -5596,6 +5616,7 @@ fn screenshots_list_state_marks() {
     });
     shoot_with("04g-list-state-marks-en", |app, _| {
         app.core.l = L10n::load(false);
+        app.update_public();
         list_state_marks(app);
     });
     shoot_with("04h-list-browser-selected", |app, _| {
@@ -5719,6 +5740,7 @@ fn screenshots_unread() {
     });
     shoot_with("02h-channel-unread-en", |app, _| {
         app.core.l = L10n::load(false);
+        app.update_public();
         unread_scene(app);
         side(app, WorkbenchTab::Overview);
     });
@@ -5812,6 +5834,7 @@ fn screenshots_thread_name() {
     });
     shoot_with("03e-thread-named-en", |app, _| {
         app.core.l = L10n::load(false);
+        app.update_public();
         let tax = named_threads_scene(app);
         app.open_thread(tax);
         side(app, WorkbenchTab::Overview);
@@ -5895,6 +5918,7 @@ fn screenshots_thread_list() {
     shoot_with("03i-threads", |app, _| scene(app));
     shoot_with("03i-threads-en", |app, _| {
         app.core.l = L10n::load(false);
+        app.update_public();
         scene(app);
     });
     shoot_with("03j-threads-empty", |app, _| {
@@ -5916,6 +5940,7 @@ fn screenshots_inbox() {
     });
     shoot_with("02i-inbox-en", |app, _| {
         app.core.l = L10n::load(false);
+        app.update_public();
         inbox_scene(app);
         side(app, WorkbenchTab::Overview);
     });
@@ -6114,6 +6139,7 @@ fn screenshots_quick_switch() {
     });
     shoot_with("02k-quick-switch-en", |app, _| {
         app.core.l = L10n::load(false);
+        app.update_public();
         unread_scene(app);
         app.quick_switch.show_window();
         side(app, WorkbenchTab::Overview);
@@ -6149,6 +6175,7 @@ fn screenshots_post_search() {
     shoot_with("02m-post-search", |app, _| post_search_scene(app, "税率"));
     shoot_with("02m-post-search-en", |app, _| {
         app.core.l = L10n::load(false);
+        app.update_public();
         post_search_scene(app, "税率");
     });
     shoot_with("02m-post-search-author", |app, _| {
@@ -6178,6 +6205,7 @@ fn screenshots_drafts() {
     shoot_with("02n-list-drafts", |app, _| scene(app));
     shoot_with("02n-list-drafts-en", |app, _| {
         app.core.l = L10n::load(false);
+        app.update_public();
         scene(app);
     });
     // 下書きの一覧（左の列の「スレッド」のすぐ下の「下書き」）。design と docs のチャンネル直下に書きかけ、invoice の
@@ -6198,6 +6226,7 @@ fn screenshots_drafts() {
     shoot_with("02p-drafts", |app, _| list(app));
     shoot_with("02p-drafts-en", |app, _| {
         app.core.l = L10n::load(false);
+        app.update_public();
         list(app);
     });
 }
@@ -6255,6 +6284,7 @@ fn screenshots_saved() {
     shoot_with("02o-inbox-saved", |app, _| scene(app));
     shoot_with("02o-inbox-saved-en", |app, _| {
         app.core.l = L10n::load(false);
+        app.update_public();
         scene(app);
     });
 }
@@ -6270,6 +6300,7 @@ fn screenshots_mention_hover() {
             name,
             |app, _| {
                 app.core.l = L10n::load(is_ja);
+                app.update_public();
                 let key = |app: &TanacodeApp, name| {
                     Member::Agent(app.core.agents[index_of(app, name)].key.clone())
                 };
@@ -6387,6 +6418,7 @@ fn screenshots_path_hover() {
             name,
             |app, _| {
                 app.core.l = L10n::load(is_ja);
+                app.update_public();
                 let coder = index_of(app, "coder");
                 if gone {
                     app.core.agents[coder].workspace = None;
@@ -6598,6 +6630,7 @@ fn screenshots_local_server() {
     for (japanese, suffix) in [(true, ""), (false, "-en")] {
         let speak = move |app: &mut TanacodeApp| {
             app.core.l = L10n::load(japanese);
+            app.update_public();
             crate::locale::set_japanese(japanese);
         };
         shoot_acting(
@@ -6775,6 +6808,7 @@ fn screenshots_review_fixes() {
             name,
             |app, _| {
                 app.core.l = L10n::load(is_ja);
+                app.update_public();
                 let coder = index_of(app, "coder");
                 let permissions = app.core.agents[coder].permissions.clone();
                 let mut permissions = permissions.lock().unwrap();
@@ -6884,6 +6918,7 @@ fn screenshots_review_fixes() {
             name,
             |app, _| {
                 app.core.l = L10n::load(false);
+                app.update_public();
                 let reviewer = index_of(app, "reviewer");
                 app.select_agent(reviewer);
                 let agent = &mut app.core.agents[reviewer];

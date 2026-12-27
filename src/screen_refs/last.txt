@@ -1,0 +1,46 @@
+app.rs advance 11
+app.rs agent_key 1 共有
+app.rs archive_agent_with_undo 1 共有
+app.rs archive_channel_with_undo 1 共有
+app.rs begin_update_wait 1
+app.rs build 21
+app.rs command 1 共有
+app.rs commit_undoable 1
+app.rs connect_mcp_on_open 1 共有
+app.rs current_agent 1 共有
+app.rs draw_view 7
+app.rs drop_selection_on_switch 2
+app.rs finish_screen_jobs 1
+app.rs follow_workspace 3
+app.rs go_online 1 共有
+app.rs new 7
+app.rs on_core 2 共有
+app.rs on_exit 2
+app.rs open_channel 1 共有
+app.rs os_notify 1 共有
+app.rs paint_avatar 2 共有
+app.rs persist 1 共有
+app.rs position 1
+app.rs prepare_quit 1
+app.rs quit_busy_dialog 4
+app.rs quit_dialog 2
+app.rs refresh_usage_files 1
+app.rs request 1 共有
+app.rs request_retries 1
+app.rs restore_agent 1 共有
+app.rs run_shortcut 4
+app.rs save_agent 1 共有
+app.rs save_all_with 2
+app.rs screen_now 1 共有
+app.rs set_view 2 共有
+app.rs show 1
+app.rs show_effects 4 共有
+app.rs shown_view 1 共有
+app.rs shown_view_mut 1
+app.rs step 1
+app.rs try_restore_channel 1
+app.rs undo 18
+app.rs update_public 1
+app.rs update_wait_banner 5
+app.rs view 2 共有
+app.rs welcome 7

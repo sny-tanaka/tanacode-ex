@@ -1,5 +1,6 @@
 //! 画面（egui の `Context`）を作らずに、コアだけを動かすテスト。
 
+use super::public::Public;
 use super::*;
 use crate::channel::{self, Member};
 use crate::scheduled::{By, State};
@@ -160,25 +161,155 @@ fn 使うモジュールは_まとめた書き方からも読み取る() {
 }
 
 #[test]
+fn 公開した状態は_変わった物だけを作り直す() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_with_agent(dir.path());
+    core.agents.push(Agent::new(2, "coder".to_owned(), None));
+    core.channels
+        .push(Channel::new("別".to_owned(), "m".to_owned()));
+    let mut public = Arc::new(Public::of(&core));
+    let before = Arc::clone(&public);
+    core.update_public(&mut public);
+    assert!(Arc::ptr_eq(&before, &public));
+
+    // 作業を始めたエージェントと、投稿が増えたチャンネルだけを作り直す。
+    core.agents[1].busy = true;
+    core.channels[0].post(Member::User, "依頼".to_owned(), None, Vec::new());
+    core.update_public(&mut public);
+    assert!(Arc::ptr_eq(&before.agents[0], &public.agents[0]));
+    assert!(public.agents[1].busy && !before.agents[1].busy);
+    assert_eq!(
+        (
+            before.channels[0].posts.len(),
+            public.channels[0].posts.len()
+        ),
+        (0, 1)
+    );
+    assert!(Arc::ptr_eq(&before.channels[1], &public.channels[1]));
+    assert!(Arc::ptr_eq(&before.settings, &public.settings));
+
+    // 次の投稿では、前の投稿を複製しない。数えた物も、画面で数え直さない。
+    let before = Arc::clone(&public);
+    core.channels[0].post(Member::User, "続き".to_owned(), None, Vec::new());
+    core.update_public(&mut public);
+    let posts = |public: &Public| public.channels[0].posts.items()[0].clone();
+    assert!(Arc::ptr_eq(&posts(&before), &posts(&public)));
+    let scans = crate::channel_counts::SCANS.get();
+    public.channels[0].counts();
+    assert_eq!(crate::channel_counts::SCANS.get(), scans);
+
+    // 設定を変えたら設定だけを差し替え、前に渡した分は変わらない。
+    let before = Arc::clone(&public);
+    core.settings.user_name = "新しい名前".to_owned();
+    core.update_public(&mut public);
+    assert_eq!(public.member_name(&Member::User), "@新しい名前");
+    assert_ne!(before.settings.user_name, public.settings.user_name);
+    assert!(Arc::ptr_eq(&before.channels, &public.channels));
+}
+
+/// 何も起きていない見回りで書き換えると、公開のたびに全員を比べ直すことになる。
+#[test]
+fn 何も無い見回りでは_エージェントとチャンネルを書き換えず_公開した状態も変わらない() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, channel) = core_with_agent(dir.path());
+    for name in ["作業中", "会話なし", "アーカイブ済み"] {
+        let mut agent = Agent::new(core.agents.len() as u64 + 1, name.to_owned(), None);
+        agent.channel.clone_from(&channel);
+        agent.busy = name == "作業中";
+        agent.archived = name == "アーカイブ済み";
+        agent.held = if name == "会話なし" {
+            crate::store::Held::Header
+        } else {
+            crate::store::Held::Full
+        };
+        if agent.archived {
+            agent.login_cards.push("github".to_owned());
+        }
+        core.agents.push(agent);
+    }
+    let root = core.channels[0].post(Member::User, "依頼".to_owned(), None, Vec::new());
+    core.channels[0].post(
+        Member::User,
+        "返信".to_owned(),
+        Some(root.clone()),
+        Vec::new(),
+    );
+    core.saved.save(&root, &channel, 1);
+    // チャンネルとスレッドを、一番下まで見ている。
+    let screen = || Screen {
+        bottom: ReadBottom {
+            top: Some((channel.clone(), true)),
+            thread: Some((root.clone(), true)),
+        },
+        ..screen(Shown {
+            screen: Some(ViewedPlace {
+                channel: channel.clone(),
+                thread: Some(root.clone()),
+            }),
+            conversation: Some(core_key(&core)),
+            ..Shown::default()
+        })
+    };
+    let screens = [screen(), screen(), screen(), screen()];
+    let mut public = Arc::new(Public::of(&core));
+    for (at, screen) in screens.into_iter().enumerate() {
+        core.step(screen, 100 + at as u64);
+        let touched = (core.agents.take_touched(), core.channels.take_touched());
+        // 最初の 2 回は、既読や会話の様子が落ち着くまで。
+        if at < 2 {
+            public = Arc::new(Public::of(&core));
+            continue;
+        }
+        assert!(touched.0.is_none(), "エージェント {:?}", touched.0);
+        assert!(touched.1.is_none(), "チャンネル {:?}", touched.1);
+        let before = Arc::clone(&public);
+        core.update_public(&mut public);
+        assert!(Arc::ptr_eq(&before, &public));
+    }
+}
+
+fn core_key(core: &Core) -> String {
+    core.agents[0].key.clone()
+}
+
+/// 停止の合図は共有の値なので、エージェントを書き換えなくても公開した状態に出る。
+#[test]
+fn 書き換えなくても変わる項目は_毎回比べて公開する() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_with_agent(dir.path());
+    let (cancel, _signal) = crate::runtime::cancel_pair();
+    core.agents[0].busy = true;
+    core.agents[0].cancel = Some(cancel);
+    let mut public = Arc::new(Public::of(&core));
+    core.update_public(&mut public);
+    assert!(!public.agents[0].stopping);
+    core.agents[0].cancel.as_ref().unwrap().cancel();
+    assert!(core.agents.take_touched().is_none());
+    core.update_public(&mut public);
+    assert!(public.agents[0].stopping);
+}
+
+#[test]
 fn 書けなかった操作は_返事と画面への依頼の両方で失敗を伝える() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = core(Some(Db::open(&crate::db::path_in(dir.path())).unwrap()));
-    core.run(Command::SaveTemplate(Box::new(template("t", "前"))))
-        .unwrap();
+    let save = |name: &str| {
+        let template = Box::new(template("t", name));
+        Command::Settings(SettingsCommand::SaveTemplate(template))
+    };
+    let mut shown = Shown::default();
+    core.run(save("前"), &mut shown).unwrap();
     assert_eq!(core.take_effects(), []);
     core.db.as_ref().unwrap().set_read_only_for_test(true);
-    let failure = core
-        .run(Command::SaveTemplate(Box::new(template("t", "後"))))
-        .unwrap_err();
+    let failure = core.run(save("後"), &mut shown).unwrap_err();
     assert_eq!(failure.key, "save_failed");
     assert_eq!(core.take_effects(), [Effect::Failure(failure)]);
     assert_eq!(core.take_effects(), []);
     // 書けなくても、開いている間は新しい内容を使う。
     assert_eq!(core.templates.len(), 1);
     assert_eq!(core.template("t").unwrap().name, "後");
-    let failure = core
-        .run(Command::DeleteTemplate { id: "t".to_owned() })
-        .unwrap_err();
+    let delete = SettingsCommand::DeleteTemplate { id: "t".to_owned() };
+    let failure = core.run(Command::Settings(delete), &mut shown).unwrap_err();
     assert_eq!(core.take_effects(), [Effect::Failure(failure)]);
     assert!(core.templates.is_empty());
 }
@@ -188,10 +319,11 @@ fn 予約はすぐ送れて_次の見回りを待たない() {
     let mut core = core(None);
     let message = core.scheduled.add("a", "文", 200, By::User, 100).unwrap();
     core.schedule_checked = 100;
-    core.run(Command::SendScheduled {
+    let send = InputCommand::SendScheduled {
         id: message.id.clone(),
-    })
-    .unwrap();
+    };
+    core.run(Command::Input(send), &mut Shown::default())
+        .unwrap();
     assert_eq!(core.schedule_checked, 0);
     assert_eq!(
         core.scheduled.get(&message.id).unwrap().state,
@@ -608,6 +740,7 @@ fn screen(shown: Shown) -> Screen {
     Screen {
         shown,
         focused: true,
+        bottom: ReadBottom::default(),
         open: OpenConversations::default(),
         close: None,
     }
@@ -729,7 +862,7 @@ fn 確認を求めた作業は_投稿のカードで許すと_画面なしで続
     let result = tool_result(&requests[3]);
     let ran = std::fs::read_to_string(&ran).unwrap_or_else(|error| panic!("{error}: {result}"));
     assert_eq!(ran, "publish\n");
-    let last = stored(dir.path()).posts.iter().last().unwrap().clone();
+    let last = stored(dir.path()).posts.last().unwrap().clone();
     assert_eq!(last.text, "終わりました");
     assert_eq!(last.parent, Some(root));
     let cards = core.channels[0].posts.iter();
@@ -744,10 +877,12 @@ fn 投稿を消したら_ツールに返事をして_画面の後始末を頼む
     let (id, _) = core.publish_with_images(0, me, new_post("古い報告", None), &Shown::default());
     core.take_effects();
     // 開いている訳も忘れる。
-    let translations = core.translations.get_mut();
-    translations.preload([("古い報告".to_owned(), "訳".to_owned())]);
-    translations.toggle("古い報告");
-    assert!(translations.state("古い報告").is_some());
+    {
+        let mut translations = core.translations.lock();
+        translations.preload([("古い報告".to_owned(), "訳".to_owned())]);
+        translations.toggle("古い報告");
+        assert!(translations.state("古い報告").is_some());
+    }
     let (answer, mut reply) = tokio::sync::oneshot::channel();
     let request = crate::runtime::ChangeRequest {
         channel: "general".to_owned(),
@@ -758,8 +893,11 @@ fn 投稿を消したら_ツールに返事をして_画面の後始末を頼む
     let event = crate::runtime::UiEvent::Change(request);
     core.agents[0].tx.send(event).unwrap();
     core.apply_agent_events(0, &mut Shown::default(), false);
-    assert_eq!(core.take_effects(), [Effect::PostDeleted(id)]);
-    assert!(core.translations.borrow().state("古い報告").is_none());
+    assert_eq!(
+        core.take_effects(),
+        [Effect::Channels(ChannelsEffect::PostDeleted(id))]
+    );
+    assert!(core.translations.lock().state("古い報告").is_none());
     assert!(!reply.try_recv().unwrap().is_error);
 }
 
@@ -904,10 +1042,7 @@ fn チャンネルのアーカイブでも_全員の_cli_と_monitor_を止め_�
     let saved = core.db.as_ref().unwrap().remote_sessions().unwrap();
     assert!(saved.is_empty(), "{saved:?}");
     let [first, second] = dropped;
-    assert_eq!(
-        core.take_effects(),
-        [Effect::ArchivesChanged, first, second, Effect::ChannelsGone,]
-    );
+    assert_eq!(core.take_effects(), [first, second, Effect::ChannelsGone]);
     // 戻すと、並びはそのままで、エージェントが自分で入れた予約だけが残る。
     assert!(core.channels.is_empty());
     assert!(core.restore_channel(&channel).is_ok());
@@ -1416,7 +1551,7 @@ fn 更新して閉じるときは_区切りで止めて続きを予約し_未保
     let dir = tempfile::tempdir().unwrap();
     let (mut core, key) = core_to_quit(dir.path(), true);
     core.settings.update_on_quit = true;
-    core.updater = Some(Updater::ready_for_test("9.9.9"));
+    core.updater = Some(Arc::new(Updater::ready_for_test("9.9.9")));
     let secs = crate::store::now_secs();
     let shown = Shown::default();
     assert_eq!(
@@ -1482,7 +1617,7 @@ fn 更新せずに止めて閉じたら_入れ替えず_続きの予約も残さ
     let dir = tempfile::tempdir().unwrap();
     let (mut core, key) = core_to_quit(dir.path(), true);
     core.settings.update_on_quit = true;
-    core.updater = Some(Updater::ready_for_test("9.9.9"));
+    core.updater = Some(Arc::new(Updater::ready_for_test("9.9.9")));
     assert_eq!(
         core.request_quit(1.0, &Unsaved::new()),
         QuitAnswer::WaitPause
@@ -1671,7 +1806,7 @@ fn スマホが開いた場所の前の投稿を読み足せなければ_待ち�
     }
     core.save_channel(0);
     let held = &mut core.channels[0];
-    let older = ChunkCounts::scan(0, &held.posts[..SUMMARY_CHUNK]);
+    let older = ChunkCounts::scan(0, &held.posts.items()[..SUMMARY_CHUNK]);
     held.shrink(SUMMARY_CHUNK, vec![older]);
     // データベースのファイルが無ければ、読む依頼は失敗する。
     core.window = Worker::new(None);
@@ -1682,7 +1817,7 @@ fn スマホが開いた場所の前の投稿を読み足せなければ_待ち�
     let failures = |core: &mut Core| {
         core.take_effects()
             .into_iter()
-            .filter(|effect| matches!(effect, Effect::WidenFailed { channel: id, .. } if *id == channel))
+            .filter(|effect| matches!(effect, Effect::Channels(ChannelsEffect::WidenFailed { channel: id, .. }) if *id == channel))
             .count()
     };
     core.take_effects();

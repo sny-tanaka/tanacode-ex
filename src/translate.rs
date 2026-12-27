@@ -368,7 +368,7 @@ pub(crate) type Runner = Arc<dyn Fn(&[String]) -> Outcome + Send + Sync>;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum State {
     Loading,
-    Open(String),
+    Open(Arc<str>),
     Failed(Outcome),
 }
 
@@ -445,7 +445,7 @@ pub(crate) struct Translations {
     /// 開いている・訳している途中・訳せなかったブロック（キーは原文）。
     states: Bounded<State>,
     /// 訳した文（キーは原文）。多くなったら古く訳したものから捨てます（データベースと同じ順）。
-    cache: Bounded<String>,
+    cache: Bounded<Arc<str>>,
     /// 自動で訳すか（設定の「自動で訳す」）。
     auto: bool,
     /// 自動で訳したもののうち、「原文を見る」で原文に戻しているもの（キーは原文）。
@@ -463,12 +463,12 @@ pub(crate) struct Translations {
 }
 
 /// 自動で訳すときに、本文の代わりに出すもの。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Shown<'a> {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Shown {
     /// 原文（訳していない・訳している途中・訳せなかった・「原文を見る」を押した）。
     Original,
     /// 訳。
-    Translated(&'a str),
+    Translated(Arc<str>),
 }
 
 impl Translations {
@@ -529,7 +529,7 @@ impl Translations {
     /// 前に訳して残した文を読み込みます（起動したとき。古いものから順に渡します）。
     pub(crate) fn preload(&mut self, entries: impl IntoIterator<Item = (String, String)>) {
         for (text, translated) in entries {
-            self.cache.insert(&text, translated);
+            self.cache.insert(&text, translated.into());
         }
     }
 
@@ -601,10 +601,10 @@ impl Translations {
     }
 
     /// 自動で訳すときに、本文の代わりに出すもの。
-    pub(crate) fn shown(&self, text: &str) -> Shown<'_> {
+    pub(crate) fn shown(&self, text: &str) -> Shown {
         match self.states.get(text) {
             Some(State::Open(translated)) if self.auto && !self.originals.contains(text) => {
-                Shown::Translated(translated)
+                Shown::Translated(Arc::clone(translated))
             }
             _ => Shown::Original,
         }
@@ -760,9 +760,9 @@ impl Translations {
             self.seen.remove(&text);
             let state = match outcome {
                 Outcome::Done { texts } => {
-                    let translated = apply(&plan(&text), &texts);
+                    let translated: Arc<str> = apply(&plan(&text), &texts).into();
                     self.cache.insert(&text, translated.clone());
-                    self.fresh.push((text.clone(), translated.clone()));
+                    self.fresh.push((text.clone(), translated.to_string()));
                     State::Open(translated)
                 }
                 failed => State::Failed(failed),
@@ -936,7 +936,7 @@ mod tests {
         assert_eq!(
             translations.state(text),
             Some(&State::Open(
-                "- 訳:First line of the reply\n- 訳:Second line".to_owned()
+                "- 訳:First line of the reply\n- 訳:Second line".into()
             ))
         );
         translations.toggle(text);
@@ -1087,7 +1087,10 @@ mod tests {
         let text = "A post that will be deleted later on.";
         translations.preload([(text.to_owned(), "消す投稿。".to_owned())]);
         translations.request(text);
-        assert_eq!(translations.shown(text), Shown::Translated("消す投稿。"));
+        assert_eq!(
+            translations.shown(text),
+            Shown::Translated("消す投稿。".into())
+        );
         translations.forget(text);
         assert_eq!(translations.state(text), None);
         assert!(translations.cache.get(text).is_none());
@@ -1121,12 +1124,18 @@ mod tests {
         assert_eq!(translations.shown(text), Shown::Original);
         wait(&mut translations, text);
         let expected = format!("訳:{text}");
-        assert_eq!(translations.shown(text), Shown::Translated(&expected));
+        assert_eq!(
+            translations.shown(text),
+            Shown::Translated(expected.as_str().into())
+        );
         // 「原文を見る」と「訳を見る」。
         translations.toggle_original(text);
         assert_eq!(translations.shown(text), Shown::Original);
         translations.toggle_original(text);
-        assert_eq!(translations.shown(text), Shown::Translated(&expected));
+        assert_eq!(
+            translations.shown(text),
+            Shown::Translated(expected.as_str().into())
+        );
         // 新しく訳したものは、残すために一度だけ渡す。
         assert_eq!(
             translations.take_fresh(),
@@ -1138,7 +1147,10 @@ mod tests {
         assert_eq!(translations.shown(text), Shown::Original);
         translations.set_auto(true);
         translations.request(text);
-        assert_eq!(translations.shown(text), Shown::Translated(&expected));
+        assert_eq!(
+            translations.shown(text),
+            Shown::Translated(expected.as_str().into())
+        );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         // 本文が直されたら、別の文として訳し直す。
         let edited = "This post was edited in English by someone.";
@@ -1166,7 +1178,7 @@ mod tests {
         translations.request(saved);
         assert_eq!(
             translations.shown(saved),
-            Shown::Translated("前に訳した文。")
+            Shown::Translated("前に訳した文。".into())
         );
         let text = "This one cannot be translated right now.";
         translations.request(text);

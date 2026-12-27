@@ -354,14 +354,8 @@ impl Runner {
             close: unsaved,
             ..self.screen.clone()
         };
-        let stepped = self.core.step(screen, crate::store::now_secs());
-        if stepped.quit == Some(QuitAnswer::Ready) {
-            self.core.prepare_quit(&mut self.screen.shown);
-            if let Some(save) = last_save {
-                save(&mut self.core);
-            }
-            self.core.finish_quit();
-        }
+        let secs = crate::store::now_secs();
+        let stepped = self.core.step_and_close(screen, last_save, secs);
         let waits = [self.core.take_wait(), self.core.post_archive.retry_in()];
         for wait in waits.into_iter().flatten() {
             self.wake_after(wait);

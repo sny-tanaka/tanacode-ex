@@ -304,6 +304,7 @@ PR は 7 つに分けます。スマホの処理が大きく、公開する内�
 - `Effect` も担当ごとに分かれています。種類は `src/core/commands/` の自分のファイル（`ListsEffect` など）に、反映は `src/screen_effects/` の自分のファイルに加えます。`show_effects` は変えません。
 - どの画面のまとまりにも入らない操作は、終了とアップデートが `quit.rs`、「元に戻す」が `undo.rs`、ウィンドウ全体が `window.rs` です。
 - スマホにも同じ操作があれば、コアの同じ関数を使います（`Core::set_saved_done` が例）。
+- 画面とコアの受け渡しは、`Core::request`、`close`、`look`、`take`（`src/core/local.rs`）だけにします。専用のスレッドの `CoreThread` と同じ名前と役目です。この 4 つは参照の数に入れません。
 - `self.command(…)` と `self.on_core(…)` は、結果をその場で受け取る以前の形です。新しい所では使いません。
 
 #### 手本

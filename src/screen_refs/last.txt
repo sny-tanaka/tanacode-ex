@@ -8,10 +8,9 @@ app.rs go_online 1 共有
 app.rs on_core 2 共有
 app.rs open_channel 1 共有
 app.rs position 1
-app.rs request 1 共有
+app.rs receive 3
 app.rs request_retries 1
 app.rs set_view 2 共有
-app.rs show_effects 4 共有
 app.rs shown_view_mut 1
 app.rs step 1
 app.rs update_public 1

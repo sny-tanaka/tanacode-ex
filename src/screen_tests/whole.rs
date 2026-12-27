@@ -90,3 +90,27 @@ fn メンションが届くと_ほかのアプリを使っているときだけ_
         assert_eq!(asked, !focused);
     }
 }
+
+#[test]
+fn 閉じる要求が通らなければ_下書きを保存済みとせず_通れば_同じ回に保存する() {
+    let (mut app, _, _dir) = app();
+    let data = tempfile::tempdir().unwrap();
+    app.core.db = Some(Db::open(&data.path().join("tanacode.db")).unwrap());
+    app.save_channel(0);
+    app.save_drafts();
+    app.channel_input = "書きかけ".to_owned();
+    app.core.agents[1].busy = true;
+    let saved = |app: &TanacodeApp| {
+        let drafts = app.core.db.as_ref().unwrap().load_drafts().unwrap();
+        drafts.into_iter().any(|draft| draft.text == "書きかけ")
+    };
+    assert_eq!(app.step(1.0, true, true), Some(QuitAnswer::AskBusy));
+    assert!(!saved(&app));
+    assert_ne!(app.draft_signature(), app.draft_seen.0);
+    // 前の要求で渡した保存は残らず、要求が無い回には何も答えない。
+    app.core.agents[1].busy = false;
+    assert_eq!(app.step(2.0, true, false), None);
+    assert!(!saved(&app));
+    assert_eq!(app.step(3.0, true, true), Some(QuitAnswer::Ready));
+    assert!(saved(&app) && app.public.leaving);
+}

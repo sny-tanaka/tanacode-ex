@@ -14,12 +14,12 @@ use crate::core::usage::{
 };
 use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Clock,
-    Command, Core, Effect, Failure, Followers, KeptPosts, MasterSwapBlock, NewPost, NoticeTarget,
-    OpenConversations, PostChangeError, PostImages, QuitAnswer, SYNC_TICK, ScheduleChange, Screen,
-    SecretCard, Shown, Stepped, Stored, ToolRow, ToolState, TurnKind, ViewedPlace, WantError,
-    Widening, WorkflowView, aside_title, background_news_text, body_preview, command_detail, entry,
-    first_line, head_hidden, local_parts, master_note_text, one_line, os_locales,
-    permission_title_key, persona_tools, post_clock, settings_workspace, short_tokens,
+    Command, Core, Effect, Failure, Followers, KeptPosts, LastSave, MasterSwapBlock, NewPost,
+    NoticeTarget, OpenConversations, PostChangeError, PostImages, QuitAnswer, SYNC_TICK,
+    ScheduleChange, Screen, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind, ViewedPlace,
+    WantError, Widening, WorkflowView, aside_title, background_news_text, body_preview,
+    command_detail, entry, first_line, head_hidden, local_parts, master_note_text, one_line,
+    os_locales, permission_title_key, persona_tools, post_clock, settings_workspace, short_tokens,
     work_end_words,
 };
 use crate::core::{
@@ -2321,9 +2321,8 @@ impl TanacodeApp {
     ///
     /// 今は同じスレッドですぐに行いますが、コアが別のスレッドになっても同じ書き方で動くよう、結果をその場で読みません。
     fn request(&mut self, command: Command) {
-        let mut shown = self.shown_now();
-        // 失敗は `Effect` で届く。
-        let _ = self.core.run(command, &mut shown);
+        let shown = self.shown_now();
+        self.core.request(command, shown);
         self.ctx.request_repaint();
     }
 
@@ -2588,9 +2587,17 @@ impl TanacodeApp {
 
     /// コアの処理が画面に頼んだことを、頼まれた順に行います。
     fn show_effects(&mut self) {
-        // `Effect` で移る先を公開した状態から探せるよう、必ず先に公開する。
-        self.update_public();
-        for effect in self.core.take_effects() {
+        self.receive();
+    }
+
+    /// コアから届いた物を反映します。作業フォルダのファイルが変わったかと、閉じる要求への答えを返します。
+    fn receive(&mut self) -> (bool, Option<QuitAnswer>) {
+        let update = self.core.take(&self.public);
+        // `Effect` で移る先を公開した状態から探せるよう、必ず先に差し替える。
+        if let Some(public) = update.public {
+            self.public = public;
+        }
+        for effect in update.effects {
             match effect {
                 Effect::Lists(effect) => self.show_lists_effect(effect),
                 Effect::Channels(effect) => self.show_channels_effect(effect),
@@ -2694,6 +2701,7 @@ impl TanacodeApp {
                 } => self.show_os_notice(subtitle, body, target),
             }
         }
+        (update.files_changed, update.quit)
     }
 
     /// 削除したチャンネルと、その中のスレッドの下書き（文・画像・チップ）を消します。
@@ -4054,14 +4062,6 @@ impl TanacodeApp {
         }
     }
 
-    /// 欄に出している書きかけと、見ていた場所を保存します。
-    fn save_screen(&mut self) {
-        self.save_drafts();
-        if let (Some(dir), Some(place)) = (&self.public.data_dir, self.last_place()) {
-            place.save(dir);
-        }
-    }
-
     /// 今見ている場所（次に起動したときに開く）。チャンネルをまだ作っていなければ `None`。
     fn last_place(&self) -> Option<LastPlace> {
         Some(match self.view() {
@@ -4179,6 +4179,38 @@ impl TanacodeApp {
     ///
     /// 入力欄に戻した画像の、保存先の写し（`returned_images`）は、文と添付をすべて書けたときに消します。
     fn save_drafts(&mut self) {
+        let (drafts, written, failed) = self.stored_drafts();
+        self.draft_seen = (self.draft_signature(), None);
+        // 書けない間は保存のたびに知らせず、書けるようになるまで 1 回だけ知らせる。
+        let told = std::mem::replace(&mut self.draft_images_failed, failed.is_some());
+        if let Some(error) = failed.filter(|_| !told) {
+            self.notify_failure("draft_images_failed", error);
+        }
+        let returned = std::mem::take(&mut self.returned_images);
+        self.request(Command::Input(InputCommand::SaveDrafts {
+            drafts,
+            returned,
+            written,
+        }));
+    }
+
+    /// 終了してよいときに、コアが自分の保存に続けて行う保存（下書きと見ていた場所）。閉じないこともあるので、下書きを
+    /// 保存済みとは記録しません。
+    fn last_save(&self) -> LastSave {
+        let (drafts, written, _) = self.stored_drafts();
+        let returned = self.returned_images.clone();
+        let place = self.last_place();
+        Box::new(move |core| {
+            // 失敗は `Effect` で知らせる。
+            let _ = core.save_drafts(&drafts, returned, written);
+            if let (Some(dir), Some(place)) = (&core.data_dir, place) {
+                place.save(dir);
+            }
+        })
+    }
+
+    /// 保存する下書き、画像をすべてファイルに書けたか、書けなかった理由。
+    fn stored_drafts(&self) -> (Vec<crate::db::StoredDraft>, bool, Option<std::io::Error>) {
         let mut texts: HashMap<ComposerKey, String> = self
             .drafts
             .texts(&self.channel_input, &self.thread_input)
@@ -4242,19 +4274,7 @@ impl TanacodeApp {
                 inserted: whole.inserted,
             });
         }
-        self.draft_seen = (self.draft_signature(), None);
-        // 書けない間は保存のたびに知らせず、書けるようになるまで 1 回だけ知らせる。
-        written &= failed.is_none();
-        let told = std::mem::replace(&mut self.draft_images_failed, failed.is_some());
-        if let Some(error) = failed.filter(|_| !told) {
-            self.notify_failure("draft_images_failed", error);
-        }
-        let returned = std::mem::take(&mut self.returned_images);
-        self.request(Command::Input(InputCommand::SaveDrafts {
-            drafts: stored,
-            returned,
-            written,
-        }));
+        (stored, written && failed.is_none(), failed)
     }
 
     /// 下書きの場所が属するチャンネルの ID（覚えていなければ、チャンネル直下ならその ID、スレッドなら根を手元に持つ
@@ -5874,19 +5894,26 @@ impl TanacodeApp {
     }
 
     /// 描かずに進める処理を 1 回進めます。画面側の物を先に受け取り、残りはコアが順に進めます（`Core::step`）。`now` は画面の
-    /// 時刻（秒）、`close` は閉じる要求が届いているか。
-    fn step(&mut self, now: f64, focused: bool, close: bool) -> Stepped {
+    /// 時刻（秒）、`close` は閉じる要求が届いているか。閉じる要求への答えを返します。
+    fn step(&mut self, now: f64, focused: bool, close: bool) -> Option<QuitAnswer> {
         self.finish_screen_jobs(now);
-        let screen = Screen {
+        if close {
+            let save = self.last_save();
+            self.core.close(self.editor.unsaved(), save);
+        }
+        self.core.look(Screen {
             shown: self.shown_at(now),
             focused,
             bottom: self.read_bottom.clone(),
             open: self.open_conversations(),
-            close: close.then(|| self.editor.unsaved()),
-        };
-        let stepped = self.on_core(|core| core.step(screen, store::now_secs()));
-        self.follow_core(stepped.files_changed);
-        stepped
+            close: None,
+        });
+        let (files_changed, quit) = self.receive();
+        if let Some(wait) = self.core.take_wait() {
+            self.ctx.request_repaint_after(wait);
+        }
+        self.follow_core(files_changed);
+        quit
     }
 
     /// `step` のうち、届いた物とスマホからの操作を反映し、スマホへ公開する所までを進めます。
@@ -12271,15 +12298,30 @@ impl TanacodeApp {
     #[cfg(test)]
     fn on_close_requested(&mut self, ctx: &egui::Context, now: f64) {
         let unsaved = self.editor.unsaved();
-        let answer = self.on_core(|core| core.request_quit(now, &unsaved));
+        let save = self.last_save();
+        let mut shown = self.shown_now();
+        let answer = self.on_core(|core| {
+            let answer = core.request_quit(now, &unsaved);
+            if answer == QuitAnswer::Ready {
+                core.close_down(&mut shown, Some(save));
+            }
+            answer
+        });
         self.answer_close(ctx, answer);
     }
 
-    /// ウィンドウを閉じる要求（⌘Q・閉じるボタン・メニュー）への、コアの答えを画面に反映します。閉じてよければ、閉じる直前の
-    /// 片付け（`prepare_quit`）をします。
+    /// ウィンドウを閉じる要求（⌘Q・閉じるボタン・メニュー）への、コアの答えを画面に反映します。閉じてよいと答えたときは、コアが
+    /// 保存まで済ませています。
     fn answer_close(&mut self, ctx: &egui::Context, answer: QuitAnswer) {
         match answer {
-            QuitAnswer::Ready => self.prepare_quit(),
+            QuitAnswer::Ready => {
+                // 消えるのを待っていた「元に戻す」は、もう受けない。
+                self.toasts.drain_pending();
+                // 閉じる要求を送った後に、選んだファイルなどが欄に加わっていれば、その分も保存する。
+                if self.draft_signature() != self.draft_seen.0 {
+                    self.save_drafts();
+                }
+            }
             QuitAnswer::Leaving => {}
             answer => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -12289,15 +12331,14 @@ impl TanacodeApp {
         }
     }
 
-    /// アプリを閉じる直前の片付け（閉じる要求が通ったとき）。下書きは画面が持つので、コアの保存と停止の間で保存します。
+    /// 閉じる要求が通ったときの処理だけを行います。
+    #[cfg(test)]
     fn prepare_quit(&mut self) {
-        // 消えるのを待っていた「元に戻す」は、もう受けない。
-        self.toasts.drain_pending();
-        self.request(Command::Quit(QuitCommand::Prepare));
-        // コアが取り消した文は `Effect` で届くので、下書きを保存する前に入力欄へ戻す。
-        self.show_effects();
-        self.save_screen();
-        self.request(Command::Quit(QuitCommand::Finish));
+        let save = self.last_save();
+        let mut shown = self.shown_now();
+        self.on_core(|core| core.close_down(&mut shown, Some(save)));
+        let ctx = self.ctx.clone();
+        self.answer_close(&ctx, QuitAnswer::Ready);
     }
 
     /// 作業中のエージェントがいるまま閉じようとしたときの確認。閉じると止まり、次に開いたときに「途中で止まった」と出る。
@@ -19408,7 +19449,7 @@ impl TanacodeApp {
         }
         let _span = public.dialogs.remote_link.stall.advance(hidden);
         let now = self.clock.advance(frame);
-        let stepped = self.step(now, focused, close_requested);
+        let quit = self.step(now, focused, close_requested);
         self.settle_attachments();
         self.refresh_usage_files(now);
         // エディタの mermaid の図のページを、エディタやプレビューを出していない間も進める（描き終えたページを閉じ、
@@ -19439,7 +19480,7 @@ impl TanacodeApp {
             crate::single_instance::bring_to_front(ctx);
         }
         // 閉じる前に、動いている会話も含めて残す。
-        if let Some(answer) = stepped.quit {
+        if let Some(answer) = quit {
             self.answer_close(ctx, answer);
             // 閉じてよいかを確認するダイアログは、隠れたままでは見えない。
             if hidden && (self.quit_dialog || self.quit_busy_dialog) {
@@ -19452,7 +19493,7 @@ impl TanacodeApp {
         }
         self.follow_workspace();
         // スマホの接続中とエージェントの作業中（スマホや claude.ai からのターンを含む）は、App Nap で遅らせない。
-        self.awake.set(stepped.awake);
+        self.awake.set(public.awake);
         // 届いた物は届けた側が画面を起こし（`crate::wake`）、時刻で変わる物と動きのある部品は自分で次の時刻を頼む。
         // ここで頼むのは、ずれの備えの見直しだけ（`SYNC_TICK`。何もしていなければ 5 分に 1 回）。
         // 動きの間隔は `fx.rs` の決め: ウィンドウに焦点があれば、流れるグラデーションは `FLOW_FRAME`（毎秒 20 回）、
@@ -23357,7 +23398,8 @@ impl TanacodeApp {
     fn save_all(&mut self) {
         let mut shown = self.shown_now();
         self.on_core(|core| core.save_work(&mut shown));
-        self.save_screen();
+        let save = self.last_save();
+        self.on_core(|core| save(core));
     }
 
     fn close_after_cleanup(&mut self, now: f64) {

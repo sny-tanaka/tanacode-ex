@@ -2,11 +2,11 @@
 //!
 //! 閉じる要求が届くと、画面がエディタの未保存の内容を添えて [`Core::request_quit`] に聞きます。閉じてよければ、次の順に進めます。
 //! 1. `Core::prepare_quit`: 取り消し待ちの確定、続きの予約、エージェントとチャンネルの保存
-//! 2. 画面が、下書きと見ていた場所を保存する
+//! 2. 画面から頼まれた保存（[`LastSave`]）: 下書きと見ていた場所
 //! 3. `Core::finish_quit`: 言語サーバーの停止、入れ替えか起動し直しの準備
 //! 4. ウィンドウが閉じた後に `Core::shutdown`: CLI とバックグラウンドのコマンドの停止
 
-use super::{Core, Effect, Shown};
+use super::{Core, Effect, Shown, thread::LastSave};
 use crate::{mcp, permission::PermissionDetail, store, tools, update_wait::AfterWait};
 use std::{collections::BTreeMap, path::PathBuf, sync::mpsc, time::Duration};
 
@@ -117,6 +117,15 @@ impl Core {
         if !self.quit.leaving && !std::mem::replace(&mut self.quit.asked, true) {
             self.effects.push(Effect::CloseWindow);
         }
+    }
+
+    /// 終了してよいと決めた後の処理。コアの保存、画面から頼まれた保存、入れ替えの準備の順に行います。
+    pub(crate) fn close_down(&mut self, shown: &mut Shown, last_save: Option<LastSave>) {
+        self.prepare_quit(shown);
+        if let Some(save) = last_save {
+            save(self);
+        }
+        self.finish_quit();
     }
 
     /// アプリを閉じる直前の片付け（閉じる要求が通ったとき）。区切りを待つ間に閉じたなら、もう止まったエージェントも

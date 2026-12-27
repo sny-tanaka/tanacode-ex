@@ -53,6 +53,8 @@ public_part! {
         data_dir: Option<PathBuf> = copied(data_dir),
         /// 更新か起動し直しのために、作業中のエージェントの区切りを待っている様子。
         update_wait: Option<crate::update_wait::UpdateWait> = copied(update_wait),
+        /// App Nap で遅らせないか。
+        awake: bool = copied(awake),
         /// 終了してよいと決めたか。
         leaving: bool = with {
             make: |core: &Core| core.quit.leaving,

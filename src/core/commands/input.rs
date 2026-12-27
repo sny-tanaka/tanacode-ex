@@ -352,7 +352,7 @@ impl Core {
 
     /// 下書きを保存し、どの下書きも指さなくなった画像を消します。戻した画像の写しは、画像も下書きに書けたときだけ消し、
     /// 書けなければ、書けるまで覚えておきます。
-    fn save_drafts(
+    pub(crate) fn save_drafts(
         &mut self,
         drafts: &[crate::db::StoredDraft],
         returned: Vec<String>,

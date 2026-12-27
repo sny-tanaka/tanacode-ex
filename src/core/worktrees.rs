@@ -66,6 +66,22 @@ pub(crate) struct AutoCleanup {
     channel: Option<String>,
 }
 
+/// 自動では消さずに残した理由。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeptReason {
+    /// ほかのエージェントかチャンネルが使っている。
+    InUse,
+    /// 閉じたチャンネルのターミナルのタブが使っている（画面に出ないので、閉じるのを待てない）。
+    Terminal,
+}
+
+/// 自動では消さずに残し、まだ知らせていない worktree。
+pub(crate) struct KeptWorktree {
+    name: String,
+    channel: Option<String>,
+    reason: KeptReason,
+}
+
 /// worktree の片付けの結果。
 pub(crate) enum CleanupOutcome {
     /// 片付けを流した（片付けた・断った）。
@@ -395,7 +411,8 @@ impl Core {
     }
 
     /// 時刻が来た予定の worktree を消し始めます。戻したエージェントの予定は取り消します。そのエージェントの裏の
-    /// コマンドが動いている間と、node_modules を準備している間は待ちます。
+    /// コマンドが動いている間と、node_modules を準備している間、ターミナルのタブが使っている間は待ちます。
+    /// 同じリポジトリの git を同時に動かすと失敗することがあるので、1 つずつ順に消します。
     pub(crate) fn auto_cleanup_tick(&mut self, now: f64) {
         let mut due = Vec::new();
         let mut wait: Option<f64> = None;
@@ -422,6 +439,24 @@ impl Core {
                 self.wake_after(AUTO_CLEANUP_RETRY);
                 continue;
             }
+            if let Some(path) = self.archived_worktree(&key) {
+                let owners = self.terminals.owners_using(&path);
+                // 閉じたチャンネルのタブはユーザーが閉じられないので、待たずに残す。
+                if owners.iter().any(|id| self.channel_index(id).is_none()) {
+                    if let Some(planned) = self.auto_cleanups.remove(&key) {
+                        self.keep_worktree(&key, planned.channel, KeptReason::Terminal);
+                    }
+                    continue;
+                }
+                if !owners.is_empty() {
+                    self.wake_after(AUTO_CLEANUP_RETRY);
+                    continue;
+                }
+            }
+            if !self.cleaning_worktrees.is_empty() {
+                self.wake_after(AUTO_CLEANUP_RETRY);
+                continue;
+            }
             let check = self
                 .db
                 .as_ref()
@@ -444,6 +479,63 @@ impl Core {
                 self.auto_cleanups.remove(&key);
             }
         }
+        self.report_kept_worktrees();
+    }
+
+    /// エージェント（キー）の名前。読み込んでいなければ保存したものから読む。
+    pub(crate) fn agent_name(&self, key: &str) -> String {
+        match self.agent_index(key) {
+            Some(index) => self.agents[index].name.clone(),
+            None => self
+                .db
+                .as_ref()
+                .and_then(|db| db.agent(key).ok().flatten())
+                .map(|stored| stored.name)
+                .unwrap_or_default(),
+        }
+    }
+
+    fn keep_worktree(&mut self, key: &str, channel: Option<String>, reason: KeptReason) {
+        let name = self.agent_name(key);
+        self.auto_kept.push(KeptWorktree {
+            name,
+            channel,
+            reason,
+        });
+    }
+
+    /// 残した worktree を理由ごとにまとめて知らせます。チャンネルごとアーカイブした分は、そのチャンネルの予定が
+    /// すべて終わってから知らせます。
+    fn report_kept_worktrees(&mut self) {
+        if self.auto_kept.is_empty() {
+            return;
+        }
+        let (waiting, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut self.auto_kept)
+            .into_iter()
+            .partition(|kept| {
+                kept.channel.is_some()
+                    && self
+                        .auto_cleanups
+                        .values()
+                        .any(|planned| planned.channel == kept.channel)
+            });
+        self.auto_kept = waiting;
+        for (reason, text) in [
+            (KeptReason::InUse, "worktree_kept_in_use"),
+            (KeptReason::Terminal, "worktree_kept_terminal"),
+        ] {
+            let mut names: Vec<String> = ready
+                .iter()
+                .filter(|kept| kept.reason == reason)
+                .map(|kept| format!("@{}", kept.name))
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            names.sort();
+            let names = names.join(&self.l.t("list_separator"));
+            self.inform(self.l.t(text).replace("{names}", &names));
+        }
     }
 
     /// 裏で片付けた worktree の結果を受け取ります。片付けたら、エージェントの作業フォルダとブランチを外し
@@ -452,6 +544,7 @@ impl Core {
         while let Ok((key, result)) = self.worktree_cleanups.1.try_recv() {
             self.worktree_cleanup_done(&key, result);
         }
+        self.report_kept_worktrees();
     }
 
     /// 裏で worktree を片付けているか、古いアーカイブのチャンネルを消している最中か（閉じるときに待つ）。
@@ -464,10 +557,14 @@ impl Core {
         self.cleaning_worktrees.remove(key);
         self.cleanup_failures.remove(key);
         // 消せなくても、自動ではやり直さない（アーカイブの一覧からは削除できる）。
-        self.auto_cleanups.remove(key);
+        let planned = self.auto_cleanups.remove(key);
         let result = match outcome {
             CleanupOutcome::Ran(result) => result,
             CleanupOutcome::InUse => {
+                // 自動の削除なら、残した理由を知らせる（古いアーカイブを消す前の片付けは、消した数と残した数を知らせる）。
+                if let Some(planned) = planned {
+                    self.keep_worktree(key, planned.channel, KeptReason::InUse);
+                }
                 // 片付けずに残した。消す待ちは「片付いた」として決め直す（決め直しでは、使われている worktree は
                 // 片付けるものに入らないので、そのまま消せる）。
                 self.prune_worktree_done(key, true);
@@ -542,15 +639,7 @@ impl Core {
     /// worktree を片付けている間は戻せないことの知らせ（だれか・終わってから戻せばよいことを添える。失う物は無い）。
     /// チャンネルを戻すときも、片付けている最中のメンバーごとにこの知らせを出し、そのメンバーはアーカイブのまま残す。
     pub(crate) fn cleaning_restore_text(&self, key: &str) -> String {
-        let name = match self.agent_index(key) {
-            Some(index) => self.agents[index].name.clone(),
-            None => self
-                .db
-                .as_ref()
-                .and_then(|db| db.agent(key).ok().flatten())
-                .map(|stored| stored.name)
-                .unwrap_or_default(),
-        };
+        let name = self.agent_name(key);
         self.l
             .t("worktree_cleaning_restore")
             .replace("{name}", &name)

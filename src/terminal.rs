@@ -174,6 +174,44 @@ pub(crate) struct TabParts {
     pub bell: bool,
 }
 
+/// プロセスが今いるフォルダ。読めなければ `None`。
+#[cfg(target_os = "macos")]
+fn current_dir(pid: u32) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let pid = i32::try_from(pid).ok()?;
+    // SAFETY: proc_vnodepathinfo は数と字の配列だけの構造体なので、0 で埋めた値は正しい。
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = i32::try_from(std::mem::size_of::<libc::proc_vnodepathinfo>()).ok()?;
+    // SAFETY: 渡す領域は info そのもので、大きさも info の大きさ。カーネルはそこに書くだけ。
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&mut info as *mut libc::proc_vnodepathinfo).cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    let path: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .iter()
+        .flatten()
+        .map(|&byte| byte as u8)
+        .take_while(|&byte| byte != 0)
+        .collect();
+    (!path.is_empty()).then(|| std::ffi::OsStr::from_bytes(&path).into())
+}
+
+/// macOS の外ではシェルのいる場所を読まない（開いた場所だけで判断する）。
+#[cfg(not(target_os = "macos"))]
+fn current_dir(_pid: u32) -> Option<std::path::PathBuf> {
+    None
+}
+
 /// アプリのターミナルの一覧。画面と Runtime の両方から使います。
 #[derive(Clone, Default)]
 pub(crate) struct Terminals {
@@ -509,6 +547,32 @@ impl Terminals {
             drop(inner);
             self.changed();
         }
+    }
+
+    /// シェルが動いていて、`folder` かその中を使っているターミナルの、持ち主のチャンネル。開いた場所と、シェルが今
+    /// いる場所のどちらかが中なら、使っているものとします。
+    pub(crate) fn owners_using(&self, folder: &Path) -> Vec<String> {
+        let Ok(folder) = folder.canonicalize() else {
+            return Vec::new();
+        };
+        let inside = |path: &Path| {
+            path.canonicalize()
+                .is_ok_and(|path| path.starts_with(&folder))
+        };
+        self.lock()
+            .list
+            .iter()
+            .filter(|terminal| terminal.running())
+            .filter(|terminal| {
+                inside(Path::new(&terminal.cwd))
+                    || terminal
+                        .child
+                        .process_id()
+                        .and_then(current_dir)
+                        .is_some_and(|path| inside(&path))
+            })
+            .map(|terminal| terminal.agent.clone())
+            .collect()
     }
 
     /// エージェントのターミナルの ID とタブの名前。

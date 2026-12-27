@@ -163,7 +163,7 @@ pub(crate) use viewing::{
 #[cfg(test)]
 pub(crate) use window::KeptPosts;
 pub(crate) use window::{ShownRange, ShownRanges, head_hidden};
-use worktrees::AutoCleanup;
+use worktrees::{AutoCleanup, KeptWorktree};
 #[cfg(test)]
 pub(crate) use worktrees::{CleanupOutcome, InUseCheck, PrepareEvent};
 pub(crate) use worktrees::{Preparing, WorktreeCleanup, WorktreePrepare};
@@ -506,6 +506,8 @@ pub(crate) struct Core {
     pub cleanup_failures: HashMap<String, String>,
     /// worktree を自動で消す予定（エージェントのキーごと）。
     auto_cleanups: HashMap<String, AutoCleanup>,
+    /// 自動では消さずに残し、まだ知らせていない worktree。
+    auto_kept: Vec<KeptWorktree>,
     /// 「再起動して更新」を押したとき作業中のエージェントがいたので、区切りで止まるのを待っている。
     pub update_wait: Option<crate::update_wait::UpdateWait>,
     /// 区切りで止まり、アップデートのあとに続けるエージェント（閉じる直前に予約を入れる）。
@@ -725,6 +727,7 @@ impl Core {
             worktree_cleanups: mpsc::channel(),
             cleanup_failures: HashMap::new(),
             auto_cleanups: HashMap::new(),
+            auto_kept: Vec::new(),
             update_wait: None,
             update_resumes: Vec::new(),
             reaping: crate::leftover::reaping,

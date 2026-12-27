@@ -646,6 +646,7 @@ fn 終了を決めた後に届いたスマホの操作は_行わずに残す() {
     let before = sample.app.core.channels[0].posts.len();
     let link = sample.app.core.remote_app.link();
     sample.app.core.quit.leaving = true;
+    sample.app.update_public();
     link.commands.send(Command::Send(request)).unwrap();
     let ctx = sample.app.ctx.clone();
     sample.app.advance(&ctx);
@@ -656,6 +657,7 @@ fn 終了を決めた後に届いたスマホの操作は_行わずに残す() {
     ));
     // 終了をやめたら、1 度だけ行う。
     sample.app.core.quit.leaving = false;
+    sample.app.update_public();
     sample.app.advance(&ctx);
     sample.app.advance(&ctx);
     assert_eq!(sample.app.core.channels[0].posts.len(), before + 1);

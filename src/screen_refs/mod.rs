@@ -62,7 +62,8 @@ fn product(code: &str) -> String {
             continue;
         }
         for line in lines.by_ref() {
-            let closes = line.trim_start().starts_with(['}', ')']);
+            // 引数を折り返した関数の `) -> Self {` は、項目の終わりではない。
+            let closes = line.trim_start().starts_with(['}', ')']) && !line.ends_with('{');
             if closes && line.len() - line.trim_start().len() == indent {
                 break;
             }
@@ -173,6 +174,13 @@ fn テストだけの項目とコメントは数えず_改行をまたぐ書き�
     #[cfg(test)]
     fn helper(&self) {
         self.core.check();
+    }
+
+    #[cfg(test)]
+    fn long_helper(
+        &self,
+    ) -> bool {
+        self.core.check()
     }
 
     fn two(&self) {

@@ -22,6 +22,7 @@ mod events;
 mod exports;
 pub(crate) mod flow;
 mod imports;
+mod loaded;
 mod mcp_wakes;
 mod members;
 mod notices;
@@ -77,9 +78,9 @@ pub(crate) use channels::{ChannelDraft, check_channel_draft, next_channel_name};
 pub(crate) use clock::{Clock, SYNC_TICK};
 pub(crate) use commands::{
     CLICK_SHIELD_SECS, ChannelsCommand, ChannelsEffect, Command, ConnectionDraft, InputCommand,
-    InputEffect, InputPlace, ListsCommand, ListsEffect, NewMember, Returned, ReturnedFiles,
-    ReturnedInput, SaveRefusal, Secret, SettingChange, SettingsCommand, SettingsEffect,
-    TalkCommand, TalkEffect,
+    InputEffect, InputPlace, ListsCommand, ListsEffect, NewMember, QuitCommand, Returned,
+    ReturnedFiles, ReturnedInput, SaveRefusal, Secret, SettingChange, SettingsCommand,
+    SettingsEffect, TalkCommand, TalkEffect, UndoAction, UndoCommand, WindowCommand,
 };
 #[cfg(test)]
 pub(crate) use config::RestartReply;
@@ -143,6 +144,7 @@ pub(crate) use settings::StampDraft;
 pub(crate) use start::MAX_TITLE_CHARS;
 #[cfg(test)]
 pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};
+pub(crate) use step::Stepped;
 #[cfg(test)]
 pub(crate) use texts::utc_parts;
 pub(crate) use texts::{
@@ -446,8 +448,6 @@ pub(crate) struct Core {
     pub archive_deletes: (Sender<ArchiveDeleted>, Receiver<ArchiveDeleted>),
     /// 画面がウィンドウと投稿の一覧について伝えた、見ている状態。
     pub viewing: Viewing,
-    /// 画面が動いていない間も進む時計。
-    pub clock: Clock,
     pub l: L10n,
     pub agents: Tracked<Agent>,
     pub next_agent_id: u64,
@@ -689,7 +689,6 @@ impl Core {
             deleting: HashSet::new(),
             archive_deletes: mpsc::channel(),
             viewing: Viewing::default(),
-            clock: Clock::default(),
             l,
             next_agent_id: agents.len() as u64 + 1,
             agents: agents.into(),
@@ -780,6 +779,12 @@ impl Core {
     /// たまっている依頼を、頼んだ順に取り出します。
     pub(crate) fn take_effects(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.effects)
+    }
+
+    /// テストで、コアの処理が画面に頼んだことにします。
+    #[cfg(test)]
+    pub(crate) fn ask_screen(&mut self, effect: Effect) {
+        self.effects.push(effect);
     }
 
     /// 行えない理由を、画面に頼んで知らせます。

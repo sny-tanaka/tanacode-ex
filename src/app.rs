@@ -58346,6 +58346,7 @@ mod tests {
         first.selected = Some("abc".to_owned());
         app.core
             .begin_import(&mut first, Some(&mut Shown::default()));
+        app.update_public();
         app.open_import();
         let second = app.core.imports.mac.as_ref().unwrap().generation;
         assert_ne!(second, first.generation);

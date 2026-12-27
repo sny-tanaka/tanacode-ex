@@ -283,6 +283,7 @@ fn アイコンとスタンプの画像は_開いているダイアログにだ�
         app.core.avatar_of(&Member::User).0,
         Avatar::Image(_)
     ));
+    app.update_public();
     app.open_profile(Member::User);
     app.pick_field(Form::ProfileDialog);
     app.profile = None;

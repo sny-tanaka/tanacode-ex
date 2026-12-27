@@ -47,10 +47,6 @@ mod steering;
 mod step;
 pub(crate) mod tasks;
 mod texts;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "段階 6 の切り替えで、画面が使う")
-)]
 pub(crate) mod thread;
 mod timers;
 mod translations;
@@ -154,7 +150,7 @@ pub(crate) use texts::{
     localized_text, permission_plain, permission_summary, permission_title_key, place, post_clock,
     quotable, sent_files_notice, work_end_words,
 };
-pub(crate) use thread::LastSave;
+pub(crate) use thread::{CLOSE_WAIT, LastSave, NotSaved, STOP_WAIT, SaveOrder, Stopped};
 pub(crate) use timers::background_news_text;
 #[cfg(test)]
 pub(crate) use timers::{
@@ -464,6 +460,8 @@ pub(crate) struct Core {
     pub mcp_connected: Vec<String>,
     /// 最後に保存した下書きが指している画像のファイルの名前（次に保存するとき、指さなくなった物だけを消す）。
     pub draft_images: HashSet<String>,
+    /// 下書きを保存する順番。コアを待てないときは、画面が自分で保存する。
+    pub draft_order: SaveOrder,
     /// 入力欄に戻した画像の、保存先に残っている写しの名前。画像も下書きに書けたら消す。
     pub returned_images: Vec<String>,
     /// 以前のバージョンのプランモードの、答えを待っていた計画のカードを閉じたエージェント（保存用 ID）。次の依頼に 1 回だけ、
@@ -692,6 +690,7 @@ impl Core {
             resume_inbox: true,
             mcp_connected: Vec::new(),
             draft_images: HashSet::new(),
+            draft_order: SaveOrder::default(),
             returned_images: Vec::new(),
             plan_mode_notes: HashSet::new(),
             notices: Vec::new(),

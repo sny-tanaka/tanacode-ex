@@ -52,9 +52,26 @@ pub(crate) enum Command {
     Window(WindowCommand),
 }
 
+impl Command {
+    /// 終了してよいと決めた後にも行うか。
+    fn runs_while_leaving(&self) -> bool {
+        matches!(
+            self,
+            Self::Quit(_)
+                | Self::Input(InputCommand::SaveDrafts { .. })
+                | Self::Settings(SettingsCommand::RenameUser { .. })
+        )
+    }
+}
+
 impl Core {
     /// 操作を行います。`shown` は、頼んだときの画面の様子。失敗は [`super::Effect`] でも知らせます。
+    ///
+    /// 終了してよいと決めた後は、保存と停止のほかは行いません（もう保存を済ませているので、始めた作業が残らない）。
     pub(crate) fn run(&mut self, command: Command, shown: &mut Shown) -> Result<(), Failure> {
+        if self.quit.leaving && !command.runs_while_leaving() {
+            return Ok(());
+        }
         match command {
             Command::Lists(command) => self.run_lists(command, shown),
             Command::Channels(command) => self.run_channels(command, shown),

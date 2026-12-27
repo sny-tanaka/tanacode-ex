@@ -13,14 +13,11 @@ use std::sync::{
     mpsc,
 };
 
-type Wake = Arc<dyn Fn() + Send + Sync>;
+/// 引数は、待つ時間（`None` ならすぐ）。
+type Wake = Arc<dyn Fn(Option<std::time::Duration>) + Send + Sync>;
 
 /// 起こす相手。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "Screen と Core は、段階 6 の切り替えで使う")
-)]
 pub(crate) enum Sleeper {
     /// コアも同じスレッドで進める画面。
     Both,
@@ -144,11 +141,18 @@ impl std::fmt::Debug for Installed {
 
 /// 画面の起こし方を足します（画面が起動したときに呼び、返った札を画面が持つ）。
 pub(crate) fn install(wake: impl Fn() + Send + Sync + 'static) -> Installed {
-    install_for(Sleeper::Both, wake)
+    install_for(Sleeper::Both, move |wait| {
+        if wait.is_none() {
+            wake();
+        }
+    })
 }
 
-/// `sleeper` の起こし方を足します。
-pub(crate) fn install_for(sleeper: Sleeper, wake: impl Fn() + Send + Sync + 'static) -> Installed {
+/// `sleeper` の起こし方を足します。`wake` は、時間を渡されたらその後に起こします。
+pub(crate) fn install_for(
+    sleeper: Sleeper,
+    wake: impl Fn(Option<std::time::Duration>) + Send + Sync + 'static,
+) -> Installed {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     wakes().push(Entry {
         id,
@@ -163,15 +167,20 @@ pub(crate) fn install_for(sleeper: Sleeper, wake: impl Fn() + Send + Sync + 'sta
 ///
 /// コアが別のスレッドで動いていれば、コアも起こします。
 pub(crate) fn wake() {
-    wake_those(|_| true);
+    wake_those(None, |_| true);
 }
 
 /// コアだけを起こします。コアが受け取るまで画面に出ない物を届けたときに使います（画面は、コアが公開してから起こす）。
 pub(crate) fn wake_core() {
-    wake_those(|sleeper| sleeper != Sleeper::Screen);
+    wake_core_after(None);
 }
 
-fn wake_those(chosen: impl Fn(Sleeper) -> bool) {
+/// `wait` の後に（`None` ならすぐ）、コアを起こします。
+pub(crate) fn wake_core_after(wait: Option<std::time::Duration>) {
+    wake_those(wait, |sleeper| sleeper != Sleeper::Screen);
+}
+
+fn wake_those(wait: Option<std::time::Duration>, chosen: impl Fn(Sleeper) -> bool) {
     // 起こす間はロックを持たない（起こし方の中で、また `wake` を呼んでも止まらないように）。
     let wakes: Vec<Wake> = wakes()
         .iter()
@@ -181,7 +190,7 @@ fn wake_those(chosen: impl Fn(Sleeper) -> bool) {
     #[cfg(debug_assertions)]
     IN_WAKE.with(|depth| depth.set(depth.get() + 1));
     for wake in wakes {
-        wake();
+        wake(wait);
     }
     #[cfg(debug_assertions)]
     IN_WAKE.with(|depth| depth.set(depth.get() - 1));
@@ -262,7 +271,7 @@ impl<T> WakeSender<T> {
     pub(crate) fn send(&self, value: T) -> Result<(), mpsc::SendError<T>> {
         self.tx.send(value)?;
         match &self.wake {
-            Some(own) => own(),
+            Some(own) => own(None),
             None if self.core_only => wake_core(),
             None => wake(),
         }
@@ -274,7 +283,7 @@ impl<T> WakeSender<T> {
     pub(crate) fn with_wake(tx: mpsc::Sender<T>, wake: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
             tx,
-            wake: Some(Arc::new(wake)),
+            wake: Some(Arc::new(move |_| wake())),
             core_only: false,
         }
     }
@@ -445,7 +454,7 @@ mod tests {
         }
         let all = [Sleeper::Both, Sleeper::Screen, Sleeper::Core];
         let _installed = all.map(|sleeper| {
-            install_for(sleeper, move || {
+            install_for(sleeper, move |_| {
                 CALLED.with(|called| called.borrow_mut().push(sleeper));
             })
         });

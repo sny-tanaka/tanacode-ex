@@ -46,6 +46,7 @@ use crate::review::ReviewComment;
 use crate::saves::{SaveForm, Saves};
 use crate::scheduled::By;
 use crate::virtual_rows::{self, VirtualRows};
+use crate::wake::{Sleeper, install_for};
 use crate::{
     ProviderKind,
     avatar::{self, Avatar},
@@ -1037,6 +1038,10 @@ struct AddAgents {
 pub(crate) struct TanacodeApp {
     /// 画面から切り離したデータと処理。最初に手放し、非同期の実行環境（`Core::rt`）をほかのフィールドより先に止める。
     core: CoreSide,
+    /// 終了の途中の様子。
+    closing: closing::Closing,
+    /// 下書きを保存する順番（コアと同じ物）。
+    draft_order: crate::core::SaveOrder,
     /// コアが公開した状態。コアを直接読む所を、場所ごとにこちらへ替えていく（`crate::core::public`）。
     public: Arc<Public>,
     /// フレームの途中か（公開した状態が、コアより 1 フレーム古くてよい間）。
@@ -1512,7 +1517,11 @@ impl TanacodeApp {
         // 札は画面が持ち、画面を捨てたら外す。
         let wake_installed = {
             let ctx = ctx.clone();
-            crate::wake::install(move || ctx.request_repaint())
+            let repaint = repaint_of(&ctx);
+            install_for(Sleeper::Both, move |wait| match wait {
+                Some(wait) => repaint.request_repaint_after(wait),
+                None => repaint.request_repaint(),
+            })
         };
         let l = L10n::load(is_ja);
         crate::locale::set_japanese(is_ja);
@@ -1535,12 +1544,12 @@ impl TanacodeApp {
             });
         // メモは、データベースを開けたときだけファイルに置く（開けなければ、この起動の間だけ）。
         let terminals = crate::terminal::Terminals::default();
-        terminals.set_repaint(repaint_of(ctx));
+        terminals.set_repaint(repaint_both(ctx));
         let browsers = crate::browser::Browsers::new(data_dir.clone());
         browsers.set_credential_links(&settings.credential_links);
         browsers.set_hosts(&settings.browser_hosts);
         let background = crate::background::Background::default();
-        background.set_repaint(repaint_of(ctx));
+        background.set_repaint(repaint_both(ctx));
         // 裏の作業の出力は、データ領域の一時の置き場のファイルに書く（メモリには終わりだけ。前の起動の物は片付ける）。
         if let Some(dir) = data_dir.as_deref() {
             background.set_output_dir(crate::background::output_dir_in(dir));
@@ -1738,6 +1747,8 @@ impl TanacodeApp {
             shown_place: ShownPlace::default(),
             row_heights: virtual_rows::Registry::default(),
             row_heights_epoch: 0,
+            draft_order: core.draft_order.clone(),
+            closing: closing::Closing::default(),
             core: core.into(),
             public,
             #[cfg(all(test, debug_assertions))]
@@ -4170,6 +4181,7 @@ impl TanacodeApp {
     ///
     /// 入力欄に戻した画像の、保存先の写し（`returned_images`）は、文と添付をすべて書けたときに消します。
     fn save_drafts(&mut self) {
+        let number = self.draft_order.number();
         let (drafts, written, failed) = self.stored_drafts();
         self.draft_seen = (self.draft_signature(), None);
         // 書けない間は保存のたびに知らせず、書けるようになるまで 1 回だけ知らせる。
@@ -4179,6 +4191,7 @@ impl TanacodeApp {
         }
         let returned = std::mem::take(&mut self.returned_images);
         self.request(Command::Input(InputCommand::SaveDrafts {
+            number,
             drafts,
             returned,
             written,
@@ -4188,12 +4201,13 @@ impl TanacodeApp {
     /// 終了してよいときに、コアが自分の保存に続けて行う保存（下書きと見ていた場所）。閉じないこともあるので、下書きを
     /// 保存済みとは記録しません。
     fn last_save(&self) -> LastSave {
+        let number = self.draft_order.number();
         let (drafts, written, _) = self.stored_drafts();
         let returned = self.returned_images.clone();
         let place = self.last_place();
         Box::new(move |core| {
             // 失敗は `Effect` で知らせる。
-            let _ = core.save_drafts(&drafts, returned, written);
+            let _ = core.save_drafts(number, &drafts, returned, written);
             if let (Some(dir), Some(place)) = (&core.data_dir, place) {
                 place.save(dir);
             }
@@ -14857,7 +14871,7 @@ impl TanacodeApp {
                 public.settings.remote_port,
                 crate::remote_app::Link::clone(&public.dialogs.remote_link),
                 |key| public.l.t(key),
-                Some(repaint_of(&self.ctx)),
+                Some(repaint_both(&self.ctx)),
             ));
             crate::remote_push::spawn_sender(
                 &public.runtime,
@@ -19392,6 +19406,19 @@ pub(crate) fn repaint_of(ctx: &egui::Context) -> crate::wake::Repaint {
     })
 }
 
+/// 画面 `ctx` の描き直しを頼み、コアも進めます。画面が直接読み、コアの処理か公開も必要な物に使います（コマンドの出力と
+/// 終わり、ターミナル、スマホの待ち受け）。
+pub(crate) fn repaint_both(ctx: &egui::Context) -> crate::wake::Repaint {
+    let screen = repaint_of(ctx);
+    crate::wake::Repaint::new(move |wait| {
+        match wait {
+            Some(wait) => screen.request_repaint_after(wait),
+            None => screen.request_repaint(),
+        }
+        crate::wake::wake_core_after(wait);
+    })
+}
+
 /// 失敗を、エージェントなどへの返事に入れる 1 行にします。
 fn failure_line(text: &str, detail: &str) -> String {
     format!("{text}: {detail}")
@@ -19438,12 +19465,15 @@ impl eframe::App for TanacodeApp {
     fn on_exit(&mut self) {
         let recorded = self.snapshot().dialogs.remote_link.stall.finish();
         self.save_profile_on_exit();
-        self.request(Command::Quit(QuitCommand::Shutdown));
-        self.show_effects();
+        self.stop_core();
         // ここまでに書き終えていなければ、少しだけ待つ。
         let _ = recorded.recv_timeout(std::time::Duration::from_millis(200));
         #[cfg(target_os = "macos")]
         crate::cef_host::quit();
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.hold_events(input);
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -19498,6 +19528,9 @@ impl TanacodeApp {
                 viewport.close_requested(),
             )
         });
+        if self.settle_crash(ctx, close_requested) {
+            return;
+        }
         let public = self.snapshot();
         if public.leaving {
             return;
@@ -19534,8 +19567,13 @@ impl TanacodeApp {
         if self.activation.take() {
             crate::single_instance::bring_to_front(ctx);
         }
+        self.hold_close(ctx, close_requested);
         // 閉じる前に、動いている会話も含めて残す。
         if let Some(answer) = quit {
+            // 答えを待つ間は閉じるのを取り消していたので、閉じてよければもう一度頼む。
+            if answer == QuitAnswer::Ready && !close_requested {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             self.answer_close(ctx, answer);
             // 閉じてよいかを確認するダイアログは、隠れたままでは見えない。
             if hidden && (self.quit_dialog || self.quit_busy_dialog) {
@@ -19600,6 +19638,9 @@ impl TanacodeApp {
 
     /// 表示中のフレームを描きます。`advance` のあとに呼ばれます。
     fn show(&mut self, ui: &mut Ui) {
+        if self.core_lost_view(ui) {
+            return;
+        }
         let public = self.snapshot();
         let _span = public.dialogs.remote_link.stall.show();
         self.open_dropped_files(ui.ctx());
@@ -62798,9 +62839,11 @@ mod entry_quote;
 #[path = "composer.rs"]
 mod composer;
 
-/// 人が添えるファイル（入力欄で持つ形・添える道・送るときの置き方・カード）。
 #[path = "attach.rs"]
 mod attach;
+/// 人が添えるファイル（入力欄で持つ形・添える道・送るときの置き方・カード）。
+#[path = "closing.rs"]
+mod closing;
 
 /// ファイルやフォルダの選択（画面のスレッドを止めないシート）。
 #[path = "picker.rs"]

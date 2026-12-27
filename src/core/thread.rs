@@ -143,7 +143,7 @@ impl CoreThread {
             common: Arc::clone(&common),
         };
         Ok(Self {
-            _wake: install_for(Sleeper::Core, move || waker.wake()),
+            _wake: install_for(Sleeper::Core, move |wait| waker.wake(wait)),
             inbox,
             common,
             ended,
@@ -202,18 +202,6 @@ impl CoreThread {
         update
     }
 
-    /// コアの起こし方。待ち時間を渡すと、その後に起こします。
-    pub(crate) fn waker(&self) -> Repaint {
-        let waker = Waker {
-            inbox: self.inbox.clone(),
-            common: Arc::clone(&self.common),
-        };
-        Repaint::new(move |wait| match wait {
-            None => waker.wake(),
-            Some(wait) => drop(waker.inbox.send(Message::WakeAfter(wait))),
-        })
-    }
-
     /// 送った物をすべて行ってから動いている物を止め、スレッドの終わりを `limit` まで待ちます。終わらなければ、残った
     /// プロセスをここで止めます。
     pub(crate) fn stop(self, limit: Duration) -> Stopped {
@@ -237,8 +225,10 @@ struct Waker {
 }
 
 impl Waker {
-    fn wake(&self) {
-        if !self.common.woken.swap(true, Ordering::SeqCst) {
+    fn wake(&self, wait: Option<Duration>) {
+        if let Some(wait) = wait {
+            let _ = self.inbox.send(Message::WakeAfter(wait));
+        } else if !self.common.woken.swap(true, Ordering::SeqCst) {
             let _ = self.inbox.send(Message::Wake);
         }
     }
@@ -409,6 +399,12 @@ impl Runner {
             self.wake_after(wait);
         }
         self.wait_for_retry();
+        let now = self.screen.shown.now;
+        // 読み直す時刻を過ぎた物は `step` が済ませているので、待ち時間が 0 なら頼まない。
+        let conversation = self.core.read_retry_in(now);
+        if let Some(wait) = conversation.filter(|wait| !wait.is_zero()) {
+            self.wake_after(wait);
+        }
         let shown = Arc::clone(&self.public);
         self.core.update_public(&mut self.public);
         let changed = !Arc::ptr_eq(&shown, &self.public);

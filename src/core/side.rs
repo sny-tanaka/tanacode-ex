@@ -32,6 +32,10 @@ impl From<Core> for CoreSide {
 impl CoreSide {
     /// 専用のスレッドで動かし始めます。`public` には、公開したばかりのコアの状態を渡します。スレッドを作れなければ、理由を
     /// 返します（コアは残らないので、呼ぶ側は起動をやめる）。
+    #[allow(
+        dead_code,
+        reason = "コアを直接使う画面が無くなったら、起動の最後に呼ぶ"
+    )]
     pub(crate) fn run_on_thread(
         &mut self,
         public: Arc<Public>,
@@ -124,11 +128,6 @@ impl CoreSide {
     /// コアが panic で止まったか。
     pub(crate) fn crashed(&self) -> bool {
         self.thread().is_some_and(CoreThread::crashed)
-    }
-
-    /// コアの起こし方。画面と同じスレッドで動いていれば、画面を起こせば進むので `None`。
-    pub(crate) fn waker(&self) -> Option<Repaint> {
-        self.thread().map(CoreThread::waker)
     }
 
     /// 動いている物をすべて止めます。スレッドで動いていれば、終わりを `limit` まで待ちます。

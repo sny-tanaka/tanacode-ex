@@ -23,6 +23,7 @@ mod exports;
 pub(crate) mod flow;
 mod imports;
 mod loaded;
+mod local;
 mod mcp_wakes;
 mod members;
 mod notices;
@@ -102,6 +103,7 @@ pub(crate) use delivery::{SKILL_HEAD, of_delivery, unmentioned_note};
 pub(crate) use events::answers_without_conversation;
 pub(crate) use exports::{ExportDialog, entries_with_notes};
 pub(crate) use imports::{PhoneImport, import_folder};
+pub(crate) use local::ScreenCore;
 pub(crate) use members::{
     ArchiveCause, Invited, MasterSwapBlock, NamedAgent, RestoreRefusal, later_failure, name_taken,
     settings_workspace,
@@ -144,7 +146,6 @@ pub(crate) use settings::StampDraft;
 pub(crate) use start::MAX_TITLE_CHARS;
 #[cfg(test)]
 pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};
-pub(crate) use step::Stepped;
 #[cfg(test)]
 pub(crate) use texts::utc_parts;
 pub(crate) use texts::{
@@ -153,6 +154,7 @@ pub(crate) use texts::{
     localized_text, mention_candidates, permission_plain, permission_summary, permission_title_key,
     place, post_clock, quotable, sent_files_notice, work_end_words,
 };
+pub(crate) use thread::LastSave;
 pub(crate) use timers::background_news_text;
 #[cfg(test)]
 pub(crate) use timers::{
@@ -264,7 +266,7 @@ pub(crate) enum Effect {
     StampRemoved { name: String, text: String },
     /// 消すのを待っていたスタンプと同じ名前の物を追加したので、「元に戻す」のトーストを消す。
     StampReplaced(String),
-    /// 最初のチャンネル（ID）ができたので開く。
+    /// 最初のチャンネル（ID）ができたか、アーカイブを元に戻したので開く。
     ChannelOpened(String),
     /// スマホに出す図を描いて返事をする（描き終わるまでは、まだと返す。スマホが聞き直す）。
     PhoneDiagram {
@@ -571,6 +573,10 @@ pub(crate) struct Core {
     pub update_relaunch: bool,
     /// いちばん新しく始めた待ち合わせの種類（待ち終わって閉じるまでの間も、入力欄の文や印を選ぶのに使う）。
     pub wait_after: crate::update_wait::AfterWait,
+    /// スマホの接続中か、エージェントの作業中（スマホや claude.ai からの依頼も含む）。App Nap で遅らせない。
+    pub awake: bool,
+    /// 画面と同じスレッドで動かすときの、受け渡しの途中の物。
+    local: local::Local,
     /// 画面がまだ受け取っていない依頼。
     effects: Vec<Effect>,
     /// 次に進める時刻までの、いちばん短い待ち時間。画面が取り出して描き直しを頼む（`wake_after`）。
@@ -748,6 +754,8 @@ impl Core {
             updater: None,
             update_relaunch: false,
             wait_after: crate::update_wait::AfterWait::Relaunch,
+            awake: false,
+            local: Default::default(),
             effects: Vec::new(),
             wait: None,
             removing_stamps: Vec::new(),

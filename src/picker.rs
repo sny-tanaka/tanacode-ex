@@ -298,8 +298,6 @@ impl TanacodeApp {
             && !paths.is_empty()
         {
             self.apply_picked(purpose, paths);
-            // 同じフレームの続き（`follow_workspace` など）が、選んだフォルダを公開した状態から読む。
-            self.update_public();
         }
     }
 
@@ -319,13 +317,12 @@ impl TanacodeApp {
             },
             Purpose::AddedFolder { agent } => match self.present_agent(&agent) {
                 None => self.notify_error(self.public.l.t("picker_agent_gone")),
-                Some((index, agent)) => match &agent.workspace {
-                    None => self.notify_error(self.public.l.t("added_folder_no_workspace")),
-                    Some(workspace) => {
-                        let added = self.add_folder_path(index, workspace, &path);
-                        self.tell_folder_failure(added);
-                    }
-                },
+                Some((_, target)) if target.workspace.is_none() => {
+                    self.notify_error(self.public.l.t("added_folder_no_workspace"));
+                }
+                Some(_) => {
+                    self.request(Command::Talk(TalkCommand::AddFolder { agent, path }));
+                }
             },
             Purpose::ChannelFolder { channel } => match self.present_channel(&channel) {
                 None => self.notify_error(self.public.l.t("picker_channel_gone")),

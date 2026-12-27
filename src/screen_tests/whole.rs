@@ -3,6 +3,7 @@
 use super::*;
 use crate::core::{InputEffect, InputPlace, Returned, ReturnedFiles, ReturnedInput, Unsaved};
 use crate::onepassword::CredentialLink;
+use egui_kittest::kittest::Queryable;
 
 #[test]
 fn 終了の保存中にコアが取り消した文も_下書きに保存してから閉じる() {
@@ -90,4 +91,75 @@ fn メンションが届くと_ほかのアプリを使っているときだけ_
         let asked = app.core.take_effects().contains(&Effect::Attention);
         assert_eq!(asked, !focused);
     }
+}
+
+#[test]
+fn 閉じる要求が通らなければ_下書きを保存済みとせず_通れば_同じ回に保存する() {
+    let (mut app, _, _dir) = app();
+    let data = tempfile::tempdir().unwrap();
+    app.core.db = Some(Db::open(&data.path().join("tanacode.db")).unwrap());
+    app.save_channel(0);
+    app.save_drafts();
+    app.channel_input = "書きかけ".to_owned();
+    app.core.agents[1].busy = true;
+    let saved = |app: &TanacodeApp| {
+        let drafts = app.core.db.as_ref().unwrap().load_drafts().unwrap();
+        drafts.into_iter().any(|draft| draft.text == "書きかけ")
+    };
+    assert_eq!(app.step(1.0, true, true), Some(QuitAnswer::AskBusy));
+    assert!(!saved(&app));
+    assert_ne!(app.draft_signature(), app.draft_seen.0);
+    // 前の要求で渡した保存は残らず、要求が無い回には何も答えない。
+    app.core.agents[1].busy = false;
+    assert_eq!(app.step(2.0, true, false), None);
+    assert!(!saved(&app));
+    assert_eq!(app.step(3.0, true, true), Some(QuitAnswer::Ready));
+    assert!(saved(&app) && app.public.leaving);
+}
+
+#[test]
+fn 出していた物が無くなって移る先は_届くまでにほかの場所へ移っていたら従わず_元に戻すと必ず移る() {
+    let (mut app, _, dir) = app();
+    let data = tempfile::tempdir().unwrap();
+    app.core.db = Some(Db::open(&data.path().join("tanacode.db")).unwrap());
+    let first = app.core.channels[0].id.clone();
+    let draft = ChannelDraft {
+        name: "次".to_owned(),
+        workspace: Some(dir.path().to_path_buf()),
+        ..ChannelDraft::default()
+    };
+    let index = app.create_channel_with(&draft).unwrap();
+    let second = app.core.channels[index].id.clone();
+    let archive = Command::Lists(ListsCommand::ArchiveChannel {
+        channel: second.clone(),
+    });
+    app.select_channel(index);
+    app.request(archive);
+    // 結果が届く前に、受信箱を開いた。
+    app.select_inbox();
+    app.show_effects();
+    assert!(app.view == OpenView::Inbox);
+    let undo = app.toasts.take_pending(|_| true);
+    app.undo(undo[0].clone());
+    app.show_effects();
+    assert_eq!(app.open_channel(), Some(second.as_str()));
+    assert!(app.view != OpenView::Channel(Some(first)));
+}
+
+#[test]
+fn 書き出しのダイアログは_別の会話へ移っても出したままにする() {
+    let (mut app, _, _dir) = app();
+    for index in [1, 2] {
+        let row = ChatItem::User("依頼".to_owned());
+        app.core.agents[index].items.push(row);
+    }
+    app.select_agent(1);
+    app.open_export(1);
+    let title = app.core.l.t("export_to");
+    let mut harness = frames(app);
+    harness.run_steps(3);
+    assert!(harness.query_all_by_label(&title).next().is_some());
+    harness.state_mut().select_agent(2);
+    harness.run_steps(3);
+    assert!(harness.query_all_by_label(&title).next().is_some());
 }

@@ -63,6 +63,8 @@ pub(crate) struct Update {
     pub files_changed: bool,
     /// 閉じる要求への答え。
     pub quit: Option<QuitAnswer>,
+    /// この時間の後にもう一度進める。スレッドではコアが自分で待つので、いつも `None`。
+    pub wait: Option<Duration>,
 }
 
 /// コアのスレッドの終わり方。
@@ -397,14 +399,8 @@ impl Runner {
             close: unsaved,
             ..self.screen.clone()
         };
-        let stepped = self.core.step(screen, crate::store::now_secs());
-        if stepped.quit == Some(QuitAnswer::Ready) {
-            self.core.prepare_quit(&mut self.screen.shown);
-            if let Some(save) = last_save {
-                save(&mut self.core);
-            }
-            self.core.finish_quit();
-        }
+        let secs = crate::store::now_secs();
+        let stepped = self.core.step_and_close(screen, last_save, secs);
         if let Some(wait) = self.core.take_wait() {
             self.wake_after(wait);
         }

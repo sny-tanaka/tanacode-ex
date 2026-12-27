@@ -62,7 +62,7 @@ impl Core {
             Command::Input(command) => self.run_input(command, shown),
             Command::Settings(command) => self.run_settings(command, shown),
             Command::Quit(command) => {
-                self.run_quit(command, shown);
+                self.run_quit(command);
                 Ok(())
             }
             Command::Undo(command) => self.run_undo(command, shown),

@@ -113,11 +113,6 @@ impl Core {
             Attached::Linked(path) => self.post_files.lock().linked(path),
         }
     }
-
-    /// 投稿に付いた物の場所。
-    pub(crate) fn attached_path(&self, item: &Attached) -> Option<PathBuf> {
-        path_in(self.post_images_dir.as_deref(), item)
-    }
 }
 
 /// 投稿に付いた物の場所（`dir` は保存先）。

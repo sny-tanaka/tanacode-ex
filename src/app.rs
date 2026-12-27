@@ -12,11 +12,11 @@ use crate::core::usage::{
 };
 use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Clock,
-    Command, Core, Effect, Failure, MasterSwapBlock, NoticeTarget, OpenConversations, QuitAnswer,
-    SYNC_TICK, ScheduleChange, Screen, SecretCard, Shown, Stepped, Stored, ToolRow, ToolState,
-    ViewedPlace, WorkflowView, aside_title, background_news_text, body_preview, command_detail,
-    entry, first_line, head_hidden, local_parts, master_note_text, one_line, os_locales,
-    permission_title_key, persona_tools, post_clock, settings_workspace, short_tokens,
+    Command, Core, Effect, Failure, LastSave, MasterSwapBlock, NoticeTarget, OpenConversations,
+    QuitAnswer, SYNC_TICK, ScheduleChange, Screen, ScreenCore, SecretCard, Shown, Stored, ToolRow,
+    ToolState, ViewedPlace, WorkflowView, aside_title, background_news_text, body_preview,
+    command_detail, entry, first_line, head_hidden, local_parts, master_note_text, one_line,
+    os_locales, permission_title_key, persona_tools, post_clock, settings_workspace, short_tokens,
     work_end_words,
 };
 use crate::core::{
@@ -230,7 +230,10 @@ fn mention_link(public: &Public, key: &str) -> Option<markdown::MentionLink> {
     })
 }
 
-/// [`TanacodeApp::member_links`] の中身。
+/// チャンネルのメンバーの名前と飛び先（メンションの記録が無い所で、今の名前から探すのに使う。名前はチャンネルの中で
+/// 重なりません）。前に別のエージェントが名乗っていたと分かる名前は、今の人が加わったあとに書かれた文だけを今の人の
+/// ことにします（`MemberLink::since`）。分かるのは、前のエージェントが名簿（アーカイブした・消した）に残っているとき
+/// だけです。名前を変えたことは記録していないので、改名で空いた名前を継いだメンバーは見分けられません。
 fn member_links_in(public: &Public, channel: &Channel) -> Vec<MemberLink> {
     let candidates = public.mention_candidates(channel).into_iter();
     let links = candidates.filter_map(|(name, member)| {
@@ -1163,7 +1166,7 @@ struct AddAgents {
 
 pub(crate) struct TanacodeApp {
     /// 画面から切り離したデータと処理。最初に手放し、非同期の実行環境（`Core::rt`）をほかのフィールドより先に止める。
-    core: Core,
+    core: ScreenCore,
     /// コアが公開した状態。コアを直接読む所を、場所ごとにこちらへ替えていく（`crate::core::public`）。
     public: Arc<Public>,
     /// フレームの途中か（公開した状態が、コアより 1 フレーム古くてよい間）。
@@ -1376,6 +1379,8 @@ pub(crate) struct TanacodeApp {
     licenses_page: Option<PathBuf>,
     /// 日付の境の描き直し（`until_next_day`）に使う今の時刻（UNIX 秒。テストで差し替える）。
     day_clock: fn() -> u64,
+    /// ウィンドウが前面にあるか（最後に進めたとき）。
+    focused: bool,
     /// ウィンドウが隠れている間も進む、画面の時計。
     clock: Clock,
     /// エディタに保存していない変更があるまま閉じようとしたときの確認を出している。
@@ -1867,7 +1872,7 @@ impl TanacodeApp {
             shown_place: ShownPlace::default(),
             row_heights: virtual_rows::Registry::default(),
             row_heights_epoch: 0,
-            core,
+            core: core.for_screen(),
             public,
             #[cfg(all(test, debug_assertions))]
             drawing: false,
@@ -1970,6 +1975,7 @@ impl TanacodeApp {
             shield_focus: None,
             licenses_page: None,
             day_clock: store::now_secs,
+            focused: true,
             clock: Clock::default(),
             quit_dialog: false,
             quit_busy_dialog: false,
@@ -2063,10 +2069,8 @@ impl TanacodeApp {
         // 最後に動きのあったチャンネルを開く。
         let channels = public.channels.iter().enumerate();
         if let Some((latest, _)) = channels.max_by_key(|(index, one)| (one.updated_at, *index)) {
-            app.update_public();
             app.select_channel(latest);
         }
-        app.read_stopped_works();
         app
     }
 
@@ -2082,7 +2086,7 @@ impl TanacodeApp {
 
     fn position(&self, agent: Option<&String>) -> usize {
         agent
-            .and_then(|key| self.core.agent_index(key))
+            .and_then(|key| agent_at(&self.public, key))
             .unwrap_or_default()
     }
 
@@ -2092,14 +2096,14 @@ impl TanacodeApp {
     }
 
     fn agent_key(&self, index: usize) -> Option<String> {
-        Some(self.core.agents.get(index)?.key.clone())
+        Some(self.public.agents.get(index)?.key.clone())
     }
 
     /// いま入力や送信の対象にしているエージェントの ID（`current` と同じ相手）。1 人もいなければ `None`。
     fn current_agent(&self) -> Option<&str> {
         let chosen = self.focus.as_ref().or(self.active.as_ref());
         chosen
-            .or_else(|| Some(&self.core.agents.first()?.key))
+            .or_else(|| Some(&self.public.agents.first()?.key))
             .map(String::as_str)
     }
 
@@ -2118,19 +2122,17 @@ impl TanacodeApp {
     fn open_channel(&self) -> Option<&str> {
         match &self.view {
             OpenView::Channel(Some(id)) => Some(id),
-            OpenView::Channel(None) => Some(&self.core.channels.first()?.id),
+            OpenView::Channel(None) => Some(&self.public.channels.first()?.id),
             _ => None,
         }
     }
 
-    fn agent_view_mut(&mut self, index: usize) -> &mut AgentView {
-        self.agent_views.of_mut(&self.core.agents[index].key)
-    }
-
     fn shown_view_mut(&mut self) -> &mut AgentView {
-        self.agent_view_mut(self.current())
+        let key = self.current_agent().unwrap_or_default().to_owned();
+        self.agent_views.of_mut(&key)
     }
 
+    #[cfg(test)]
     fn agent(&self) -> &Agent {
         &self.core.agents[self.current()]
     }
@@ -2152,8 +2154,10 @@ impl TanacodeApp {
 
     /// 選んでいるエージェントが使う接続の種類（接続が無ければ Ollama とみなす）。
     fn current_kind(&self) -> ProviderKind {
-        self.core
-            .agent_connection(self.current())
+        let public = self.snapshot();
+        let agent = self.current_agent().and_then(|key| public.agent(key));
+        agent
+            .and_then(|agent| public.agent_connection(agent))
             .map_or(ProviderKind::Ollama, |(profile, _)| profile.kind)
     }
 
@@ -2249,13 +2253,6 @@ impl TanacodeApp {
         self.pick(picker::Purpose::AddedFolder {
             agent: agent.key.clone(),
         });
-    }
-
-    /// 追加フォルダを足せなかったわけを知らせます。
-    fn tell_folder_failure(&mut self, added: Result<(), String>) {
-        if let Err(error) = added {
-            self.notify_failure("added_folder_failed", error);
-        }
     }
 
     /// ファイルを読めるか確かめ、読めなければ「開けません」と知らせます（消えた・読めないファイルを、空のタブで
@@ -2429,9 +2426,8 @@ impl TanacodeApp {
         // 操作の前に直接変えた分が、操作の結果に紛れないようにする。
         #[cfg(all(test, debug_assertions))]
         self.check_public();
-        let mut shown = self.shown_now();
-        // 失敗は `Effect` で届く。
-        let _ = self.core.run(command, &mut shown);
+        let shown = self.shown_now();
+        self.core.request(command, shown);
         #[cfg(all(test, debug_assertions))]
         {
             self.asked = Some(Public::of(&self.core));
@@ -2480,15 +2476,26 @@ impl TanacodeApp {
         self.shown_at(self.screen_now())
     }
 
+    /// 中央に出していた物が、一覧から無くなったか。
+    fn shown_gone(&self) -> bool {
+        match &self.view {
+            OpenView::Channel(Some(id)) => self.public.channel(id).is_none(),
+            OpenView::Channel(None) => true,
+            OpenView::Agent(key) => self.public.agent(key).is_none_or(|agent| agent.archived),
+            OpenView::Inbox | OpenView::Threads | OpenView::Drafts => false,
+        }
+    }
+
     /// 画面が使っている会話（メモリから外さない）。
     fn open_conversations(&self) -> OpenConversations {
         let exporting = self.exporting.as_ref();
-        let used = exporting.and_then(|dialog| self.agent_key(dialog.agent));
+        let exporting = exporting.and_then(|dialog| self.agent_key(dialog.agent));
         let active = self.agent_key(self.active_index());
         let center = self.open_agent().map(str::to_owned);
         OpenConversations {
-            shown: active.into_iter().chain(center).collect(),
-            used: used.into_iter().collect(),
+            // 書き出しのダイアログは、ほかの会話へ移っても出したままにするので、その会話も公開を続ける。
+            shown: active.into_iter().chain(center).chain(exporting).collect(),
+            used: HashSet::new(),
         }
     }
 
@@ -2504,10 +2511,7 @@ impl TanacodeApp {
         });
     }
 
-    fn read_conversation(&mut self, index: usize) -> bool {
-        self.on_core(|core| core.read_conversation(index))
-    }
-
+    #[cfg(test)]
     fn read_retry_in(&mut self, now: f64) -> Option<Duration> {
         self.on_core(|core| core.read_retry_in(now))
     }
@@ -2566,6 +2570,7 @@ impl TanacodeApp {
         self.on_core(|core| core.archive_channel(index, &mut shown));
     }
 
+    #[cfg(test)]
     fn archive_channel_with_undo(&mut self, index: usize) {
         let mut shown = self.shown_now();
         self.on_core(|core| core.archive_channel_with_undo(index, &mut shown));
@@ -2620,15 +2625,6 @@ impl TanacodeApp {
         self.request(Command::Talk(TalkCommand::StopTask(id.clone())));
     }
 
-    fn add_folder_path(
-        &mut self,
-        index: usize,
-        workspace: &Path,
-        path: &Path,
-    ) -> Result<(), String> {
-        self.on_core(|core| core.add_folder_path(index, workspace, path))
-    }
-
     #[cfg(test)]
     fn deliver_answers(&mut self, now: f64) {
         let shown = self.shown_at(now);
@@ -2645,15 +2641,31 @@ impl TanacodeApp {
         }
     }
 
+    #[cfg(test)]
     fn answer_card(&mut self, index: usize, post: &str, reply: CardReply) {
         self.on_core(|core| core.answer_card(index, post, reply));
     }
 
     /// コアの処理が画面に頼んだことを、頼まれた順に行います。
     fn show_effects(&mut self) {
-        // `Effect` で移る先を公開した状態から探せるよう、必ず先に公開する。
-        self.update_public();
-        for effect in self.core.take_effects() {
+        self.receive();
+    }
+
+    /// コアから届いた物を反映します。作業フォルダのファイルが変わったかと、閉じる要求への答えを返します。
+    fn receive(&mut self) -> (bool, Option<QuitAnswer>) {
+        let update = self.core.take(&self.public);
+        if let Some(wait) = update.wait {
+            self.ctx.request_repaint_after(wait);
+        }
+        #[cfg(all(test, debug_assertions))]
+        {
+            self.asked = None;
+        }
+        // `Effect` で移る先を公開した状態から探せるよう、必ず先に差し替える。
+        if let Some(public) = update.public {
+            self.public = public;
+        }
+        for effect in update.effects {
             match effect {
                 Effect::Lists(effect) => self.show_lists_effect(effect),
                 Effect::Channels(effect) => self.show_channels_effect(effect),
@@ -2666,7 +2678,10 @@ impl TanacodeApp {
                 Effect::Success(text) => self.notify_ok(text),
                 Effect::Info(text) => self.toasts.info(text),
                 Effect::ChannelShown { channel, unread } => {
-                    if let Some(index) = self.core.channel_index(&channel) {
+                    // 届くまでに、ユーザーがほかの場所へ移っていたら従わない。
+                    if self.shown_gone()
+                        && let Some(index) = channel_at(&self.public, &channel)
+                    {
                         self.enter_channel(index, true, unread);
                     }
                 }
@@ -2731,7 +2746,7 @@ impl TanacodeApp {
                     );
                 }
                 Effect::ChannelOpened(id) => {
-                    if let Some(index) = self.core.channel_index(&id) {
+                    if let Some(index) = channel_at(&self.public, &id) {
                         self.select_channel(index);
                     }
                 }
@@ -2740,7 +2755,7 @@ impl TanacodeApp {
                 }
                 Effect::UserRenamed => self.profile_step.close(),
                 Effect::AgentSelected(key) => {
-                    if let Some(index) = self.core.agent_index(&key) {
+                    if let Some(index) = agent_at(&self.public, &key) {
                         self.enter_agent(index);
                     }
                 }
@@ -2764,6 +2779,7 @@ impl TanacodeApp {
                 } => self.show_os_notice(subtitle, body, target),
             }
         }
+        (update.files_changed, update.quit)
     }
 
     /// 削除したチャンネルと、その中のスレッドの下書き（文・画像・チップ）を消します。
@@ -2778,13 +2794,6 @@ impl TanacodeApp {
     /// 開いているアーカイブの一覧を読み直します（消した行と、片付けた行のボタンを外す）。
     fn reread_archive_list(&mut self) {
         self.request(Command::Lists(ListsCommand::ReadArchive));
-    }
-
-    /// 人の操作でエージェントをアーカイブし、「元に戻す」付きのトーストを出します（確認は出さない）。
-    /// 「チャンネルから外す」も同じ操作で、トーストの文だけを変えます。
-    fn archive_agent_with_undo(&mut self, index: usize, cause: ArchiveCause) {
-        let mut shown = self.shown_now();
-        self.on_core(|core| core.archive_with_undo(index, cause, &mut shown));
     }
 
     #[cfg(test)]
@@ -2816,6 +2825,7 @@ impl TanacodeApp {
     }
 
     /// コアの今の状態を公開します。
+    #[cfg(test)]
     fn update_public(&mut self) {
         self.core.update_public(&mut self.public);
         #[cfg(all(test, debug_assertions))]
@@ -2825,12 +2835,10 @@ impl TanacodeApp {
     }
 
     /// コアの処理を行い、画面に頼んだことを続けて行います。
+    #[cfg(test)]
     fn on_core<R>(&mut self, work: impl FnOnce(&mut Core) -> R) -> R {
         let result = work(&mut self.core);
         self.show_effects();
-        if let Some(wait) = self.core.take_wait() {
-            self.ctx.request_repaint_after(wait);
-        }
         result
     }
 
@@ -2841,6 +2849,7 @@ impl TanacodeApp {
         self.on_core(|core| core.save_channel(index));
     }
 
+    #[cfg(test)]
     fn name_thread(&mut self, index: usize, root: &str, input: &str) -> bool {
         self.on_core(|core| core.name_thread(index, root, input))
     }
@@ -3121,9 +3130,6 @@ impl TanacodeApp {
         });
     }
 
-    /// 前の版で作業フォルダが空のまま残ったチャンネルに、そのときのチャンネルマスターの作業フォルダを書き留めます
-    /// （起動したとき 1 回）。それまでマスターのフォルダで代えていたのと同じフォルダになり、メンバーが自分の worktree で
-    /// 働いているかの判定（`own_worktree`）も、このフォルダを本体として見るようになります。
     /// 作業フォルダが空のチャンネルを見たとき、チャンネルの設定（鉛筆）で決めるよう、チャンネルごとに一度だけ知らせます
     /// （マスターのフォルダでは代えないので、決めるまで作業台は空になる）。
     fn nudge_channel_folder(&mut self, index: usize) {
@@ -3297,7 +3303,7 @@ impl TanacodeApp {
             PostAction::NameThread(root) => self.start_naming_thread(root),
             PostAction::ClearThreadName(root) => {
                 self.request(Command::Channels(ChannelsCommand::NameThread {
-                    channel,
+                    channel: channel.to_string(),
                     root,
                     name: String::new(),
                 }));
@@ -3333,9 +3339,12 @@ impl TanacodeApp {
             PostAction::Delete(post) => self.deleting_post = Some((channel, post)),
             PostAction::Card { post, reply } => {
                 let public = self.snapshot();
-                let mut channels = public.channels.iter();
-                if let Some(index) = channels.position(|held| held.id == channel) {
-                    self.answer_card(index, &post, reply);
+                if public.channel(&channel).is_some() {
+                    self.request(Command::Channels(ChannelsCommand::AnswerCard {
+                        channel,
+                        post,
+                        reply,
+                    }));
                 }
             }
             PostAction::OpenImage { post, image } => {
@@ -3886,14 +3895,6 @@ impl TanacodeApp {
         self.core.send_inbox_bodies(wanted);
     }
 
-    /// 欄に出している書きかけと、見ていた場所を保存します。
-    fn save_screen(&mut self) {
-        self.save_drafts();
-        if let (Some(dir), Some(place)) = (&self.public.data_dir, self.last_place()) {
-            place.save(dir);
-        }
-    }
-
     /// 今見ている場所（次に起動したときに開く）。チャンネルをまだ作っていなければ `None`。
     fn last_place(&self) -> Option<LastPlace> {
         Some(match &self.view {
@@ -3910,8 +3911,7 @@ impl TanacodeApp {
 
     /// 前に閉じたときに見ていた場所を開きます。無くなった・アーカイブした場所なら、いつもの最初のチャンネルのままにします。
     fn restore_last_place(&mut self) {
-        self.update_public();
-        let Some(place) = self.core.data_dir.as_deref().and_then(LastPlace::load) else {
+        let Some(place) = self.public.data_dir.as_deref().and_then(LastPlace::load) else {
             return;
         };
         match place {
@@ -4008,6 +4008,38 @@ impl TanacodeApp {
     ///
     /// 入力欄に戻した画像の、保存先の写し（`returned_images`）は、文と添付をすべて書けたときに消します。
     fn save_drafts(&mut self) {
+        let (drafts, written, failed) = self.stored_drafts();
+        self.draft_seen = (self.draft_signature(), None);
+        // 書けない間は保存のたびに知らせず、書けるようになるまで 1 回だけ知らせる。
+        let told = std::mem::replace(&mut self.draft_images_failed, failed.is_some());
+        if let Some(error) = failed.filter(|_| !told) {
+            self.notify_failure("draft_images_failed", error);
+        }
+        let returned = std::mem::take(&mut self.returned_images);
+        self.request(Command::Input(InputCommand::SaveDrafts {
+            drafts,
+            returned,
+            written,
+        }));
+    }
+
+    /// 終了してよいときに、コアが自分の保存に続けて行う保存（下書きと見ていた場所）。閉じないこともあるので、下書きを
+    /// 保存済みとは記録しません。
+    fn last_save(&self) -> LastSave {
+        let (drafts, written, _) = self.stored_drafts();
+        let returned = self.returned_images.clone();
+        let place = self.last_place();
+        Box::new(move |core| {
+            // 失敗は `Effect` で知らせる。
+            let _ = core.save_drafts(&drafts, returned, written);
+            if let (Some(dir), Some(place)) = (&core.data_dir, place) {
+                place.save(dir);
+            }
+        })
+    }
+
+    /// 保存する下書き、画像をすべてファイルに書けたか、書けなかった理由。
+    fn stored_drafts(&self) -> (Vec<crate::db::StoredDraft>, bool, Option<std::io::Error>) {
         let mut texts: HashMap<ComposerKey, String> = self
             .drafts
             .texts(&self.channel_input, &self.thread_input)
@@ -4071,19 +4103,7 @@ impl TanacodeApp {
                 inserted: whole.inserted,
             });
         }
-        self.draft_seen = (self.draft_signature(), None);
-        // 書けない間は保存のたびに知らせず、書けるようになるまで 1 回だけ知らせる。
-        written &= failed.is_none();
-        let told = std::mem::replace(&mut self.draft_images_failed, failed.is_some());
-        if let Some(error) = failed.filter(|_| !told) {
-            self.notify_failure("draft_images_failed", error);
-        }
-        let returned = std::mem::take(&mut self.returned_images);
-        self.request(Command::Input(InputCommand::SaveDrafts {
-            drafts: stored,
-            returned,
-            written,
-        }));
+        (stored, written && failed.is_none(), failed)
     }
 
     /// 下書きの場所が属するチャンネルの ID（覚えていなければ、チャンネル直下ならその ID、スレッドなら根を手元に持つ
@@ -4138,8 +4158,13 @@ impl TanacodeApp {
 
     /// セッションの会話を中央に出します。
     fn select_agent(&mut self, index: usize) {
+        // テストは、コアを直接変えた続きで呼ぶことがある。
+        #[cfg(test)]
+        self.update_public();
         // 一覧・検索・受信箱・通知のどこから開いても、ここで会話を読む（同じフレームで描くため）。
-        self.on_core(|core| core.open_agent(index));
+        if let Some(agent) = self.agent_key(index) {
+            self.request(Command::Talk(TalkCommand::Open(agent)));
+        }
         self.enter_agent(index);
     }
 
@@ -4193,24 +4218,17 @@ impl TanacodeApp {
         }
     }
 
-    /// チャンネルのメンバーの名前と飛び先（メンションの記録が無い所で、今の名前から探すのに使う。名前はチャンネルの中で
-    /// 重なりません）。前に別のエージェントが名乗っていたと分かる名前は、今の人が加わったあとに書かれた文だけを今の人の
-    /// ことにします（`MemberLink::since`）。分かるのは、前のエージェントが名簿（アーカイブした・消した）に残っているとき
-    /// だけです。名前を変えたことは記録していないので、改名で空いた名前を継いだメンバーは見分けられません。
-    fn member_links(&self, channel: usize) -> Vec<MemberLink> {
-        let public = self.snapshot();
-        let channel = public.channels.get(channel);
-        channel.map_or_else(Vec::new, |channel| member_links_in(&public, channel))
-    }
-
     /// エージェント `index` の 1 対 1 の会話の中のメンションの飛び先になる、同じチャンネルのほかのメンバー（名前と
-    /// 飛び先）。会話にはメンションの記録が無いので、今の名前で探します（`member_links`）。
+    /// 飛び先）。会話にはメンションの記録が無いので、今の名前で探します（`member_links_in`）。
     fn conversation_mentions(&self, index: usize) -> Vec<MemberLink> {
-        let agent = &self.core.agents[index];
-        let Some(channel) = self.core.channel_index(&agent.channel) else {
+        let public = self.snapshot();
+        let agent = public.agents.get(index);
+        let Some((agent, channel)) =
+            agent.and_then(|agent| Some((agent, public.channel(&agent.channel)?)))
+        else {
             return Vec::new();
         };
-        let mut links = self.member_links(channel);
+        let mut links = member_links_in(&public, channel);
         links.retain(|member| member.link.agent != agent.key);
         links
     }
@@ -4780,7 +4798,7 @@ impl TanacodeApp {
     /// ユーザーがいま見ているチャンネルと、開いているスレッド。ほかのアプリを使っている間と、チャンネル以外を
     /// 出している間は `None`。コアが既読と通知を決めるのに使うので、控えずに毎回ここで作ります。
     fn viewed_place(&self) -> Option<ViewedPlace> {
-        self.shown_place().filter(|_| self.core.viewing.focused)
+        self.shown_place().filter(|_| self.focused)
     }
 
     /// 中央に出しているチャンネルとスレッド（フォーカスに関わらない）。
@@ -5406,20 +5424,25 @@ impl TanacodeApp {
     }
 
     /// 描かずに進める処理を 1 回進めます。画面側の物を先に受け取り、残りはコアが順に進めます（`Core::step`）。`now` は画面の
-    /// 時刻（秒）、`close` は閉じる要求が届いているか。
-    fn step(&mut self, now: f64, focused: bool, close: bool) -> Stepped {
+    /// 時刻（秒）、`close` は閉じる要求が届いているか。閉じる要求への答えを返します。
+    fn step(&mut self, now: f64, focused: bool, close: bool) -> Option<QuitAnswer> {
         self.finish_screen_jobs(now);
-        let screen = Screen {
+        if close {
+            let save = self.last_save();
+            self.core.close(self.editor.unsaved(), save);
+        }
+        self.focused = focused;
+        self.core.look(Screen {
             shown: self.shown_at(now),
             focused,
             bottom: self.read_bottom.clone(),
             open: self.open_conversations(),
             ranges: self.shown_ranges(),
-            close: close.then(|| self.editor.unsaved()),
-        };
-        let stepped = self.on_core(|core| core.step(screen, store::now_secs()));
-        self.follow_core(stepped.files_changed);
-        stepped
+            close: None,
+        });
+        let (files_changed, quit) = self.receive();
+        self.follow_core(files_changed);
+        quit
     }
 
     /// `step` のうち、届いた物とスマホからの操作を反映し、スマホへ公開する所までを進めます。
@@ -5451,7 +5474,6 @@ impl TanacodeApp {
                         channel: channel.clone(),
                         root: root.clone(),
                     }));
-                    self.update_public();
                     self.go_to(&channel, root);
                 }
                 NoticeTarget::Remote => self.open_settings(SettingsPage::Remote),
@@ -6604,9 +6626,11 @@ impl TanacodeApp {
                 self.start_naming_thread(root);
             }
             PostAction::ClearThreadName(root) => {
-                if let Some(index) = channel_at(&public, &channel) {
-                    self.name_thread(index, &root, "");
-                }
+                self.request(Command::Channels(ChannelsCommand::NameThread {
+                    channel: channel.to_string(),
+                    root,
+                    name: String::new(),
+                }));
             }
             _ => {}
         }
@@ -7590,7 +7614,10 @@ impl TanacodeApp {
             }));
         }
         if clicked {
-            self.archive_agent_with_undo(current, ArchiveCause::Archive);
+            self.request(Command::Lists(ListsCommand::ArchiveAgent {
+                agent: agent.key.clone(),
+                cause: ArchiveCause::Archive,
+            }));
         }
         if compact {
             self.compact_now();
@@ -8224,7 +8251,9 @@ impl TanacodeApp {
             self.open_add_agents(index);
         }
         if archive_clicked {
-            self.archive_channel_with_undo(index);
+            self.request(Command::Lists(ListsCommand::ArchiveChannel {
+                channel: channel.id.clone(),
+            }));
         }
     }
 
@@ -8810,7 +8839,7 @@ impl TanacodeApp {
         let public = self.snapshot();
         let here = |card: &CardPost| card.channel == channel.id && card.root == root;
         // MCP の質問と、内蔵ブラウザで頼んでいる操作が、このスレッドに出ているか。
-        let cards = public.agents.iter().enumerate().map(|(index, agent)| {
+        let cards = public.agents.iter().map(|agent| {
             let talk = &agent.talk;
             let question =
                 talk.elicitation.is_some() && talk.elicitation_post.as_ref().is_some_and(here);
@@ -8818,10 +8847,10 @@ impl TanacodeApp {
                 .browser_post
                 .as_ref()
                 .is_some_and(|(id, card)| agent.browser_ask == Some(*id) && here(card));
-            (index, agent, question, browser)
+            (agent, question, browser)
         });
         let cards: Vec<_> = cards
-            .filter(|(_, _, question, browser)| *question || *browser)
+            .filter(|(_, question, browser)| *question || *browser)
             .collect();
         if cards.is_empty() {
             return;
@@ -8838,7 +8867,7 @@ impl TanacodeApp {
                     .max_height(ui.ctx().content_rect().height() * 0.45)
                     .min_scrolled_height(ui.ctx().content_rect().height() * 0.45)
                     .show(ui, |ui| {
-                        for (index, agent, question, browser) in cards {
+                        for (agent, question, browser) in cards {
                             if question {
                                 // 見出しの「誰から」に、頼んだエージェントの名前を出す。
                                 let who = format!("@{}", agent.name);
@@ -8856,7 +8885,7 @@ impl TanacodeApp {
                                 )
                             {
                                 // チャンネルを開いたまま、右の枠をこのエージェントのブラウザにする。
-                                self.read_conversation(index);
+                                self.request(Command::Talk(TalkCommand::Read(agent.key.clone())));
                                 self.active = Some(agent.key.clone());
                                 self.tab = WorkbenchTab::Browser;
                             }
@@ -9598,19 +9627,6 @@ impl TanacodeApp {
         usage_resume_times(&self.snapshot().input.schedule)
     }
 
-    /// 開いた直後、まだ何も始めないうちに、前回止まった作業を読みます。
-    fn read_stopped_works(&mut self) {
-        for agent in &mut self.core.agents {
-            if agent.resume_offer {
-                agent.stopped = self
-                    .core
-                    .scheduled
-                    .origin(crate::scheduled::OriginOf::Agent, &agent.key);
-            }
-        }
-        self.core.note_wakeup_origins();
-    }
-
     /// 入力欄の上に、選んでいるエージェントへの予約を並べます（ComposerTray の一覧の箱）。
     fn scheduled_list(&mut self, ui: &mut Ui) {
         use crate::scheduled::State;
@@ -10230,14 +10246,13 @@ impl TanacodeApp {
         match &self.view {
             OpenView::Channel(id) => View::Channel(
                 id.as_deref()
-                    .and_then(|id| self.core.channel_index(id))
+                    .and_then(|id| channel_at(&self.public, id))
                     .unwrap_or_default(),
             ),
             // 読み込んだエージェントは並びから外さないので、いつも見つかる。
-            OpenView::Agent(key) => self
-                .core
-                .agent_index(key)
-                .map_or(View::Channel(0), View::Agent),
+            OpenView::Agent(key) => {
+                agent_at(&self.public, key).map_or(View::Channel(0), View::Agent)
+            }
             OpenView::Inbox => View::Inbox,
             OpenView::Threads => View::Threads,
             OpenView::Drafts => View::Drafts,
@@ -10247,12 +10262,12 @@ impl TanacodeApp {
     fn set_view(&mut self, view: View) {
         self.view = match view {
             View::Channel(index) => OpenView::Channel(
-                self.core
+                self.public
                     .channels
                     .get(index)
                     .map(|channel| channel.id.clone()),
             ),
-            View::Agent(index) => OpenView::Agent(self.core.agents[index].key.clone()),
+            View::Agent(index) => OpenView::Agent(self.public.agents[index].key.clone()),
             View::Inbox => OpenView::Inbox,
             View::Threads => OpenView::Threads,
             View::Drafts => OpenView::Drafts,
@@ -11769,15 +11784,30 @@ impl TanacodeApp {
     #[cfg(test)]
     fn on_close_requested(&mut self, ctx: &egui::Context, now: f64) {
         let unsaved = self.editor.unsaved();
-        let answer = self.on_core(|core| core.request_quit(now, &unsaved));
+        let save = self.last_save();
+        let mut shown = self.shown_now();
+        let answer = self.on_core(|core| {
+            let answer = core.request_quit(now, &unsaved);
+            if answer == QuitAnswer::Ready {
+                core.close_down(&mut shown, Some(save));
+            }
+            answer
+        });
         self.answer_close(ctx, answer);
     }
 
-    /// ウィンドウを閉じる要求（⌘Q・閉じるボタン・メニュー）への、コアの答えを画面に反映します。閉じてよければ、閉じる直前の
-    /// 片付け（`prepare_quit`）をします。
+    /// ウィンドウを閉じる要求（⌘Q・閉じるボタン・メニュー）への、コアの答えを画面に反映します。閉じてよいと答えたときは、コアが
+    /// 保存まで済ませています。
     fn answer_close(&mut self, ctx: &egui::Context, answer: QuitAnswer) {
         match answer {
-            QuitAnswer::Ready => self.prepare_quit(),
+            QuitAnswer::Ready => {
+                // 消えるのを待っていた「元に戻す」は、もう受けない。
+                self.toasts.drain_pending();
+                // 閉じる要求を送った後に、選んだファイルなどが欄に加わっていれば、その分も保存する。
+                if self.draft_signature() != self.draft_seen.0 {
+                    self.save_drafts();
+                }
+            }
             QuitAnswer::Leaving => {}
             answer => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -11787,15 +11817,14 @@ impl TanacodeApp {
         }
     }
 
-    /// アプリを閉じる直前の片付け（閉じる要求が通ったとき）。下書きは画面が持つので、コアの保存と停止の間で保存します。
+    /// 閉じる要求が通ったときの処理だけを行います。
+    #[cfg(test)]
     fn prepare_quit(&mut self) {
-        // 消えるのを待っていた「元に戻す」は、もう受けない。
-        self.toasts.drain_pending();
-        self.request(Command::Quit(QuitCommand::Prepare));
-        // コアが取り消した文は `Effect` で届くので、下書きを保存する前に入力欄へ戻す。
-        self.show_effects();
-        self.save_screen();
-        self.request(Command::Quit(QuitCommand::Finish));
+        let save = self.last_save();
+        let mut shown = self.shown_now();
+        self.on_core(|core| core.close_down(&mut shown, Some(save)));
+        let ctx = self.ctx.clone();
+        self.answer_close(&ctx, QuitAnswer::Ready);
     }
 
     /// 作業中のエージェントがいるまま閉じようとしたときの確認。閉じると止まり、次に開いたときに「途中で止まった」と出る。
@@ -17564,11 +17593,6 @@ impl TanacodeApp {
                     self.focus_pane_in(ui, FocusPane::List, area);
                 });
         });
-        // 左の列で最後のチャンネルをアーカイブした。この後はチャンネルを読むので、描くのをやめる。
-        if self.core.channels.is_empty() {
-            ui.ctx().request_repaint();
-            return;
-        }
         // 左の一覧で相手を替えたフレームから効くよう、一覧のあと、会話の列の前に見る。
         self.drop_selection_on_switch(ui);
         // 会話の列は既定 520・最小 480・最大 1600。スレッドを開いても、この列の幅は変えない。
@@ -17598,11 +17622,6 @@ impl TanacodeApp {
                     self.center_column(ui, now);
                 });
         });
-        // 見出しのボタンで最後のチャンネルをアーカイブしたときも同じ。
-        if self.core.channels.is_empty() {
-            ui.ctx().request_repaint();
-            return;
-        }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BG_PANEL))
             .show(ui, |ui| self.workbench(ui, now));
@@ -17629,8 +17648,10 @@ impl TanacodeApp {
         self.export_window(ui);
         self.archive_window(ui);
         self.remember_focus(ui);
-        let news = self.agent().news;
-        self.shown_view_mut().seen_news = news;
+        let current = self.current_agent().and_then(|key| public.agent(key));
+        if let Some(agent) = current {
+            self.agent_views.of_mut(&agent.key).seen_news = agent.talk.news;
+        }
     }
 
     /// 描き終えたときのフォーカスを、次のフレームの Esc と日本語入力の変換のために残します。
@@ -18916,7 +18937,7 @@ impl TanacodeApp {
         }
         let _span = public.dialogs.remote_link.stall.advance(hidden);
         let now = self.clock.advance(frame);
-        let stepped = self.step(now, focused, close_requested);
+        let quit = self.step(now, focused, close_requested);
         self.settle_attachments();
         self.refresh_usage_files(now);
         // エディタの mermaid の図のページを、エディタやプレビューを出していない間も進める（描き終えたページを閉じ、
@@ -18947,7 +18968,7 @@ impl TanacodeApp {
             crate::single_instance::bring_to_front(ctx);
         }
         // 閉じる前に、動いている会話も含めて残す。
-        if let Some(answer) = stepped.quit {
+        if let Some(answer) = quit {
             self.answer_close(ctx, answer);
             // 閉じてよいかを確認するダイアログは、隠れたままでは見えない。
             if hidden && (self.quit_dialog || self.quit_busy_dialog) {
@@ -18960,7 +18981,7 @@ impl TanacodeApp {
         }
         self.follow_workspace();
         // スマホの接続中とエージェントの作業中（スマホや claude.ai からのターンを含む）は、App Nap で遅らせない。
-        self.awake.set(stepped.awake);
+        self.awake.set(public.awake);
         // 届いた物は届けた側が画面を起こし（`crate::wake`）、時刻で変わる物と動きのある部品は自分で次の時刻を頼む。
         // ここで頼むのは、ずれの備えの見直しだけ（`SYNC_TICK`。何もしていなければ 5 分に 1 回）。
         // 動きの間隔は `fx.rs` の決め: ウィンドウに焦点があれば、流れるグラデーションは `FLOW_FRAME`（毎秒 20 回）、
@@ -18971,7 +18992,7 @@ impl TanacodeApp {
         if let Some(wait) = until_next_day((self.day_clock)()).filter(|wait| *wait < SYNC_TICK) {
             ctx.request_repaint_after(wait);
         }
-        self.request_retries(ctx, now);
+        self.request_retries(ctx);
     }
 
     /// 出している場所に合わせ、時刻で進む処理だけを進めます。
@@ -18999,13 +19020,12 @@ impl TanacodeApp {
         }
     }
 
-    /// 読めなかった投稿と会話を、読み直してよくなる時刻に進めるよう頼みます。頼んだ時刻は次に進めると消えるので、
+    /// 描くときに読めなかった投稿を、読み直してよくなる時刻に描き直すよう頼みます。頼んだ時刻は次に進めると消えるので、
     /// 待つ間は毎回頼みます。
-    fn request_retries(&mut self, ctx: &egui::Context, now: f64) {
-        if let Some(wait) = self.core.post_archive.retry_in() {
-            ctx.request_repaint_after(wait);
-        }
-        if let Some(wait) = self.read_retry_in(now) {
+    fn request_retries(&self, ctx: &egui::Context) {
+        // 投稿を読む接続は、どのチャンネルも同じ物を持つ。
+        let channel = self.public.channels.first();
+        if let Some(wait) = channel.and_then(|channel| channel.archive.retry_in()) {
             ctx.request_repaint_after(wait);
         }
     }
@@ -19017,15 +19037,8 @@ impl TanacodeApp {
         self.open_dropped_files(ui.ctx());
         self.draw(ui);
         // 描いている間に読めなかった物の分。
-        let now = self.screen_now();
-        self.request_retries(ui.ctx(), now);
+        self.request_retries(ui.ctx());
         self.toasts_area(ui.ctx());
-        // 描いている間にコアが変わったら、公開した状態を読む画面にも次のフレームで出す。
-        let drawn = Arc::clone(&self.public);
-        self.update_public();
-        if !Arc::ptr_eq(&drawn, &self.public) {
-            ui.ctx().request_repaint();
-        }
     }
 }
 
@@ -22819,6 +22832,28 @@ impl TanacodeApp {
         self.on_core(|core| core.save_agent(index));
     }
 
+    /// 人の操作でエージェントをアーカイブし、「元に戻す」付きのトーストを出します（確認は出さない）。
+    /// 「チャンネルから外す」も同じ操作で、トーストの文だけを変えます。
+    fn archive_agent_with_undo(&mut self, index: usize, cause: ArchiveCause) {
+        let mut shown = self.shown_now();
+        self.on_core(|core| core.archive_with_undo(index, cause, &mut shown));
+    }
+
+    fn agent_view_mut(&mut self, index: usize) -> &mut AgentView {
+        let key = self.core.agents[index].key.clone();
+        self.agent_views.of_mut(&key)
+    }
+
+    fn read_conversation(&mut self, index: usize) -> bool {
+        self.on_core(|core| core.read_conversation(index))
+    }
+
+    /// ウィンドウが前面にあるかを、画面とコアの両方で変えます。
+    pub(crate) fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+        self.core.viewing.focused = focused;
+    }
+
     /// 元に戻し、次のフレームで届く結果まで反映します。
     fn undo_now(&mut self, action: UndoAction) {
         self.update_public();
@@ -22837,7 +22872,8 @@ impl TanacodeApp {
     fn save_all(&mut self) {
         let mut shown = self.shown_now();
         self.on_core(|core| core.save_work(&mut shown));
-        self.save_screen();
+        let save = self.last_save();
+        self.on_core(|core| save(core));
     }
 
     fn close_after_cleanup(&mut self, now: f64) {
@@ -22939,6 +22975,7 @@ impl TanacodeApp {
     }
 
     fn focus_changed(&mut self, focused: bool) {
+        self.focused = focused;
         let place = self.shown_place().filter(|_| focused);
         self.on_core(|core| core.focus_changed(focused, place.as_ref()));
     }
@@ -27101,7 +27138,7 @@ mod tests {
         for (focused, opened) in [(false, false), (false, true), (true, false), (true, true)] {
             let dir = workspace();
             let (mut app, root) = typical_request(dir.path(), true, |app, root| {
-                app.core.viewing.focused = focused;
+                app.set_focused(focused);
                 app.select_channel(0);
                 if opened {
                     app.open_thread(root.to_owned());
@@ -27262,7 +27299,7 @@ mod tests {
                 app.select_agent(0);
                 app.toasts = Toasts::default();
                 app.core.attention = false;
-                app.core.viewing.focused = focused;
+                app.set_focused(focused);
                 for event in events {
                     app.core.agents[1].tx.send(event).unwrap();
                 }
@@ -27284,7 +27321,7 @@ mod tests {
             app.select_agent(0);
             app.toasts = Toasts::default();
             app.core.attention = false;
-            app.core.viewing.focused = false;
+            app.set_focused(false);
             if card {
                 let origin = app.core.agents[1].origin_post.clone();
                 let waits = Asked::Open(Waiting::Card(String::new()));
@@ -27377,7 +27414,7 @@ mod tests {
         assert_eq!((inbox(&app).awaits, inbox(&app).mentions), (1, 0));
         // カードを出して終えたターンは、「完了しました」と知らせない。
         app.os_notices.clear();
-        app.core.viewing.focused = false;
+        app.set_focused(false);
         app.core.agents[1].tx.send(UiEvent::Finished).unwrap();
         app.handle_events(2.0);
         assert_eq!(app.os_notices, []);
@@ -27406,7 +27443,7 @@ mod tests {
             let mut app = open_store(dir.path(), data.path());
             let root = channel_request(&mut app, "直して");
             app.select_agent(0);
-            app.core.viewing.focused = false;
+            app.set_focused(false);
             app.core.agents[1].limit_resume = limit;
             // 途中経過を投稿したあとで失敗しても残す。
             let channel = app.core.channels[0].name.clone();
@@ -27442,7 +27479,7 @@ mod tests {
         let mut app = empty_app(true, dir.path());
         let root = channel_request(&mut app, "直して");
         app.select_agent(0);
-        app.core.viewing.focused = false;
+        app.set_focused(false);
         let channel = app.core.channels[0].name.clone();
         let thread = Some(root.clone());
         app.agent_post(1, &channel, thread, "直しました".to_owned(), vec![], 1.0);
@@ -29857,6 +29894,7 @@ mod tests {
             },
         ]);
         app.select_agent(0);
+        app.update_public();
         let (tokens, window) = app.context_usage();
         let percent = format!("{}%", tokens * 100 / window);
         let mut harness = harness(app);
@@ -32616,7 +32654,7 @@ mod tests {
                 app.invite_new_agent(0, None, None);
             }
             app.select_agent(1);
-            app.core.viewing.focused = focused;
+            app.set_focused(focused);
             let end = crate::provider::RemoteEnd::Archived;
             app.core.agents[1]
                 .tx
@@ -35362,6 +35400,7 @@ mod tests {
         assert!(app.core.update_wait.is_none() && !app.core.update_relaunch);
         assert!(app.core.scheduled.list(Some(&key)).is_empty());
         // 止まったあとでやめると、このアプリですぐ続ける予約を入れる。
+        app.update_public();
         app.begin_update(1.0);
         app.agent().tx.send(UiEvent::Paused).unwrap();
         app.handle_events(2.0);
@@ -36029,10 +36068,10 @@ mod tests {
         assert_eq!(app.core.channels[0].unread_posts(top).len(), 1);
         // 窓が裏にある（フォーカスが無い。画面のロックも同じ）間は、前に出していても進めない
         app.select_channel(0);
-        app.core.viewing.focused = false;
+        app.set_focused(false);
         app.sync_read_marks();
         assert_eq!(app.core.channels[0].unread_posts(top).len(), 1);
-        app.core.viewing.focused = true;
+        app.set_focused(true);
         // 上へ戻して読んでいる（一番下まで出ていない）間は進めない
         bottom(&mut app, false);
         app.sync_read_marks();
@@ -38342,7 +38381,7 @@ mod tests {
         app.saved_tick(now);
         assert!(app.core.notices.is_empty());
         // 時刻が来た: 1 回だけ、Mac とスマホにも知らせる
-        app.core.viewing.focused = false;
+        app.set_focused(false);
         app.saved_tick(now + 60);
         assert_eq!(app.core.notices.len(), 1);
         assert_eq!((app.os_notices.len(), app.core.push_notices.len()), (1, 1));
@@ -39824,7 +39863,7 @@ mod tests {
         app.core.agents[0].waiting_post = Some((app.core.channels[0].id.clone(), root.clone()));
         app.select_agent(1);
         // ほかのアプリを見ている間に届いたメンションは、OS の通知でも「名前: 文」で知らせる。
-        app.core.viewing.focused = false;
+        app.set_focused(false);
         let result = app.agent_post(
             0,
             "general",
@@ -39833,7 +39872,7 @@ mod tests {
             Vec::new(),
             0.0,
         );
-        app.core.viewing.focused = true;
+        app.set_focused(true);
         assert!(!result.is_error, "{}", result.content);
         assert!(result.content.contains("@claude-2, @user"));
         assert_eq!(app.os_notices.len(), 1);
@@ -42070,9 +42109,9 @@ mod tests {
             .unwrap();
         let posts = app.core.channels[0].posts.len();
         app.core.schedule_checked = 0;
-        app.core.viewing.focused = false;
+        app.set_focused(false);
         app.schedule_tick(1.0);
-        app.core.viewing.focused = true;
+        app.set_focused(true);
         assert_eq!(app.core.channels[0].posts.len(), posts);
         assert_eq!(
             app.core.scheduled.get_post(&scheduled.id).unwrap().state,
@@ -42662,7 +42701,7 @@ mod tests {
     fn スマホへのプッシュ通知は_mac_の通知と同じ文で_取り込み中は送らず離席は送る() {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
-        app.core.viewing.focused = false;
+        app.set_focused(false);
         let mention = |app: &mut TanacodeApp| {
             let from = Member::Agent(app.core.agents[0].key.clone());
             let text = format!("@{} 見て", app.core.user_name());
@@ -42695,7 +42734,7 @@ mod tests {
         app.core.push_notify("t", "b", &NoticeTarget::Remote, None);
         assert_eq!(app.core.push_notices.len(), 2);
         // Mac でアプリを前に出しているときは、どちらも出さない
-        app.core.viewing.focused = true;
+        app.set_focused(true);
         mention(&mut app);
         assert_eq!((app.os_notices.len(), app.core.push_notices.len()), (1, 2));
     }
@@ -42704,7 +42743,7 @@ mod tests {
     fn 届いていなかった回答待ちの知らせは_まだ待っていて_知らせる条件を満たすときだけ送る() {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
-        app.core.viewing.focused = false;
+        app.set_focused(false);
         let root = app.core.channels[0].post(Member::User, "頼む".to_owned(), None, vec![]);
         let origin = Some((app.core.channels[0].id.clone(), root));
         let waits = Waiting::Browser {
@@ -42744,14 +42783,14 @@ mod tests {
         assert_eq!(
             sent(&|app| {
                 app.core.settings.notifications = true;
-                app.core.viewing.focused = true;
+                app.set_focused(true);
             }),
             0,
             "Mac でアプリを見ている"
         );
         assert_eq!(
             sent(&|app| {
-                app.core.viewing.focused = false;
+                app.set_focused(false);
                 app.core.agents[0].browser_ask = None;
             }),
             0,
@@ -42763,7 +42802,7 @@ mod tests {
     fn 届いていなかった知らせは_同じスレッドで別の確認が待っていても送らない() {
         let dir = workspace();
         let mut app = empty_app(false, dir.path());
-        app.core.viewing.focused = false;
+        app.set_focused(false);
         let missed = |app: &mut TanacodeApp, notice: &crate::remote_push::Notice| {
             let before = app.core.push_notices.len();
             let command = crate::remote_app::Command::Missed(notice.clone());
@@ -48105,7 +48144,7 @@ mod tests {
         assert_eq!(kept(&app, other, false), (hidden.clone(), true));
         assert_eq!(kept(&app, other, true), (hidden, false));
         // フォーカスが無くても、表示中のチャンネルとして残す。
-        app.core.viewing.focused = false;
+        app.set_focused(false);
         assert_eq!(kept(&app, 0, true), shown);
         // 一番下に付いていれば、捨てるときは一番上を見ない。
         app.channel_tops.insert(ids[0].clone(), top(true));
@@ -56773,7 +56812,7 @@ mod tests {
         ] {
             let dir = workspace();
             let mut app = ollama_app(dir.path());
-            app.core.viewing.focused = focused;
+            app.set_focused(focused);
             if viewing {
                 app.select_agent(0);
             } else {
@@ -58213,7 +58252,7 @@ mod tests {
         closed_by_previous_launch(&app, &key, "dev server");
         app.core.scheduled.tick(store::now_secs() + 5);
         app.core.schedule_checked = 0;
-        app.core.viewing.focused = true;
+        app.set_focused(true);
         app.core.agents[0]
             .tx
             .send(UiEvent::Delta("途中まで".to_owned()))

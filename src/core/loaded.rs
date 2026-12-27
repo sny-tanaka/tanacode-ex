@@ -1,6 +1,7 @@
 //! 起動して読み込んだデータを、使い始める前に整える処理。
 
 use super::{Core, settings_workspace};
+use crate::scheduled::OriginOf;
 use std::collections::HashSet;
 
 impl Core {
@@ -12,6 +13,19 @@ impl Core {
             self.close_past_plans(index);
         }
         self.pin_channel_folders();
+        self.read_stopped_works();
+    }
+
+    /// 前回止まった作業の、元の依頼を読みます。まだ何も始めていないので、予約の元はすべて前回の物です。
+    fn read_stopped_works(&mut self) {
+        for index in 0..self.agents.len() {
+            let agent = &self.agents[index];
+            if agent.resume_offer {
+                let origin = self.scheduled.origin(OriginOf::Agent, &agent.key);
+                self.agents[index].stopped = origin;
+            }
+        }
+        self.note_wakeup_origins();
     }
 
     /// 名前の無いエージェントと、同じチャンネルの中で名前が重なるエージェントに名前を付けます。

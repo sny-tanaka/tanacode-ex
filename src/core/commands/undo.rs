@@ -3,8 +3,8 @@
 use crate::{
     archive_retention::Kind,
     channel_memo,
-    core::{Core, Failure, RestoreRefusal, Shown},
-    onepassword::{CredentialLink, clean_links},
+    core::{Core, Effect, Failure, RestoreRefusal, Shown},
+    onepassword::CredentialLink,
     review::ReviewComment,
 };
 
@@ -103,10 +103,7 @@ impl Core {
                 // 同じサイトを登録し直していたら、上書きしない。
                 if !links.iter().any(|existing| existing.site == link.site) {
                     links.insert(position.min(links.len()), link);
-                    self.settings.credential_links = clean_links(links);
-                    self.browsers
-                        .set_credential_links(&self.settings.credential_links);
-                    return self.save_settings();
+                    return self.set_credential_links(links);
                 }
             }
             UndoAction::RemovedBrowserHost(host) => {
@@ -169,7 +166,10 @@ impl Core {
         if let Some(channel) = self.channels.pop() {
             let position = position.min(self.channels.len());
             self.channels.insert(position, channel);
-            self.show_channel(position, shown);
+            // 戻した所へ移る。ほかの場所を見ていても移るので、無くなった物の代わりを出す `ChannelShown` は使わない。
+            let held = &self.channels[position];
+            shown.show_channel(&held.id, &held.master, self.viewing.focused);
+            self.effects.push(Effect::ChannelOpened(held.id.clone()));
         }
     }
 }

@@ -333,6 +333,13 @@ pub(crate) struct MemoStore {
     revision: Arc<AtomicU64>,
 }
 
+/// 同じ保存先を指すか。
+impl PartialEq for MemoStore {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.conn, &other.conn)
+    }
+}
+
 impl MemoStore {
     /// アプリのデータベースを開きます。表は `Db::open` が作ってあるものとします。
     pub(crate) fn open(path: &Path) -> rusqlite::Result<Self> {

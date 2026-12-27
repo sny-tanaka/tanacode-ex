@@ -60,7 +60,7 @@ pub(crate) use agent::{
     Agent, Answered, ArchivedAgent, Asked, CardPost, CardRef, ChatItem, ChatItems, LOADED_AT,
     MentionNotice, NoticeTarget, PendingElicitation, PendingPermission, PendingQuestion, QueueEnd,
     SecretCard, Stall, ToolRow, ToolState, TurnKind, WaitingSkill, WorkflowView, chat_item, entry,
-    master_note_text, remote_note, short_tokens, started_in_thread, with_master_note,
+    folder_name, master_note_text, remote_note, short_tokens, started_in_thread, with_master_note,
 };
 pub(crate) use agent_tools::AgentAttached;
 #[cfg(test)]
@@ -99,7 +99,7 @@ pub(crate) use delivery::{
 pub(crate) use delivery::{SKILL_HEAD, of_delivery, unmentioned_note};
 #[cfg(test)]
 pub(crate) use events::answers_without_conversation;
-pub(crate) use exports::ExportDialog;
+pub(crate) use exports::{ExportDialog, entries_with_notes};
 pub(crate) use imports::{PhoneImport, import_folder};
 pub(crate) use members::{
     ArchiveCause, Invited, MasterSwapBlock, NamedAgent, RestoreRefusal, later_failure, name_taken,

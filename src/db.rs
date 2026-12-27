@@ -1565,10 +1565,12 @@ impl Db {
         Ok(())
     }
 
-    /// 受け箱の依頼の画像の写し `name` を、画像の名前を持つ所のどれかが指しているか（受け箱・渡らなかった依頼の控え・会話の
-    /// 添付・下書き・予約した投稿・投稿。アーカイブした物も）。中身の読めない行が指していても残せるよう、JSON としてでなく字で
-    /// 探します（名前は英数字と `-` `.` だけ）。
-    pub(crate) fn queued_image_used(&self, name: &str) -> rusqlite::Result<bool> {
+    /// 保存した添付 `name` を、添付の名前を持つ所のどれかが指しているか（受け箱・渡らなかった依頼の控え・会話の添付・
+    /// 下書き・予約した投稿・投稿。アーカイブした物も）。中身の読めない行が指していても残せるよう、JSON として解かずに
+    /// 文字列で探します。元のファイル名の `"` は JSON の中で `\"` になるので、同じ形にしてから探します。
+    pub(crate) fn stored_name_used(&self, name: &str) -> rusqlite::Result<bool> {
+        let quoted = Value::from(name).to_string();
+        let name = &quoted[1..quoted.len() - 1];
         self.conn
             .prepare_cached(
                 "SELECT 1 FROM agent_inbox WHERE instr(data, ?1)

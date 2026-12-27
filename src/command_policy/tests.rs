@@ -884,12 +884,20 @@ fn スクリプトの名前や引数が_release_だけで当たる物は判定�
         "docker compose exec app bash release.sh",
         "ls && bash release.sh | head",
     ] {
+        let checked = place.check(command);
         assert_eq!(
-            place.outcome(command),
+            checked.outcome,
             Outcome::Judge(CommandRisk::ScriptArgument),
             "{command}"
         );
+        // 前の「このセッションで許可」では通さない。
+        assert_eq!(checked.kinds, None, "{command}");
     }
+    // ターミナルに入力する文も同じ。
+    assert_eq!(
+        irreversible_in("bash ~/x/release.sh\n", &place.around),
+        Some(Outcome::Judge(CommandRisk::ScriptArgument))
+    );
 }
 
 #[test]
@@ -927,6 +935,46 @@ fn release_のほかにも公開や反映の根拠があれば人に聞く() {
         place.outcome("bash release.sh; git push --force"),
         Outcome::Human(RewriteRemote)
     ));
+}
+
+/// 前から人に聞いていた物は、`release` のほかの根拠があれば人に聞いたまま。
+#[test]
+fn release_のスクリプトでも公開の根拠があれば人に聞く() {
+    let place = Place::new();
+    for (command, want) in [
+        ("bash release.sh publish_all", Publish),
+        ("bash release.sh deploy:staging", Publish),
+        ("bash release.sh v1.2.0 publish", Publish),
+        ("bash release.sh --publish", Publish),
+        ("bash run.sh 'cargo release'", Publish),
+        ("bash run.sh 'gh release create v1'", Publish),
+        ("bash run.sh 'npm run release'", Publish),
+        ("bash release.sh 'cargo publish --dry-run'", Publish),
+        ("bash node_modules/.bin/semantic-release", Publish),
+        ("node node_modules/.bin/release-it", Publish),
+        ("node node_modules/release-it/bin/release-it.js", Publish),
+        ("sh ./bin/goreleaser release", Publish),
+        ("bash ./bin/cargo-release release", Publish),
+        ("bash release.sh goreleaser release", Publish),
+    ] {
+        assert_eq!(place.outcome(command), Outcome::Human(want), "{command}");
+    }
+}
+
+/// 名前の一部だけで判定に回していた物は、人に聞く形に変えない。
+#[test]
+fn 名前の一部だけの引数は_release_があっても判定のまま() {
+    let place = Place::new();
+    for command in [
+        "bash fn.sh release_notes publish_with_images",
+        "bash run.sh goreleaser publish_all",
+    ] {
+        assert_eq!(
+            place.outcome(command),
+            Outcome::Judge(CommandRisk::ScriptArgument),
+            "{command}"
+        );
+    }
 }
 
 /// 安全な部分のどこに危ない部分を混ぜても、全体を危ない部分の重さで扱う。

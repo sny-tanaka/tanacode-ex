@@ -161,12 +161,7 @@ async fn until(done: impl Fn() -> bool) {
     .expect("待っていた形にならない");
 }
 
-fn alive(pid: i32) -> bool {
-    // SAFETY: kill は引数の値を読むだけ。合図 0 は、まだあるかを確かめるだけ。
-    unsafe { libc::kill(pid, 0) == 0 }
-}
-
-/// まだ動いているか。止め終わった直後は回収を待つだけのプロセスが残り、`alive` が真になることがあるので、
+/// まだ動いているか。止め終わった直後は回収を待つだけのプロセスが残り、`kill(pid, 0)` が成功することがあるので、
 /// それは止まったものとします（`ps` の状態の `Z` と、終了の途中の `E`）。
 fn running(pid: i32) -> bool {
     let output = std::process::Command::new("/bin/ps")

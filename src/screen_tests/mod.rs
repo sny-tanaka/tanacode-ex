@@ -29,8 +29,9 @@ fn frames(app: TanacodeApp) -> Harness<'static, TanacodeApp> {
 fn どの画面と設定のページでも_描くだけでは公開した状態が変わらない() {
     let (mut app, posts, _dir) = app();
     let id = app.core.channels[0].id.clone();
-    app.core.channels[0].post(
-        Member::Agent(app.core.agents[1].key.clone()),
+    let core = &mut *app.core;
+    core.channels[0].post(
+        Member::Agent(core.agents[1].key.clone()),
         "返信".to_owned(),
         Some(posts[0].clone()),
         vec![Member::User],

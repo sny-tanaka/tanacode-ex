@@ -14,8 +14,8 @@ use crate::core::usage::{
 };
 use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Clock,
-    Command, Core, Effect, Failure, Followers, KeptPosts, LastSave, MasterSwapBlock, NewPost,
-    NoticeTarget, OpenConversations, PostChangeError, PostImages, QuitAnswer, SYNC_TICK,
+    Command, Core, CoreSide, Effect, Failure, Followers, KeptPosts, LastSave, MasterSwapBlock,
+    NewPost, NoticeTarget, OpenConversations, PostChangeError, PostImages, QuitAnswer, SYNC_TICK,
     ScheduleChange, Screen, SecretCard, Shown, Stored, ToolRow, ToolState, TurnKind, ViewedPlace,
     WantError, Widening, WorkflowView, aside_title, background_news_text, body_preview,
     command_detail, entry, first_line, head_hidden, local_parts, master_note_text, one_line,
@@ -1036,7 +1036,7 @@ struct AddAgents {
 
 pub(crate) struct TanacodeApp {
     /// 画面から切り離したデータと処理。最初に手放し、非同期の実行環境（`Core::rt`）をほかのフィールドより先に止める。
-    core: Core,
+    core: CoreSide,
     /// コアが公開した状態。コアを直接読む所を、場所ごとにこちらへ替えていく（`crate::core::public`）。
     public: Arc<Public>,
     /// フレームの途中か（公開した状態が、コアより 1 フレーム古くてよい間）。
@@ -1738,7 +1738,7 @@ impl TanacodeApp {
             shown_place: ShownPlace::default(),
             row_heights: virtual_rows::Registry::default(),
             row_heights_epoch: 0,
-            core,
+            core: core.into(),
             public,
             #[cfg(all(test, debug_assertions))]
             drawing: false,
@@ -10142,15 +10142,15 @@ impl TanacodeApp {
 
     /// 開いた直後、まだ何も始めないうちに、前回止まった作業を読みます。
     fn read_stopped_works(&mut self) {
-        for agent in &mut self.core.agents {
+        let core = &mut *self.core;
+        for agent in &mut core.agents {
             if agent.resume_offer {
-                agent.stopped = self
-                    .core
+                agent.stopped = core
                     .scheduled
                     .origin(crate::scheduled::OriginOf::Agent, &agent.key);
             }
         }
-        self.core.note_wakeup_origins();
+        core.note_wakeup_origins();
     }
 
     /// 入力欄の上に、選んでいるエージェントへの予約を並べます（ComposerTray の一覧の箱）。
@@ -38572,9 +38572,10 @@ mod tests {
             .iter()
             .map(|channel| channel.id.clone())
             .collect();
+        let core = &mut *app.core;
         let parts = read_drafts(
-            app.core.db.as_mut(),
-            app.core.post_images_dir.as_deref(),
+            core.db.as_mut(),
+            core.post_images_dir.as_deref(),
             Some(&channel_ids),
         );
         app.drafts = parts.drafts;
@@ -38883,9 +38884,9 @@ mod tests {
         let again = read_saved(Some(&mut db), Some(&live));
         assert!(again.is_open(&post));
         // 起動したとき、もう無い投稿の行（孤児）は片付ける。チャンネルを読めなければ片付けない
-        app.core
-            .saved
-            .save("gone-post", &app.core.channels[0].id.clone(), 0);
+        let core = &mut *app.core;
+        core.saved
+            .save("gone-post", &core.channels[0].id.clone(), 0);
         app.save_saved();
         assert_eq!(read_saved(Some(&mut db), None).all().len(), 2);
         assert_eq!(read_saved(Some(&mut db), Some(&live)).all().len(), 1);
@@ -38957,13 +38958,11 @@ mod tests {
         let user_post =
             app.core.channels[0].post(Member::User, "消す投稿".to_owned(), None, Vec::new());
         let now = store::now_secs();
-        app.core
-            .saved
-            .remind(&user_post, &app.core.channels[0].id.clone(), now, now);
-        app.core.channels[0]
-            .delete(&user_post, &Member::User)
-            .unwrap();
-        app.core.notices.clear();
+        let core = &mut *app.core;
+        core.saved
+            .remind(&user_post, &core.channels[0].id.clone(), now, now);
+        core.channels[0].delete(&user_post, &Member::User).unwrap();
+        core.notices.clear();
         app.saved_tick(now);
         assert!(app.core.notices.is_empty());
         // チャンネルを本当に消すと、その中の印も外す
@@ -39255,8 +39254,9 @@ mod tests {
         let mut app = drafts_app(dir.path(), data.path());
         app.save_channel(0);
         let root = app.core.channels[0].post(Member::User, "税率の件".to_owned(), None, Vec::new());
-        app.core.channels[0].post(
-            Member::Agent(app.core.agents[0].key.clone()),
+        let core = &mut *app.core;
+        core.channels[0].post(
+            Member::Agent(core.agents[0].key.clone()),
             "見ます".to_owned(),
             Some(root.clone()),
             Vec::new(),
@@ -39532,8 +39532,9 @@ mod tests {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         let root = app.core.channels[0].post(Member::User, "税率の件".to_owned(), None, Vec::new());
-        app.core.channels[0].post(
-            Member::Agent(app.core.agents[0].key.clone()),
+        let core = &mut *app.core;
+        core.channels[0].post(
+            Member::Agent(core.agents[0].key.clone()),
             "見ます".to_owned(),
             Some(root.clone()),
             Vec::new(),
@@ -45818,9 +45819,10 @@ mod tests {
         let (mut harness, [source, _], _dir) = quote_screen();
         let app = harness.state_mut();
         app.core.settings.user_name = "me".to_owned();
-        let changed = app.core.channels[0].edit(
+        let core = &mut *app.core;
+        let changed = core.channels[0].edit(
             &source,
-            &Member::Agent(app.core.agents[1].key.clone()),
+            &Member::Agent(core.agents[1].key.clone()),
             "@me 直した元".to_owned(),
         );
         assert_eq!(changed, Ok(true));
@@ -45993,11 +45995,12 @@ mod tests {
         let mut app = ollama_app(dir.path());
         app.invite_new_agent(0, None, Some("front".to_owned()));
         app.core.agents[1].busy = true;
-        app.core.archived_agents.insert(
+        let core = &mut *app.core;
+        core.archived_agents.insert(
             "gone-1".to_owned(),
             ArchivedAgent {
                 name: "gone".to_owned(),
-                channel: app.core.channels[0].id.clone(),
+                channel: core.channels[0].id.clone(),
                 icon: None,
                 departed: true,
                 left_at: store::now_secs(),
@@ -48014,9 +48017,8 @@ mod tests {
         shrink_to(&mut app.core.channels[0], first);
         if saved {
             let id = app.core.channels[0].id.clone();
-            app.core
-                .saved_posts
-                .insert(id, app.core.channels[0].posts.rev());
+            let core = &mut *app.core;
+            core.saved_posts.insert(id, core.channels[0].posts.rev());
         }
     }
 
@@ -50112,15 +50114,15 @@ mod tests {
         assert!(app.open_thread.is_none());
         // 送り口を外したので、次に送ると糸を立て直す。もう一度止まった形にする。
         app.core.window.stop_thread_for_test();
-        app.core
-            .window
+        let core = &mut *app.core;
+        core.window
             .pretend_sent_for_test(crate::post_window::Job::Widen(
                 crate::post_window::WidenJob {
                     channel: id.clone(),
                     from: 200,
                     to: 800,
-                    since: app.core.edit_seq,
-                    generation: app.core.window_generation,
+                    since: core.edit_seq,
+                    generation: core.window_generation,
                 },
             ));
         assert!(app.core.window.widening(&id));
@@ -60697,26 +60699,25 @@ mod tests {
         let index = app.core.agents.len() - 1;
         let key = app.core.agents[index].key.clone();
         // 動いている間に届いたメンションが、受け箱に残っている
-        app.core.agents[index]
-            .inbox
-            .push_back(crate::store::Delivery {
-                parts: Default::default(),
-                header: String::new(),
-                text: "見てください".to_owned(),
-                prompt: "見てください".to_owned(),
-                channel: app.core.channels[0].id.clone(),
-                post: "p".to_owned(),
-                images: Vec::new(),
-                after_update: false,
-                grant: None,
-                skill: None,
-                typed_shown: false,
-                mcp_prompt: None,
-                mcp_resources: Vec::new(),
-                read_posts: Vec::new(),
-                quotes: Vec::new(),
-                reason: DeliveryReason::Mention,
-            });
+        let core = &mut *app.core;
+        core.agents[index].inbox.push_back(crate::store::Delivery {
+            parts: Default::default(),
+            header: String::new(),
+            text: "見てください".to_owned(),
+            prompt: "見てください".to_owned(),
+            channel: core.channels[0].id.clone(),
+            post: "p".to_owned(),
+            images: Vec::new(),
+            after_update: false,
+            grant: None,
+            skill: None,
+            typed_shown: false,
+            mcp_prompt: None,
+            mcp_resources: Vec::new(),
+            read_posts: Vec::new(),
+            quotes: Vec::new(),
+            reason: DeliveryReason::Mention,
+        });
         app.archive_agent(index);
         drop(app);
         let mut app = open_store(dir.path(), data.path());

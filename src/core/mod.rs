@@ -41,6 +41,7 @@ mod resumes;
 mod schedule;
 mod sending;
 mod settings;
+mod side;
 mod start;
 mod steering;
 mod step;
@@ -141,6 +142,7 @@ pub(crate) use sending::{
     Attachment, Called, Placed, QUEUE_HEAD, Written, persona_tools, with_pastes,
 };
 pub(crate) use settings::StampDraft;
+pub(crate) use side::CoreSide;
 pub(crate) use start::MAX_TITLE_CHARS;
 #[cfg(test)]
 pub(crate) use start::{PLAN_MODE_REMOVED_NOTE, SetupBlock, with_plan_mode_note};

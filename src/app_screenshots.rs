@@ -937,12 +937,13 @@ fn coder_conversation(app: &mut TanacodeApp) -> usize {
     let root_post = post_id(app, "`src/tax.ts` を直しました");
     app.select_agent(coder);
     let label = "Claude Code · claude-sonnet-5-5".to_owned();
-    let agent = &mut app.core.agents[coder];
+    let core = &mut *app.core;
+    let agent = &mut core.agents[coder];
     agent.items.push(ChatItem::Mention {
         header: "#invoice で @master から".to_owned(),
         text: "@coder `src/tax.ts` を、決め打ちの 8% から設定で変えられるようにしてください。"
             .to_owned(),
-        post: Some((app.core.channels[0].id.clone(), root_post)),
+        post: Some((core.channels[0].id.clone(), root_post)),
     });
     agent.busy = true;
     agent.run_started = Some(0.0);
@@ -5183,8 +5184,9 @@ fn failed_compaction(app: &mut TanacodeApp, manual: bool, offer: bool) {
     let tx = app.core.agents[coder].tx.clone();
     let mut events = Vec::new();
     if manual {
-        app.core.agents[coder].items.push(ChatItem::Notice {
-            text: app.core.l.t("compact_requested"),
+        let core = &mut *app.core;
+        core.agents[coder].items.push(ChatItem::Notice {
+            text: core.l.t("compact_requested"),
             kind: NoticeKind::Compacted,
         });
         events.push(compact::Event::Started(compact::Trigger::Manual));
@@ -5321,9 +5323,10 @@ fn screenshots_update_wait() {
             crate::update_wait::AfterWait::Relaunch,
         ));
         // 待つ間に入力欄から送り、アップデートのあとに送るよう取っておいた依頼。
-        app.core.agents[coder].inbox.push_back(Delivery {
+        let core = &mut *app.core;
+        core.agents[coder].inbox.push_back(Delivery {
             parts: Default::default(),
-            header: app.core.l.t("update_queued_header"),
+            header: core.l.t("update_queued_header"),
             text: "テストも足して".to_owned(),
             prompt: "テストも足して".to_owned(),
             channel: String::new(),
@@ -5380,10 +5383,11 @@ fn thinking_conversation(app: &mut TanacodeApp, open: bool) {
     let root_post = post_id(app, "`src/tax.ts` を直しました");
     let coder = index_of(app, "coder");
     app.select_agent(coder);
-    app.core.agents[coder].items.push(ChatItem::Mention {
+    let core = &mut *app.core;
+    core.agents[coder].items.push(ChatItem::Mention {
         header: "#invoice で @master から".to_owned(),
         text: "@coder `src/tax.ts` の税率を設定で変えられるようにしてください。".to_owned(),
-        post: Some((app.core.channels[0].id.clone(), root_post)),
+        post: Some((core.channels[0].id.clone(), root_post)),
     });
     app.core.agents[coder].current_label = "Claude Code · claude-sonnet-5-5".to_owned();
     let tool = |id: &str, name: &str, kind: ToolKind, summary: &str| UiEvent::ToolStarted {

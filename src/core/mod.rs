@@ -136,7 +136,7 @@ pub(crate) use quotes::{People, QuoteView, Rows, for_phone, row_name};
 pub(crate) use resumes::usage_limit_notice;
 pub(crate) use schedule::{ScheduleChange, usage_resume_times};
 pub(crate) use sending::{
-    Attachment, Called, Placed, QUEUE_HEAD, Written, persona_tools, with_pastes,
+    Attachment, Called, Placed, QUEUE_HEAD, SCHEDULED_HEAD, Written, persona_tools, with_pastes,
 };
 pub(crate) use settings::StampDraft;
 pub(crate) use side::CoreSide;

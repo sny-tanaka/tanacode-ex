@@ -71,6 +71,8 @@ enum Sent {
 
 /// 順番を待つ依頼に添えた画像の写しの頭（始めたら消す）。
 pub(crate) const QUEUE_HEAD: &str = "queued";
+/// 予約した投稿に添えた物の頭（投稿した後も、投稿が同じ名前を指す）。
+pub(crate) const SCHEDULED_HEAD: &str = "scheduled";
 
 /// 入力欄に添えた物。
 #[derive(Clone, Debug, PartialEq, Eq)]

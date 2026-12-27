@@ -6,6 +6,18 @@ use super::*;
 use egui::accesskit::Role;
 use egui_kittest::kittest::Queryable;
 
+impl TanacodeApp {
+    /// エージェントを 1 人追加し、その位置をその場で返します。
+    pub(crate) fn add_member(
+        &mut self,
+        channel: usize,
+        template: Option<&str>,
+        name: Option<String>,
+    ) -> Option<usize> {
+        self.on_core(|core| core.add_member(channel, template, name))
+    }
+}
+
 /// 接続とチャンネルが 1 つずつあり、`data` に保存する英語の画面。接続先には通信しない。
 fn settings_app(dir: &Path, data: &Path, page: SettingsPage) -> TanacodeApp {
     let settings = Settings {
@@ -34,6 +46,7 @@ fn settings_app(dir: &Path, data: &Path, page: SettingsPage) -> TanacodeApp {
         .build()
         .unwrap();
     app.settings_page = Some(page);
+    app.update_public();
     app
 }
 
@@ -424,4 +437,185 @@ fn 変更中のエージェント定義が削除されても_直した内容を�
     harness.state_mut().delete_template(&id);
     harness.run_steps(3);
     assert!(harness.state().agent_profile.is_none());
+}
+
+fn save_definition(ticket: u64, template: StoredTemplate, new: bool) -> Command {
+    Command::Settings(SettingsCommand::SaveTemplate {
+        ticket,
+        template: Box::new(template),
+        new,
+    })
+}
+
+#[test]
+fn 削除済みの接続を保存すると_作り直さず入力を残し_もう一度保存すると新しく追加する() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::Connections);
+    // 保存を頼む直前に、エージェントのツールなどで削除された。
+    let form = edit_form(Some("compatible"), "Renamed");
+    let ticket = app.saves.begin(SaveForm::Connection);
+    app.on_core(|core| core.drop_connection("compatible", &Shown::default()).ok());
+    app.request(Command::Settings(SettingsCommand::SaveConnection {
+        ticket,
+        draft: Box::new(form.draft()),
+    }));
+    app.connection_form = Some(form);
+    let mut harness = harness(app);
+    assert!(harness.state().core.settings.connections.is_empty());
+    let form = harness.state().connection_form.as_ref().unwrap();
+    assert_eq!((form.name.as_str(), &form.editing), ("Renamed", &None));
+    harness.get_by_label("This connection was removed. Saving adds it as a new connection.");
+    click(&mut harness, "Save");
+    assert!(harness.state().connection_form.is_none());
+    let connections = saved(data.path()).connections;
+    assert_eq!(connections.len(), 1);
+    assert_eq!(connections[0].name, "Renamed");
+    assert_ne!(connections[0].id, "compatible");
+}
+
+#[test]
+fn 削除済みの接続を保存しても_入力したキーをキーチェーンに書かない() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::Connections);
+    let form = ConnectionForm {
+        kind: ProviderKind::OpenAI,
+        key: "sk-test".to_owned(),
+        ..edit_form(Some("removed-connection"), "Gone")
+    };
+    assert!(app.save_connection(&form).is_err());
+    assert_eq!(provider::saved_key("removed-connection"), None);
+}
+
+#[test]
+fn 削除済みの定義の変更は保存せず_新しい定義は保存する() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::Templates);
+    app.request(save_definition(1, definition("gone"), false));
+    assert!(app.core.templates.is_empty());
+    app.request(save_definition(2, definition("made"), true));
+    assert_eq!(app.core.templates.len(), 1);
+}
+
+#[test]
+fn 保存の結果を待つ間は_続けて押しても_1_つだけ追加する() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::Connections);
+    app.connection_form = Some(edit_form(None, "Local"));
+    // 前のフレームで保存を頼み、まだ結果が届いていない。
+    app.saves.begin(SaveForm::Connection);
+    let mut harness = harness(app);
+    click(&mut harness, "Save");
+    assert_eq!(harness.state().core.settings.connections.len(), 1);
+    assert!(harness.state().connection_form.is_some());
+}
+
+#[test]
+fn 開き直したダイアログは_前の保存の結果で閉じない() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::Templates);
+    app.store_template(definition("first"));
+    let ticket = app.saves.begin(SaveForm::Definition);
+    app.request(save_definition(ticket, definition("second"), false));
+    // 結果が届く前に閉じて、開き直した。
+    app.update_public();
+    app.open_agent_profile("definition");
+    let harness = harness(app);
+    assert_eq!(harness.state().core.templates[0].name, "second");
+    assert!(harness.state().agent_profile.is_some());
+}
+
+#[test]
+fn 接続のキーは_操作の_debug_にも公開した状態にも出ない() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::Connections);
+    let form = ConnectionForm {
+        kind: ProviderKind::OpenAI,
+        key: "sk-himitsu".to_owned(),
+        ..edit_form(None, "Work")
+    };
+    let command = Command::Settings(SettingsCommand::SaveConnection {
+        ticket: 1,
+        draft: Box::new(form.draft()),
+    });
+    assert!(!format!("{command:?}").contains("himitsu"));
+    app.save_connection(&form).unwrap();
+    let id = app.core.settings.connections[1].id.clone();
+    let public = app.snapshot();
+    assert!(!format!("{:?}", public.settings).contains("himitsu"));
+    provider::remove_key(&id).unwrap();
+}
+
+#[test]
+fn チャンネルとエージェントの編集は_使えない名前なら入力を残す() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::General);
+    app.settings_page = None;
+    let channel = app.core.channels[0].id.clone();
+    app.open_channel_edit(0);
+    app.channel_edit.as_mut().unwrap().name = "bad name".to_owned();
+    let mut harness = harness(app);
+    harness.get_by_label("Save").click();
+    harness.run_steps(3);
+    let editing = harness.state().channel_edit.as_ref().unwrap();
+    assert_eq!(
+        (editing.name.as_str(), editing.problem),
+        ("bad name", Some("channel_name_invalid"))
+    );
+    harness.state_mut().channel_edit.as_mut().unwrap().name = "renamed".to_owned();
+    harness.run_steps(3);
+    harness.get_by_label("Save").click();
+    harness.run_steps(3);
+    assert!(harness.state().channel_edit.is_none());
+    let renamed = harness.state().core.channel_index(&channel).unwrap();
+    assert_eq!(harness.state().core.channels[renamed].name, "renamed");
+
+    let agent = Member::Agent(harness.state().core.agents[0].key.clone());
+    let name = harness.state().core.agents[0].name.clone();
+    harness.state_mut().open_profile(agent);
+    harness.state_mut().profile.as_mut().unwrap().1 = "bad name".to_owned();
+    harness.run_steps(6);
+    harness.get_by_label("Save").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().core.agents[0].name, name);
+    let typed = harness.state().profile.as_ref().map(|open| open.1.as_str());
+    assert_eq!(typed, Some("bad name"));
+}
+
+#[test]
+fn 消えた相手への操作は_ほかのエージェントとチャンネルを変えない() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = settings_app(dir.path(), data.path(), SettingsPage::General);
+    app.store_template(definition("reviewer"));
+    let names = |app: &TanacodeApp| {
+        let agents = app.core.agents.iter().map(|agent| agent.name.clone());
+        let channels = app.core.channels.iter();
+        let channels = channels.map(|channel| (channel.name.clone(), channel.master_hears_all));
+        (agents.collect::<Vec<_>>(), channels.collect::<Vec<_>>())
+    };
+    let before = names(&app);
+    let gone = || "gone".to_owned();
+    for command in [
+        SettingsCommand::RenameAgent {
+            ticket: 1,
+            agent: gone(),
+            name: "other".to_owned(),
+        },
+        SettingsCommand::SaveChannel {
+            ticket: 2,
+            channel: gone(),
+            name: "other".to_owned(),
+            workspace: None,
+        },
+        SettingsCommand::SetMasterHearsAll {
+            channel: gone(),
+            on: true,
+        },
+        SettingsCommand::AddFromTemplate {
+            channel: gone(),
+            template: "definition".to_owned(),
+        },
+    ] {
+        app.request(Command::Settings(command));
+    }
+    assert_eq!(names(&app), before);
 }

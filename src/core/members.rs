@@ -13,7 +13,7 @@ use crate::{
     worktree,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -95,6 +95,69 @@ fn close_past_plans(
     )
 }
 
+/// 名前の重なりを調べる相手。
+pub(crate) struct NamedAgent<'a> {
+    pub key: &'a str,
+    pub name: &'a str,
+    pub channel: &'a str,
+    pub archived: bool,
+}
+
+/// `Core::name_taken` の中身（`except` はエージェントの ID）。画面は、公開した状態で調べます。
+pub(crate) fn name_taken<'a>(
+    (name, channel): (&str, &str),
+    except: Option<&str>,
+    user: &str,
+    agents: impl Iterator<Item = NamedAgent<'a>>,
+    archived: &HashMap<String, ArchivedAgent>,
+) -> bool {
+    let mut kept = false;
+    let mut used = false;
+    for agent in agents {
+        if Some(agent.key) == except {
+            kept |= agent.name == name;
+        } else {
+            used |= !agent.archived && agent.channel == channel && agent.name == name;
+        }
+    }
+    name == user
+        || (!kept && channel::same_name(name, user))
+        || used
+        // 消したエージェント（名簿）の名前は取っておかない（戻せないので、新しいエージェントに使ってよい）。
+        || archived.iter().any(|(key, agent)| {
+            !agent.departed
+                && agent.channel == channel
+                && agent.name == name
+                && except != Some(key.as_str())
+        })
+}
+
+/// エージェントをチャンネルのマスターにできるか（`Core::master_swap_check` の中身）。`busy` は、そのエージェントか今の
+/// マスターが作業中か。`preparing` は、worktree を用意している途中か。
+pub(crate) fn swap_check(
+    channel: &Channel,
+    agent: &NamedAgent<'_>,
+    busy: bool,
+    preparing: bool,
+) -> Option<Result<(), MasterSwapBlock>> {
+    if channel.archived
+        || agent.archived
+        || agent.channel != channel.id
+        || channel.master == agent.key
+        || !channel.members.iter().any(|member| member == agent.key)
+    {
+        return None;
+    }
+    // 走っている作業には、前の役目の指示とツールが残る。どちらかが作業中なら、終わるまで待ってもらう。
+    Some(if busy {
+        Err(MasterSwapBlock::Busy)
+    } else if preparing {
+        Err(MasterSwapBlock::Preparing)
+    } else {
+        Ok(())
+    })
+}
+
 impl Core {
     /// チャンネル（ID）の中で、まだ使っていないエージェントの名前（claude、claude-2、…）。
     pub(crate) fn next_agent_name(&self, channel: &str) -> String {
@@ -115,22 +178,18 @@ impl Core {
     /// 全角と半角の違いを除いて比べる（`channel::same_name`）。ただし `except` のエージェントが今の名前のままなら、以前のバージョンから
     /// 自分と似た名前でも使い続けられる。
     pub(crate) fn name_taken(&self, name: &str, channel: &str, except: Option<usize>) -> bool {
-        let kept = except.is_some_and(|index| self.agents[index].name == name);
-        name == self.user_name()
-            || (!kept && channel::same_name(name, self.user_name()))
-            || self.agents.iter().enumerate().any(|(index, agent)| {
-                Some(index) != except
-                    && !agent.archived
-                    && agent.channel == channel
-                    && agent.name == name
-            })
-            // 消したエージェント（名簿）の名前は取っておかない（戻せないので、新しいエージェントに使ってよい）。
-            || self.archived_agents.iter().any(|(key, agent)| {
-                !agent.departed
-                    && agent.channel == channel
-                    && agent.name == name
-                    && except.is_none_or(|index| self.agents[index].key != *key)
-            })
+        name_taken(
+            (name, channel),
+            except.map(|index| self.agents[index].key.as_str()),
+            self.user_name(),
+            self.agents.iter().map(|agent| NamedAgent {
+                key: &agent.key,
+                name: &agent.name,
+                channel: &agent.channel,
+                archived: agent.archived,
+            }),
+            &self.archived_agents,
+        )
     }
 
     /// エージェントの名前として使えるか確かめ、使えなければ理由を返します。
@@ -479,25 +538,17 @@ impl Core {
     ) -> Option<Result<(), MasterSwapBlock>> {
         let target = &self.agents[agent];
         let channel = &self.channels[channel];
-        if channel.archived
-            || target.archived
-            || target.channel != channel.id
-            || channel.master == target.key
-            || !channel.members.contains(&target.key)
-        {
-            return None;
-        }
-        // 走っている作業には、前の役目の指示とツールが残る。どちらかが作業中なら、終わるまで待ってもらう。
         let old_busy = self
             .agent_index(&channel.master)
             .is_some_and(|old| self.agents[old].busy);
-        if target.busy || old_busy {
-            return Some(Err(MasterSwapBlock::Busy));
-        }
-        if self.preparing_worktrees.contains(&target.key) {
-            return Some(Err(MasterSwapBlock::Preparing));
-        }
-        Some(Ok(()))
+        let named = NamedAgent {
+            key: &target.key,
+            name: &target.name,
+            channel: &target.channel,
+            archived: target.archived,
+        };
+        let preparing = self.preparing_worktrees.contains(&target.key);
+        swap_check(channel, &named, target.busy || old_busy, preparing)
     }
 
     /// チャンネルマスターを `agent` に交代し、前のマスター（キー）を返します。交代の操作を出さない相手なら `None`、

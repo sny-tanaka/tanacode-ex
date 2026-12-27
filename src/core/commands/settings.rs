@@ -5,20 +5,96 @@ use crate::{
     archive_retention::Retention,
     avatar_id::Avatar,
     channel::Member,
-    core::{Core, Effect, Failure, Shown},
+    core::{ChannelDraft, Core, Effect, Failure, InviteChoice, Shown, agent_settings},
+    import::ImportDialog,
     onepassword::CredentialLink,
+    persona::Persona,
     provider,
     settings::{ConnectionProfile, JudgeModel, ProfileColor, ServerSettings},
     store::StoredTemplate,
     tool_groups::{self, ToolGroup},
 };
+use std::path::PathBuf;
 
 #[derive(Debug)]
 pub(crate) enum SettingsCommand {
-    /// エージェント定義を保存する（同じ ID なら置き換える）。
-    SaveTemplate(Box<StoredTemplate>),
+    /// エージェント定義を保存する。結果は [`SettingsEffect::Saved`] で返す。
+    SaveTemplate {
+        ticket: u64,
+        template: Box<StoredTemplate>,
+        /// 新しく追加するか。偽なら、もう削除されていれば保存しない。
+        new: bool,
+    },
     DeleteTemplate {
         id: String,
+    },
+    /// エージェントの今の設定を、エージェント定義として残す。
+    SaveAsTemplate {
+        agent: String,
+    },
+    /// エージェントの設定を、編集のダイアログで開く。
+    EditAgent {
+        agent: String,
+    },
+    /// エージェントの設定を保存する。結果は [`SettingsEffect::Saved`] で返す。
+    SaveAgent {
+        ticket: u64,
+        agent: String,
+        edited: Box<StoredTemplate>,
+    },
+    RenameAgent {
+        ticket: u64,
+        agent: String,
+        name: String,
+    },
+    /// エージェント定義から、チャンネルにエージェントを 1 人追加する。
+    AddFromTemplate {
+        channel: String,
+        template: String,
+    },
+    /// 「エージェントを追加」で選んだ物から、チャンネルにエージェントを 1 人追加する。結果は
+    /// [`SettingsEffect::MemberAdded`] で返す。
+    AddMember {
+        channel: String,
+        member: NewMember,
+    },
+    /// チャンネルを作る。結果は [`SettingsEffect::Saved`] か [`SettingsEffect::ChannelRefused`] で返す。
+    CreateChannel {
+        ticket: u64,
+        draft: Box<ChannelDraft>,
+    },
+    /// チャンネルの名前と作業フォルダを変える。結果は `CreateChannel` と同じ。
+    SaveChannel {
+        ticket: u64,
+        channel: String,
+        name: String,
+        workspace: Option<PathBuf>,
+    },
+    SetChannelFolder {
+        channel: String,
+        path: PathBuf,
+    },
+    /// マスターが、メンションの無い投稿にも反応するか。
+    SetMasterHearsAll {
+        channel: String,
+        on: bool,
+    },
+    MakeMaster {
+        channel: String,
+        agent: String,
+    },
+    /// 既存の会話の取り込みを開き、接続の候補を探し始める。開いていれば、探し直す。
+    OpenImport {
+        connection: String,
+        channel: String,
+    },
+    CloseImport,
+    /// 選んだ会話を取り込む。
+    BeginImport {
+        /// ダイアログの世代。開き直した後に届いたら、何もしない。
+        generation: u64,
+        conversation: String,
+        channel: String,
     },
     /// 設定を 1 つ変える。
     Change(SettingChange),
@@ -61,6 +137,15 @@ pub(crate) enum SettingsCommand {
     CheckPlugins,
     /// スマホへ知らせを送る送り口（リモート操作がオフなら `None`）。
     SetPushSender(Option<tokio::sync::mpsc::Sender<crate::remote_push::Notice>>),
+}
+
+/// チャンネルに追加するエージェントの元。
+#[derive(Clone, Debug)]
+pub(crate) enum NewMember {
+    /// エージェント定義（ID）。
+    Template(String),
+    /// 作業フォルダの人格。
+    Persona(Box<Persona>),
 }
 
 /// 秘密の値。ログに残らないよう、`Debug` で中身を出しません。
@@ -175,6 +260,15 @@ pub(crate) enum SettingsEffect {
         ticket: u64,
         result: Result<(), SaveRefusal>,
     },
+    /// チャンネルを作らなかったか、変えなかった理由（文言のキー）。
+    ChannelRefused { ticket: u64, problem: &'static str },
+    /// チャンネル（ID）にエージェントを追加した（名前）か、追加できなかった理由。
+    MemberAdded {
+        channel: String,
+        result: Result<String, String>,
+    },
+    /// 編集のダイアログに出す、エージェントの今の設定（ID はエージェントの物）。
+    AgentRead(Box<StoredTemplate>),
     /// リモート操作の設定が変わったので、待ち受けを始め直す。
     RemoteChanged,
 }
@@ -186,8 +280,127 @@ impl Core {
         shown: &mut Shown,
     ) -> Result<(), Failure> {
         match command {
-            SettingsCommand::SaveTemplate(template) => self.save_template(*template),
+            SettingsCommand::SaveTemplate {
+                ticket,
+                template,
+                new,
+            } => self.submit_template(ticket, *template, new),
             SettingsCommand::DeleteTemplate { id } => self.delete_template(&id),
+            SettingsCommand::SaveAsTemplate { agent } => {
+                if let Some(index) = self.agent_index(&agent) {
+                    self.save_as_template(index);
+                }
+                Ok(())
+            }
+            SettingsCommand::EditAgent { agent } => {
+                if let Some(index) = self.agent_index(&agent) {
+                    let settings = Box::new(agent_settings(&self.agents[index]));
+                    self.reply(SettingsEffect::AgentRead(settings));
+                }
+                Ok(())
+            }
+            SettingsCommand::SaveAgent {
+                ticket,
+                agent,
+                edited,
+            } => {
+                let result = self.save_agent_edit(&agent, &edited);
+                self.reply(SettingsEffect::Saved { ticket, result });
+                Ok(())
+            }
+            SettingsCommand::RenameAgent {
+                ticket,
+                agent,
+                name,
+            } => {
+                let result = self.agent_to_change(&agent, &name).map(|index| {
+                    self.rename_agent(index, &name);
+                });
+                self.reply(SettingsEffect::Saved { ticket, result });
+                Ok(())
+            }
+            SettingsCommand::AddFromTemplate { channel, template } => {
+                self.add_from_template(&channel, &template);
+                Ok(())
+            }
+            SettingsCommand::AddMember { channel, member } => {
+                self.add_new_member(channel, member);
+                Ok(())
+            }
+            SettingsCommand::CreateChannel { ticket, draft } => {
+                let made = self.make_channel(&draft).map(|index| {
+                    let id = self.channels[index].id.clone();
+                    self.effects.push(Effect::ChannelOpened(id));
+                });
+                self.reply_channel(ticket, made);
+                Ok(())
+            }
+            SettingsCommand::SaveChannel {
+                ticket,
+                channel,
+                name,
+                workspace,
+            } => {
+                let saved = match self.channel_index(&channel) {
+                    Some(index) => self.apply_channel_edit(index, &name, workspace, shown),
+                    None => Err("channel_gone"),
+                };
+                self.reply_channel(ticket, saved);
+                Ok(())
+            }
+            SettingsCommand::SetChannelFolder { channel, path } => {
+                if let Some(index) = self.channel_index(&channel) {
+                    self.set_channel_folder(index, path, shown);
+                }
+                Ok(())
+            }
+            SettingsCommand::SetMasterHearsAll { channel, on } => {
+                if let Some(index) = self.channel_index(&channel) {
+                    self.set_master_hears_all(index, on);
+                }
+                Ok(())
+            }
+            SettingsCommand::MakeMaster { channel, agent } => {
+                let agent = self.agent_index(&agent);
+                if let Some((channel, agent)) = self.channel_index(&channel).zip(agent) {
+                    self.make_master_with_undo(channel, agent);
+                }
+                Ok(())
+            }
+            SettingsCommand::OpenImport {
+                connection,
+                channel,
+            } => {
+                let generation = self.next_import_generation();
+                let mut dialog = ImportDialog {
+                    channel,
+                    ..Default::default()
+                };
+                dialog.restart(connection, generation);
+                *self.imports.mac = Some(dialog);
+                self.start_import_list(generation);
+                Ok(())
+            }
+            SettingsCommand::CloseImport => {
+                *self.imports.mac = None;
+                Ok(())
+            }
+            SettingsCommand::BeginImport {
+                generation,
+                conversation,
+                channel,
+            } => {
+                let is_current = |dialog: &ImportDialog| dialog.generation == generation;
+                if self.imports.mac.as_ref().is_some_and(is_current)
+                    && let Some(mut dialog) = self.imports.mac.take()
+                {
+                    dialog.selected = Some(conversation);
+                    dialog.channel = channel;
+                    self.begin_import(&mut dialog, Some(shown));
+                    *self.imports.mac = Some(dialog);
+                }
+                Ok(())
+            }
             SettingsCommand::Change(change) => self.change_setting(change, shown),
             SettingsCommand::RenameUser { name } => {
                 self.rename_user(&name);
@@ -199,7 +412,7 @@ impl Core {
             }
             SettingsCommand::SaveConnection { ticket, draft } => {
                 let result = self.save_connection(&draft);
-                self.reply_saved(ticket, result);
+                self.reply(SettingsEffect::Saved { ticket, result });
                 Ok(())
             }
             SettingsCommand::RemoveConnection { id } => self.drop_connection(&id, shown),
@@ -249,9 +462,100 @@ impl Core {
         }
     }
 
-    fn reply_saved(&mut self, ticket: u64, result: Result<(), SaveRefusal>) {
-        let effect = SettingsEffect::Saved { ticket, result };
+    fn reply(&mut self, effect: SettingsEffect) {
         self.effects.push(Effect::Settings(effect));
+    }
+
+    fn reply_channel(&mut self, ticket: u64, result: Result<(), &'static str>) {
+        self.reply(match result {
+            Ok(()) => SettingsEffect::Saved {
+                ticket,
+                result: Ok(()),
+            },
+            Err(problem) => SettingsEffect::ChannelRefused { ticket, problem },
+        });
+    }
+
+    /// エージェント定義を保存し、結果を返します。書けなくても、開いている間は新しい内容を使い、失敗を知らせます。
+    fn submit_template(
+        &mut self,
+        ticket: u64,
+        template: StoredTemplate,
+        new: bool,
+    ) -> Result<(), Failure> {
+        if !new && self.template(&template.id).is_none() {
+            let refusal = SaveRefusal {
+                reason: self.l.t("template_gone"),
+                gone: true,
+            };
+            self.reply(SettingsEffect::Saved {
+                ticket,
+                result: Err(refusal),
+            });
+            return Ok(());
+        }
+        let written = self.save_template(template);
+        if written.is_ok() && !new {
+            self.succeed(self.l.t("saved"));
+        }
+        self.reply(SettingsEffect::Saved {
+            ticket,
+            result: Ok(()),
+        });
+        written
+    }
+
+    /// 名前を `name` に変えるエージェントの位置。もういないか、使えない名前なら、理由を返します。
+    fn agent_to_change(&self, agent: &str, name: &str) -> Result<usize, SaveRefusal> {
+        let Some(index) = self.agent_index(agent) else {
+            return Err(SaveRefusal {
+                reason: self.l.t("agent_gone"),
+                gone: true,
+            });
+        };
+        let name = name.trim().trim_start_matches('@');
+        self.check_name(name, &self.agents[index].channel, Some(index))?;
+        Ok(index)
+    }
+
+    fn save_agent_edit(&mut self, agent: &str, edited: &StoredTemplate) -> Result<(), SaveRefusal> {
+        let index = self.agent_to_change(agent, &edited.name)?;
+        self.apply_agent_edit(index, edited);
+        Ok(())
+    }
+
+    fn add_from_template(&mut self, channel: &str, template: &str) {
+        let Some(channel) = self.channel_index(channel) else {
+            self.refuse(self.l.t("channel_gone"));
+            return;
+        };
+        if let Some(index) = self.add_member(channel, Some(template), None) {
+            let text = self
+                .l
+                .t("agent_profile_added")
+                .replace("{name}", &self.agents[index].name)
+                .replace("{channel}", &self.channels[channel].name);
+            self.succeed(text);
+        }
+    }
+
+    fn add_new_member(&mut self, channel: String, member: NewMember) {
+        let added = match (self.channel_index(&channel), member) {
+            (None, _) => Err(self.l.t("channel_gone")),
+            (Some(index), NewMember::Template(id)) => {
+                self.add_choice(index, &InviteChoice::Template(id), &[])
+            }
+            (Some(index), NewMember::Persona(persona)) => {
+                self.add_choice(index, &InviteChoice::Persona(0), &[*persona])
+            }
+        };
+        let result = added.map(|invited| {
+            if invited.shared {
+                self.warn(self.l.t("worktree_not_repo"));
+            }
+            self.agents[invited.index].name.clone()
+        });
+        self.reply(SettingsEffect::MemberAdded { channel, result });
     }
 
     /// 接続の入力を保存します（キーはキーチェーンへ）。新しい接続で、既定がまだ無ければ既定にします。

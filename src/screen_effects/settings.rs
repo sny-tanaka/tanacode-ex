@@ -27,10 +27,36 @@ impl TanacodeApp {
             }
             SettingsEffect::JudgeModelChosen => self.judge_connection_pending = None,
             SettingsEffect::Saved { ticket, result } => {
-                if let Some(form) = self.saves.finish(ticket) {
-                    self.show_saved(form, result);
+                match (self.saves.finish(ticket), result) {
+                    (Some(form), result) => self.show_saved(form, result),
+                    // 欄を開き直していても、保存できなかったことは知らせる。
+                    (None, Err(refusal)) => self.notify_error(refusal.reason),
+                    (None, Ok(())) => {}
                 }
             }
+            SettingsEffect::ChannelRefused { ticket, problem } => match self.saves.finish(ticket) {
+                Some(SaveForm::ChannelDraft) if let Some(draft) = &mut self.channel_draft => {
+                    draft.problem = Some(problem);
+                }
+                Some(SaveForm::ChannelEdit) if let Some(edit) = &mut self.channel_edit => {
+                    edit.problem = Some(problem);
+                }
+                _ => self.notify_error(self.public.l.t(problem)),
+            },
+            SettingsEffect::MemberAdded { channel, result } => {
+                let adding = self.add_agents.as_mut();
+                match (adding.filter(|adding| adding.channel == channel), result) {
+                    // 作れなかった理由はダイアログの中だけに出す（トーストには出さない）。
+                    (Some(adding), Ok(name)) => {
+                        adding.added.push(name);
+                        adding.error = None;
+                    }
+                    (Some(adding), Err(reason)) => adding.error = Some(reason),
+                    (None, Ok(_)) => {}
+                    (None, Err(reason)) => self.notify_error(reason),
+                }
+            }
+            SettingsEffect::AgentRead(settings) => self.show_agent_edit(*settings),
             SettingsEffect::RemoteChanged => self.apply_remote(),
         }
     }
@@ -49,7 +75,37 @@ impl TanacodeApp {
                 }
                 None => self.notify_error(refusal.reason),
             },
-            _ => {}
+            (SaveForm::Definition, Ok(())) => {
+                let profile = self.agent_profile.take();
+                // チャンネルを作るダイアログから来たなら、作った定義をマスターに選んで戻る。
+                if let Some(made) = profile.and_then(|profile| profile.draft)
+                    && let Some(draft) = &mut self.channel_draft
+                    && draft.master.is_none()
+                {
+                    draft.master = Some(made.id);
+                }
+            }
+            (SaveForm::Definition, Err(refusal)) => {
+                let edited = self
+                    .agent_profile
+                    .as_mut()
+                    .and_then(|profile| Some((profile.editing.take()?, profile)));
+                match edited {
+                    Some((edited, profile)) => profile.keep_as_new(edited, refusal.reason),
+                    None => self.notify_error(refusal.reason),
+                }
+            }
+            (SaveForm::Agent, Ok(())) => self.agent_edit = None,
+            (SaveForm::ChannelDraft, Ok(())) => self.channel_draft = None,
+            (SaveForm::ChannelEdit, Ok(())) => self.channel_edit = None,
+            (SaveForm::Profile, Ok(())) => self.profile = None,
+            (
+                SaveForm::Agent
+                | SaveForm::ChannelDraft
+                | SaveForm::ChannelEdit
+                | SaveForm::Profile,
+                Err(refusal),
+            ) => self.notify_error(refusal.reason),
         }
     }
 }

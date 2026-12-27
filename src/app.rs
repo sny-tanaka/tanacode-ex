@@ -4,7 +4,7 @@
 //! 画面は Runtime の出来事（`UiEvent`）を受けて描くだけで、会話の進行やツールの実行は持ちません。
 
 use crate::core::flow::workflow_groups;
-use crate::core::public::Public;
+use crate::core::public::{AgentHead, Public};
 use crate::core::tasks::TASK_TICK;
 use crate::core::tasks::flow_state;
 use crate::core::usage::{
@@ -12,8 +12,8 @@ use crate::core::usage::{
 };
 use crate::core::{
     Agent, ArchiveCause, ArchivedAgent, BODY_PREVIEW_CHARS, CardPost, CardReply, ChatItem, Command,
-    Core, Effect, Failure, Followers, Invited, KeptPosts, MAX_TITLE_CHARS, MasterSwapBlock,
-    NewPost, NoticeTarget, OpenConversations, PostChangeError, PostImages, QueueEnd, QuitAnswer,
+    Core, Effect, Failure, Followers, KeptPosts, MAX_TITLE_CHARS, MasterSwapBlock, NewPost,
+    NoticeTarget, OpenConversations, PostChangeError, PostImages, QueueEnd, QuitAnswer,
     RestoreRefusal, SYNC_TICK, ScheduleChange, Screen, SecretCard, Shown, Stored, ToolRow,
     ToolState, TurnKind, ViewedPlace, WaitingSkill, WantError, Widening, WorkflowView, aside_title,
     background_news_text, body_preview, entry, first_line, head_hidden, local_parts,
@@ -22,18 +22,19 @@ use crate::core::{
 };
 use crate::core::{
     ArchiveKind, Archived, Called, ChannelDraft, ExportDialog, Hold, InviteChoice, PersonaImport,
-    StampDraft, agent_settings, elicitation_problem, failure_reason, import_folder, localized_text,
+    StampDraft, elicitation_problem, failure_reason, import_folder, localized_text,
     template_avatar,
 };
 use crate::core::{
     ChannelsCommand, ChannelsEffect, ConnectionDraft, InputCommand, InputEffect, ListsCommand,
-    ListsEffect, ReadBottom, SaveRefusal, Secret, SettingChange, SettingsCommand, SettingsEffect,
-    TalkEffect,
+    ListsEffect, NewMember, ReadBottom, SaveRefusal, Secret, SettingChange, SettingsCommand,
+    SettingsEffect, TalkEffect,
 };
 use crate::core::{
     QuoteView, ThreadSummary, WorkEndRow, info_line, shown_in, started_in_thread, wait_icon,
 };
 // テストが、コアの処理を直接確かめるのに使う。
+use crate::import::{ImportInput, matching};
 use crate::judge::{InsertedText, Task, TextPart, UserText};
 use crate::jump_latest::JumpToLatest;
 use crate::l10n::L10n;
@@ -1218,6 +1219,8 @@ pub(crate) struct TanacodeApp {
     remote_form: RemoteForm,
     /// 結果を待っている、ダイアログの入力の保存。
     saves: Saves,
+    /// 既存の会話を取り込むダイアログの入力。
+    import_input: Option<ImportInput>,
     /// スマホの Markdown のプレビューに出す図。
     phone_diagrams: crate::diagram::Diagrams,
     /// 続けてのクリックを受け止める場所と、いつまでか（画面の時刻。`shield_click`）。
@@ -1798,6 +1801,7 @@ impl TanacodeApp {
             remote_server: None,
             remote_form: RemoteForm::default(),
             saves: Saves::default(),
+            import_input: None,
             phone_diagrams: crate::diagram::Diagrams::default(),
             click_shield: None,
             shield_focus: None,
@@ -2459,25 +2463,26 @@ impl TanacodeApp {
 
     // 管理と設定の処理（`Core` の同じ名前の関数）。知らせはその場で出す。
 
+    #[cfg(test)]
     fn make_channel(&mut self, draft: &ChannelDraft) -> Result<usize, &'static str> {
         self.on_core(|core| core.make_channel(draft))
     }
 
-    fn apply_channel_edit(
-        &mut self,
-        index: usize,
-        name: &str,
-        workspace: Option<PathBuf>,
-    ) -> Result<(), &'static str> {
-        let shown = self.shown_now();
-        self.on_core(|core| core.apply_channel_edit(index, name, workspace, &shown))
-    }
-
     fn set_channel_folder(&mut self, channel: usize, path: PathBuf) {
-        let shown = self.shown_now();
-        self.on_core(|core| core.set_channel_folder(channel, path, &shown));
+        let channel = self
+            .snapshot()
+            .channels
+            .get(channel)
+            .map(|channel| channel.id.clone());
+        if let Some(channel) = channel {
+            self.request(Command::Settings(SettingsCommand::SetChannelFolder {
+                channel,
+                path,
+            }));
+        }
     }
 
+    #[cfg(test)]
     fn set_master_hears_all(&mut self, channel: usize, on: bool) {
         self.on_core(|core| core.set_master_hears_all(channel, on));
     }
@@ -2494,24 +2499,23 @@ impl TanacodeApp {
     }
 
     fn make_master_with_undo(&mut self, channel: usize, agent: usize) {
-        self.on_core(|core| core.make_master_with_undo(channel, agent));
+        let channel = self
+            .snapshot()
+            .channels
+            .get(channel)
+            .map(|channel| channel.id.clone());
+        if let Some((channel, agent)) = channel.zip(self.agent_key(agent)) {
+            self.request(Command::Settings(SettingsCommand::MakeMaster {
+                channel,
+                agent,
+            }));
+        }
     }
 
     fn save_as_template(&mut self, index: usize) {
-        self.on_core(|core| core.save_as_template(index));
-    }
-
-    fn apply_agent_edit(&mut self, index: usize, edited: &StoredTemplate) {
-        self.on_core(|core| core.apply_agent_edit(index, edited));
-    }
-
-    fn add_choice(
-        &mut self,
-        channel: usize,
-        choice: &InviteChoice,
-        personas: &[Persona],
-    ) -> Result<Invited, String> {
-        self.on_core(|core| core.add_choice(channel, choice, personas))
+        if let Some(agent) = self.agent_key(index) {
+            self.request(Command::Settings(SettingsCommand::SaveAsTemplate { agent }));
+        }
     }
 
     fn add_stamp(&mut self, draft: &StampDraft) -> Result<(), String> {
@@ -2826,15 +2830,6 @@ impl TanacodeApp {
         self.on_core(|core| core.rename_agent(index, name))
     }
 
-    fn add_member(
-        &mut self,
-        channel: usize,
-        template: Option<&str>,
-        name: Option<String>,
-    ) -> Option<usize> {
-        self.on_core(|core| core.add_member(channel, template, name))
-    }
-
     fn close_past_plans(&mut self, index: usize) {
         self.on_core(|core| core.close_past_plans(index));
     }
@@ -2868,6 +2863,7 @@ impl TanacodeApp {
             && profile.kind.accepts_key()
         {
             self.picker.opened(picker::Form::Connection);
+            self.saves.forget(SaveForm::Connection);
             self.connection_form = Some(ConnectionForm::of(profile));
         }
     }
@@ -3390,31 +3386,21 @@ impl TanacodeApp {
     /// チャンネルを作るダイアログを開きます。作業フォルダは選んでいるチャンネル（なければ前回のフォルダ）から引き継ぎます。
     /// マスターは、テンプレが 1 つだけならそれを選んでおき、いくつもあれば人が選びます。
     fn new_channel(&mut self) {
+        let public = self.snapshot();
         // 案内で書きかけの名前があれば、先に決める（使えない名前なら理由を出して止まる）。
-        if self.core.channels.is_empty() && !self.settle_profile_step() {
+        if public.channels.is_empty() && !self.settle_profile_step() {
             return;
         }
-        let workspace = match self.view() {
-            View::Channel(index) => self
-                .core
-                .channels
-                .get(index)
-                .and_then(|c| self.core.channel_workspace(c)),
-            View::Agent(index) => self.core.agents.get(index).and_then(|agent| {
-                self.core
-                    .channels
-                    .iter()
-                    .find(|channel| channel.id == agent.channel)
-                    .and_then(|channel| self.core.channel_workspace(channel))
-            }),
-            // 受信箱と下書きの一覧はどのチャンネルでもないので、設定の既定のフォルダから始める。
-            View::Inbox | View::Threads | View::Drafts => None,
-        }
-        .or_else(|| settings_workspace(&self.core.settings));
-        let master = match self.core.templates.as_slice() {
+        // 受信箱と下書きの一覧はどのチャンネルでもないので、設定の既定のフォルダから始める。
+        let workspace = self
+            .viewed_channel_id()
+            .and_then(|id| public.channel(&id)?.workspace.clone())
+            .or_else(|| settings_workspace(&public.settings));
+        let master = match public.dialogs.templates.as_slice() {
             [only] => Some(only.id.clone()),
             _ => None,
         };
+        self.saves.forget(SaveForm::ChannelDraft);
         if let Some(kept) = self.kept_drafts.channel.take() {
             self.picker.opened(picker::Form::ChannelDraft);
             self.channel_draft = Some(kept);
@@ -3422,7 +3408,7 @@ impl TanacodeApp {
         }
         self.picker.opened(picker::Form::ChannelDraft);
         self.channel_draft = Some(ChannelDraft {
-            name: self.core.next_channel_name(),
+            name: public.next_channel_name(),
             workspace,
             master,
             ..ChannelDraft::default()
@@ -3555,6 +3541,7 @@ impl TanacodeApp {
             .collect()
     }
 
+    #[cfg(test)]
     fn create_channel_with(&mut self, draft: &ChannelDraft) -> Result<usize, &'static str> {
         let index = self.make_channel(draft)?;
         self.select_channel(index);
@@ -3562,25 +3549,21 @@ impl TanacodeApp {
     }
 
     /// テンプレを一覧に入れ（同じ ID なら置き換え）、書きます。書けたか（書けなくても、開いている間は一覧に残す）。
+    #[cfg(test)]
     fn store_template(&mut self, template: StoredTemplate) -> bool {
         self.try_store_template(template).is_ok()
     }
 
+    #[cfg(test)]
     fn try_store_template(&mut self, template: StoredTemplate) -> Result<(), String> {
-        self.command(Command::Settings(SettingsCommand::SaveTemplate(Box::new(
-            template,
-        ))))
+        let written = self.on_core(|core| core.save_template(template));
+        self.settle(written)
     }
 
     /// テンプレを消します。作ったエージェントはそのまま残ります。
     fn delete_template(&mut self, id: &str) {
-        let _ = self.try_delete_template(id);
-    }
-
-    fn try_delete_template(&mut self, id: &str) -> Result<(), String> {
-        self.command(Command::Settings(SettingsCommand::DeleteTemplate {
-            id: id.to_owned(),
-        }))
+        let id = id.to_owned();
+        self.request(Command::Settings(SettingsCommand::DeleteTemplate { id }));
     }
 
     /// アーカイブしたチャンネルを一覧に戻します。開いているチャンネルと名前が重なれば、番号を付けます。
@@ -14508,9 +14491,10 @@ impl TanacodeApp {
 
     /// 設定の「エージェント定義」。チャンネルを跨ぐテンプレを並べ、行か鉛筆で直す窓を開きます（消すのもその窓）。
     fn templates_page(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         ui.add_space(tokens::SP_4);
         section_title(ui, self.public.l.t("templates"));
-        if self.core.templates.is_empty() {
+        if public.dialogs.templates.is_empty() {
             if no_templates(ui, &self.public.l) {
                 self.new_template();
             }
@@ -14520,7 +14504,7 @@ impl TanacodeApp {
         let edit = self.public.l.t("agent_profile_title");
         let mut open = None;
         let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, tokens::SP_2);
-        for template in self.core.templates.iter() {
+        for template in public.dialogs.templates.iter() {
             let title = format!("@{}", template.name);
             let uses = self.template_uses(template);
             let paint = |ui: &Ui, rect: Rect| self.paint_template_avatar(ui, rect, template);
@@ -14807,6 +14791,7 @@ impl TanacodeApp {
         }
         if let Some(profile) = edit {
             self.picker.opened(picker::Form::Connection);
+            self.saves.forget(SaveForm::Connection);
             self.connection_form = Some(ConnectionForm::of(&profile));
         }
         if remove.is_some() {
@@ -14820,6 +14805,7 @@ impl TanacodeApp {
             ui.add_space(tokens::SP_4);
             if icon_text_button(ui, Icon::Add, &self.public.l.t("connection_add")).clicked() {
                 self.picker.opened(picker::Form::Connection);
+                self.saves.forget(SaveForm::Connection);
                 self.connection_form = Some(ConnectionForm {
                     editing: None,
                     name: String::new(),
@@ -16380,9 +16366,10 @@ impl TanacodeApp {
     /// 一覧の「＋ エージェント定義を追加」: 空いている名前の下書きでプロフィールの窓を開きます。
     /// 作成を押すまで保存しないので、閉じればなにも残りません。
     fn new_template(&mut self) {
+        let public = self.snapshot();
         let kept = self.kept_drafts.new_profile.take();
-        let draft = kept.unwrap_or_else(|| self.core.blank_template(store::new_id()));
-        let imports = self.core.persona_imports();
+        let draft = kept.unwrap_or_else(|| public.blank_template());
+        let imports = public.persona_imports();
         self.open_agent_profile(&draft.id);
         if let Some(profile) = &mut self.agent_profile {
             profile.draft = Some(draft);
@@ -16392,20 +16379,21 @@ impl TanacodeApp {
 
     /// テンプレのプロフィールの窓を開きます。「チャンネルに追加」は、見ているチャンネルを選んでおく。
     fn open_agent_profile(&mut self, template: &str) {
-        let channel = match self.view() {
-            View::Channel(index) => self.core.channels.get(index),
-            _ => self.core.channels.first(),
-        }
-        .map(|channel| channel.id.clone());
+        let public = self.snapshot();
+        let channel = self
+            .open_channel()
+            .or_else(|| Some(&public.channels.first()?.id))
+            .map(str::to_owned);
         let editing = self
             .kept_drafts
             .profile
             .take()
             .filter(|(kept, saved)| {
-                kept.template == template && self.core.template(template) == Some(saved)
+                kept.template == template && public.template(template) == Some(saved)
             })
             .and_then(|(kept, _)| kept.editing);
         self.picker.opened(picker::Form::Definition);
+        self.saves.forget(SaveForm::Definition);
         self.definition_icon = None;
         self.agent_profile = Some(AgentProfile {
             template: template.to_owned(),
@@ -16420,13 +16408,14 @@ impl TanacodeApp {
 
     /// 「エージェントを追加」の窓を開きます。チャンネルの作業フォルダの人格を読み直す。
     fn open_add_agents(&mut self, channel: usize) {
-        let Some(found) = self.core.channels.get(channel) else {
+        let public = self.snapshot();
+        let Some(found) = public.channels.get(channel) else {
             return;
         };
-        let personas = self
-            .core
-            .channel_workspace(found)
-            .map(|workspace| persona::load(&workspace))
+        let personas = found
+            .workspace
+            .as_deref()
+            .map(persona::load)
             .unwrap_or_default();
         self.members_open = None;
         self.add_agents = Some(AddAgents {
@@ -16445,7 +16434,7 @@ impl TanacodeApp {
         ui: &mut Ui,
         template: &StoredTemplate,
         deletable: bool,
-        agent: Option<usize>,
+        agent: Option<&AgentHead>,
     ) -> (StoredTemplate, bool, bool) {
         let public = self.snapshot();
         let mut edited = template.clone();
@@ -16465,11 +16454,8 @@ impl TanacodeApp {
                 .show(ui);
             // テンプレはほかのテンプレと、チャンネルのエージェントは同じチャンネルのメンバーと重ならないこと。
             let taken = match agent {
-                Some(index) => {
-                    self.core
-                        .name_taken(&input, &self.core.agents[index].channel, Some(index))
-                }
-                None => self.core.template_name_taken(&template.id, &input),
+                Some(agent) => public.agent_name_taken(&input, agent),
+                None => public.template_name_taken(&template.id, &input),
             };
             let valid = channel::valid_name(&input) && !taken;
             if response.changed() {
@@ -16492,7 +16478,7 @@ impl TanacodeApp {
         });
         // 接続 → モデル → エフォートの順に選ぶ（接続を選んでからモデル、モデルを選んでからエフォート）。
         caption(ui, self.public.l.t("agent_profile_connection"));
-        let default = self.core.default_connection().cloned();
+        let default = public.default_connection().cloned();
         let follow = match &default {
             Some(profile) => format!(
                 "{} ({})",
@@ -16504,7 +16490,7 @@ impl TanacodeApp {
         let mut connection_id = edited
             .connection_id
             .as_deref()
-            .and_then(|id| self.core.connection_profile(id))
+            .and_then(|id| public.connection_profile(id))
             .map(|profile| profile.id.clone());
         // 消えた接続を指していたら、その id とモデルを保存の値から外す（既定の接続に戻す）。
         if connection_id != edited.connection_id {
@@ -16522,14 +16508,14 @@ impl TanacodeApp {
                 self.public
                     .l
                     .t("template_default_model")
-                    .replace("{model}", self.core.model.trim()),
+                    .replace("{model}", public.model.trim()),
             ),
             Some(id) => self.model_list(&public, Some(id)),
         };
         // エフォートは、選んだ接続（選んでいなければ既定の接続）の種類で選べる値だけ。
         let kind = connection_id
             .as_deref()
-            .and_then(|id| self.core.connection_profile(id))
+            .and_then(|id| public.connection_profile(id))
             .or(default.as_ref())
             .map(|profile| profile.kind);
         if let Some(kind) = kind
@@ -16540,7 +16526,7 @@ impl TanacodeApp {
         {
             edited.effort = None;
         }
-        let efforts = self.effort_items(&public, kind, self.core.effort_follow_label(kind));
+        let efforts = self.effort_items(&public, kind, public.effort_follow_label(kind));
         let texts = PickerStrings::new(&self.public.l);
         let mut model = edited.model.clone();
         let mut effort = edited.effort.clone();
@@ -16567,12 +16553,12 @@ impl TanacodeApp {
             self.reload_models_for(id);
         }
         if let Some(id) = &connection_id {
-            match self.core.models_by_connection.get(id) {
+            match public.dialogs.models.get(id) {
                 // 一覧が届いていて、まだ選んでいなければ先頭を選んでおく（モデルの無い接続は既定の接続に戻ってしまうため）。
                 Some(Ok(list)) if edited.model.is_none() => {
                     edited.model = list.first().cloned();
                 }
-                None if !self.core.models_pending.contains(id) => self.core.refresh_models_for(id),
+                None if !public.dialogs.models_pending.contains(id) => self.ensure_models(id),
                 _ => {}
             }
         }
@@ -16612,14 +16598,16 @@ impl TanacodeApp {
 
     /// チャンネルを直すダイアログを開きます（左の一覧の鉛筆・右クリック）。
     fn open_channel_edit(&mut self, index: usize) {
-        let Some(channel) = self.core.channels.get(index) else {
+        let public = self.snapshot();
+        let Some(channel) = public.channels.get(index) else {
             return;
         };
         self.picker.opened(picker::Form::ChannelEdit);
+        self.saves.forget(SaveForm::ChannelEdit);
         self.channel_edit = Some(ChannelEdit {
             id: channel.id.clone(),
             name: channel.name.clone(),
-            workspace: self.core.channel_workspace(channel),
+            workspace: channel.workspace.clone(),
             problem: None,
         });
     }
@@ -16627,19 +16615,15 @@ impl TanacodeApp {
     /// チャンネルの名前と作業フォルダを直すダイアログ。作業フォルダを変えても、今いるエージェントはそのままで、
     /// これから足すエージェントが新しいフォルダを使います。
     fn channel_edit_dialog(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         let Some(mut editing) = self.channel_edit.take() else {
             return;
         };
-        let Some(index) = self
-            .core
-            .channels
-            .iter()
-            .position(|channel| channel.id == editing.id)
-        else {
+        let Some(channel) = public.channel(&editing.id) else {
             return;
         };
-        let dirty = editing.name != self.core.channels[index].name
-            || editing.workspace != self.core.channel_workspace(&self.core.channels[index]);
+        let dirty = editing.name != channel.name || editing.workspace != channel.workspace;
+        let waiting = self.saves.waits(SaveForm::ChannelEdit);
         let mut choose_folder = false;
         let title = self.public.l.t("channel_edit");
         let close_label = self.public.l.t("close");
@@ -16675,11 +16659,9 @@ impl TanacodeApp {
                 }
             });
             let save_label = self.public.l.t("save");
-            parts.footer(DialogFooter::new().confirm(DialogButton::new(
-                Icon::Check,
-                &save_label,
-                ButtonTone::Primary,
-            )))
+            parts.footer(DialogFooter::new().confirm(
+                DialogButton::new(Icon::Check, &save_label, ButtonTone::Primary).enabled(!waiting),
+            ))
         });
         let save = response.inner == Some(DialogChoice::Confirm);
         if response.close {
@@ -16688,33 +16670,43 @@ impl TanacodeApp {
         if choose_folder {
             self.pick_field(picker::Form::ChannelEdit);
         }
-        if save {
-            match self.apply_channel_edit(index, &editing.name, editing.workspace.clone()) {
-                Ok(()) => return,
-                Err(problem) => editing.problem = Some(problem),
-            }
+        if save && !waiting {
+            editing.problem = None;
+            let ticket = self.saves.begin(SaveForm::ChannelEdit);
+            self.request(Command::Settings(SettingsCommand::SaveChannel {
+                ticket,
+                channel: editing.id.clone(),
+                name: editing.name.clone(),
+                workspace: editing.workspace.clone(),
+            }));
         }
         self.channel_edit = Some(editing);
     }
 
     /// チャンネルのエージェントを直すダイアログを開きます（左の一覧の鉛筆・設定タブの「編集」）。
     fn open_agent_edit(&mut self, index: usize) {
-        let Some(agent) = self.core.agents.get(index) else {
-            return;
-        };
+        if let Some(agent) = self.agent_key(index) {
+            self.request(Command::Settings(SettingsCommand::EditAgent { agent }));
+        }
+    }
+
+    /// エージェントの今の設定 `settings` で、編集のダイアログを開きます。
+    pub(crate) fn show_agent_edit(&mut self, settings: StoredTemplate) {
+        self.saves.forget(SaveForm::Agent);
+        let key = settings.id;
         let draft = StoredTemplate {
             // 名前の欄の入力の控えを、テンプレと分ける。
-            id: format!("agent:{}", agent.key),
-            ..agent_settings(agent)
+            id: format!("agent:{key}"),
+            ..settings
         };
         // 開いていない間に設定が変わっていれば、古い書きかけは戻さない。
         let kept = self
             .kept_drafts
             .agent
             .take()
-            .filter(|kept| kept.key == agent.key && kept.original == draft);
+            .filter(|kept| kept.key == key && kept.original == draft);
         self.agent_edit = Some(kept.unwrap_or_else(|| AgentEdit {
-            key: agent.key.clone(),
+            key,
             original: draft.clone(),
             draft,
         }));
@@ -16722,16 +16714,18 @@ impl TanacodeApp {
 
     /// チャンネルのエージェントを直すダイアログ。欄はエージェントの追加と同じで、保存を押すとエージェントに写します。
     fn agent_edit_dialog(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         let Some(mut editing) = self.agent_edit.take() else {
             return;
         };
-        let Some(index) = self.core.agent_index(&editing.key) else {
+        let Some(agent) = public.agent(&editing.key) else {
             return;
         };
         let member = Member::Agent(editing.key.clone());
         let draft = editing.draft.clone();
         let mut edited = draft.clone();
         let mut name_ok = true;
+        let waiting = self.saves.waits(SaveForm::Agent);
         let title = self.public.l.t("agent_edit");
         let close_label = self.public.l.t("close");
         let response = Dialog::new(
@@ -16751,12 +16745,15 @@ impl TanacodeApp {
                     heading_label(ui, format!("@{}", draft.name));
                 });
                 ui.add_space(tokens::SP_8);
-                (edited, _, name_ok) = self.template_editor(ui, &draft, false, Some(index));
+                (edited, _, name_ok) = self.template_editor(ui, &draft, false, Some(agent));
             });
             let save_label = self.public.l.t("save");
-            parts.footer(DialogFooter::new().confirm(
-                DialogButton::new(Icon::Check, &save_label, ButtonTone::Primary).enabled(name_ok),
-            ))
+            parts.footer(
+                DialogFooter::new().confirm(
+                    DialogButton::new(Icon::Check, &save_label, ButtonTone::Primary)
+                        .enabled(name_ok && !waiting),
+                ),
+            )
         });
         let save = response.inner == Some(DialogChoice::Confirm);
         if response.close {
@@ -16766,9 +16763,13 @@ impl TanacodeApp {
             }
             return;
         }
-        if save && name_ok {
-            self.apply_agent_edit(index, &edited);
-            return;
+        if save && name_ok && !waiting {
+            let ticket = self.saves.begin(SaveForm::Agent);
+            self.request(Command::Settings(SettingsCommand::SaveAgent {
+                ticket,
+                agent: editing.key.clone(),
+                edited: Box::new(edited.clone()),
+            }));
         }
         editing.draft = edited;
         self.agent_edit = Some(editing);
@@ -16777,10 +16778,11 @@ impl TanacodeApp {
     /// テンプレのプロフィールの窓。設定を直して保存し、チャンネルにテンプレからエージェントを追加します。
     /// 作る前の下書き（「＋ エージェント定義を追加」）なら、作成を押すまで保存しません。
     fn agent_profile_dialog(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         let Some(mut profile) = self.agent_profile.take() else {
             return;
         };
-        if profile.draft.is_none() && self.core.template(&profile.template).is_none() {
+        if profile.draft.is_none() && public.template(&profile.template).is_none() {
             // スマホなどで先に削除された。直した内容があれば、新しい定義の下書きとして残す。
             let Some(edited) = profile.editing.take() else {
                 return;
@@ -16791,17 +16793,17 @@ impl TanacodeApp {
         let Some(template) = profile
             .draft
             .clone()
-            .or_else(|| self.core.template(&profile.template).cloned())
+            .or_else(|| public.template(&profile.template).cloned())
         else {
             return;
         };
+        let waiting = self.saves.waits(SaveForm::Definition);
         if profile.confirm_delete {
             self.template_delete_confirm(ui, profile, &template);
             return;
         }
         let current = profile.editing.clone().unwrap_or_else(|| template.clone());
-        let channels: Vec<(String, String)> = self
-            .core
+        let channels: Vec<(String, String)> = public
             .channels
             .iter()
             .map(|channel| (channel.id.clone(), channel.name.clone()))
@@ -16946,11 +16948,14 @@ impl TanacodeApp {
                 (Icon::Check, self.public.l.t("save"))
             };
             let changed = drafting || edited != template;
-            parts.footer(DialogFooter::new().confirm(
-                DialogButton::new(icon, &label, ButtonTone::Primary).enabled(name_ok && changed),
-            ))
+            parts.footer(
+                DialogFooter::new().confirm(
+                    DialogButton::new(icon, &label, ButtonTone::Primary)
+                        .enabled(name_ok && changed && !waiting),
+                ),
+            )
         });
-        let confirmed = response.inner == Some(DialogChoice::Confirm) && name_ok;
+        let confirmed = response.inner == Some(DialogChoice::Confirm) && name_ok && !waiting;
         if response.close {
             if response.escaped && drafting {
                 self.kept_drafts.new_profile = Some(edited);
@@ -16976,28 +16981,17 @@ impl TanacodeApp {
                 let now = store::now_secs();
                 edited.created_at = now;
                 edited.updated_at = now;
-                // チャンネルを作る窓から来たなら、作ったテンプレをマスターに選んでその窓へ戻る。
-                if let Some(draft) = &mut self.channel_draft
-                    && draft.master.is_none()
-                {
-                    draft.master = Some(edited.id.clone());
-                }
-                self.store_template(edited);
-                return;
+                self.submit_template(edited.clone(), true);
             }
             if let Some(import) = imported.and_then(|index| profile.imports.get(index)) {
-                self.core.import_persona(&mut edited, &import.persona);
+                public.import_persona(&mut edited, &import.persona);
             }
             profile.draft = Some(edited);
             self.agent_profile = Some(profile);
             return;
         }
         if confirmed {
-            // 保存を押したら、テンプレに写して閉じる。
-            if self.store_template(edited) {
-                self.notify_ok(self.public.l.t("saved"));
-            }
-            return;
+            self.submit_template(edited.clone(), false);
         }
         profile.editing = (edited != template).then_some(edited);
         if delete {
@@ -17005,21 +16999,24 @@ impl TanacodeApp {
         }
         if add
             && profile.editing.is_none()
-            && let Some(channel) = profile
-                .channel
-                .as_deref()
-                .and_then(|id| self.core.channel_index(id))
-            && let Some(index) = self.add_member(channel, Some(&template.id), None)
+            && let Some(channel) = profile.channel.clone()
         {
-            let text = self
-                .public
-                .l
-                .t("agent_profile_added")
-                .replace("{name}", &self.core.agents[index].name)
-                .replace("{channel}", &self.core.channels[channel].name);
-            self.notify_ok(text);
+            self.request(Command::Settings(SettingsCommand::AddFromTemplate {
+                channel,
+                template: template.id.clone(),
+            }));
         }
         self.agent_profile = Some(profile);
+    }
+
+    /// エージェント定義の保存を頼みます。結果が届くまで、ダイアログと入力を残します。
+    fn submit_template(&mut self, template: StoredTemplate, new: bool) {
+        let ticket = self.saves.begin(SaveForm::Definition);
+        self.request(Command::Settings(SettingsCommand::SaveTemplate {
+            ticket,
+            template: Box::new(template),
+            new,
+        }));
     }
 
     /// テンプレを消す確認（戻せない操作）。作ったエージェントはそのまま残ります。
@@ -17064,14 +17061,14 @@ impl TanacodeApp {
 
     /// チャンネルのメンバーの窓（Slack のメンバーの一覧）。チャンネルマスターは区切りの見出しで分け、メンバーの見出しの ＋ でエージェントを足す。
     fn members_dialog(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         let Some(id) = self.members_open.clone() else {
             return;
         };
-        let Some(index) = self.core.channel_index(&id) else {
+        let Some(channel) = public.channel(&id) else {
             self.members_open = None;
             return;
         };
-        let channel = &self.core.channels[index];
         let mut people = vec![Member::User];
         people.extend(channel.members.iter().map(|key| Member::Agent(key.clone())));
         let rows: Vec<(Member, String, String)> = people
@@ -17079,13 +17076,15 @@ impl TanacodeApp {
             .map(|member| {
                 let note = match member {
                     Member::User => self.public.l.t("me"),
-                    Member::Agent(key) => match self.core.agent_index(key) {
-                        Some(agent) => activity_label(self.agent_state(agent), &self.public.l)
-                            .unwrap_or_default(),
-                        None => String::new(),
-                    },
+                    Member::Agent(key) => {
+                        match public.agents.iter().position(|agent| &agent.key == key) {
+                            Some(agent) => activity_label(self.agent_state(agent), &self.public.l)
+                                .unwrap_or_default(),
+                            None => String::new(),
+                        }
+                    }
                 };
-                (member.clone(), self.core.member_name(member), note)
+                (member.clone(), public.member_name(member), note)
             })
             .collect();
         let master = Member::Agent(channel.master.clone());
@@ -17101,7 +17100,7 @@ impl TanacodeApp {
         let add_label = self.public.l.t("invite");
         let remove_label = self.public.l.t("agent_remove");
         let swap_text = self.public.l.t("master_swap");
-        let folder = self.core.channel_workspace(channel);
+        let folder = channel.workspace.clone();
         let mut master_hears_all = channel.master_hears_all;
         // マスターの行の下に並べるチャンネルの設定（印のアイコン・文言・短い説明・くわしい説明）。
         let hears_text = MasterToggleText {
@@ -17131,8 +17130,7 @@ impl TanacodeApp {
                 // マスターにするボタンは、交代できるメンバーにだけ出す。今は押せないなら押せない形にし、
                 // ツールチップに理由を書く。
                 let swap = |key: &str| {
-                    let agent = self.core.agent_index(key)?;
-                    let check = self.core.master_swap_check(index, agent)?;
+                    let check = public.master_swap_check(channel, public.agent(key)?)?;
                     let tip = match check {
                         Ok(()) => swap_text.clone(),
                         Err(block) => self.public.l.t(block.note_key()),
@@ -17182,22 +17180,29 @@ impl TanacodeApp {
         if response.close {
             self.members_open = None;
         }
-        if master_hears_all != self.core.channels[index].master_hears_all {
-            self.set_master_hears_all(index, master_hears_all);
+        if master_hears_all != channel.master_hears_all {
+            self.request(Command::Settings(SettingsCommand::SetMasterHearsAll {
+                channel: id.clone(),
+                on: master_hears_all,
+            }));
         }
-        if add {
+        let position = |key: &str| public.agents.iter().position(|agent| agent.key == key);
+        if add && let Some(index) = public.channels.iter().position(|open| open.id == id) {
             self.open_add_agents(index);
         }
-        if let Some(index) = remove.and_then(|key| self.core.agent_index(&key)) {
+        if let Some(index) = remove.and_then(|key| position(&key)) {
             self.archive_agent_with_undo(index, ArchiveCause::RemoveFromChannel);
         }
         // 交代は「元に戻す」付きのトーストで戻せるので、確認のダイアログは出さずにすぐ行う。
-        if let Some(agent) = make_master.and_then(|key| self.core.agent_index(&key)) {
-            self.make_master_with_undo(index, agent);
+        if let Some(agent) = make_master {
+            self.request(Command::Settings(SettingsCommand::MakeMaster {
+                channel: id.clone(),
+                agent,
+            }));
         }
         if change_folder {
             self.pick(picker::Purpose::ChannelFolder {
-                channel: self.core.channels[index].id.clone(),
+                channel: id.clone(),
             });
         }
         match picked {
@@ -17207,7 +17212,7 @@ impl TanacodeApp {
             }
             Some(Member::Agent(key)) => {
                 self.members_open = None;
-                if let Some(agent) = self.core.agent_index(&key) {
+                if let Some(agent) = position(&key) {
                     self.select_agent(agent);
                 }
             }
@@ -17217,6 +17222,7 @@ impl TanacodeApp {
 
     /// 「エージェントを追加」の窓（Slack の「メンバーを追加」）。選んだテンプレからチャンネルにエージェントを追加します。
     fn add_agents_dialog(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         // この窓から新しいテンプレを作っている間は、そちらだけを出す（窓は 1 つずつ）。
         if self.agent_profile.is_some() {
             return;
@@ -17224,10 +17230,9 @@ impl TanacodeApp {
         let Some(mut adding) = self.add_agents.take() else {
             return;
         };
-        let Some(channel_index) = self.core.channel_index(&adding.channel) else {
+        let Some(channel) = public.channel(&adding.channel) else {
             return;
         };
-        let channel = &self.core.channels[channel_index];
         let title = self
             .public
             .l
@@ -17236,8 +17241,8 @@ impl TanacodeApp {
         let query = adding.query.trim().to_lowercase();
         let matches = |name: &str| query.is_empty() || name.to_lowercase().contains(&query);
         // 並び: テンプレ、作業フォルダの人格。
-        let mut rows: Vec<(InviteChoice, String, String)> = self
-            .core
+        let mut rows: Vec<(InviteChoice, String, String)> = public
+            .dialogs
             .templates
             .iter()
             .filter(|template| matches(&template.name))
@@ -17269,7 +17274,7 @@ impl TanacodeApp {
                     )
                 }),
         );
-        let folder_missing = self.core.channel_workspace(channel).is_none();
+        let folder_missing = channel.workspace.is_none();
         let mut choose_folder = false;
         let mut new_template = false;
         let mut edit_template = None;
@@ -17301,7 +17306,7 @@ impl TanacodeApp {
                         let (rect, _) =
                             ui.allocate_exact_size(Vec2::splat(tokens::AV_24), Sense::hover());
                         if let InviteChoice::Template(id) = choice
-                            && let Some(template) = self.core.template(id)
+                            && let Some(template) = public.template(id)
                         {
                             self.paint_template_avatar(ui, rect, template);
                         }
@@ -17343,7 +17348,7 @@ impl TanacodeApp {
                         });
                     });
                 }
-                if self.core.templates.is_empty() {
+                if public.dialogs.templates.is_empty() {
                     new_template = no_templates(ui, &self.public.l);
                 } else {
                     if rows.is_empty() {
@@ -17396,18 +17401,20 @@ impl TanacodeApp {
             });
         }
         if let Some(choice) = chosen {
-            // 作れなかった理由はダイアログの中だけに出す（トーストには出さない）。
-            match self.add_choice(channel_index, &choice, &adding.personas) {
-                Ok(invited) => {
-                    adding
-                        .added
-                        .push(self.core.agents[invited.index].name.clone());
-                    adding.error = None;
-                    if invited.shared {
-                        self.notify_warning(self.public.l.t("worktree_not_repo"));
-                    }
-                }
-                Err(reason) => adding.error = Some(reason),
+            // 作れたかは `show_added_member` に届く。
+            let member = match choice {
+                InviteChoice::Template(id) => Some(NewMember::Template(id)),
+                InviteChoice::Persona(index) => adding
+                    .personas
+                    .get(index)
+                    .map(|persona| NewMember::Persona(Box::new(persona.clone()))),
+            };
+            if let Some(member) = member {
+                let channel = adding.channel.clone();
+                self.request(Command::Settings(SettingsCommand::AddMember {
+                    channel,
+                    member,
+                }));
             }
         }
         if !close {
@@ -17445,57 +17452,59 @@ impl TanacodeApp {
     /// （Claude Code で動くなら）か、最初の Claude の接続です。チャンネルの既定は、今見ているチャンネル（アーカイブ
     /// していれば、アーカイブしていない最初のチャンネル）です。
     fn open_import(&mut self) {
-        let current = self
-            .core
-            .agent_connection(self.active_index())
+        let public = self.snapshot();
+        let agent = self
+            .active
+            .as_deref()
+            .and_then(|key| public.agent(key))
+            .or_else(|| public.agents.first());
+        let current = agent
+            .and_then(|agent| public.agent_connection(agent))
             .map(|(profile, _)| profile)
-            .filter(|profile| profile.kind == ProviderKind::Claude)
-            .map(|profile| profile.id);
+            .filter(|profile| profile.kind == ProviderKind::Claude);
         let connection = current
-            .or_else(|| {
-                self.core
-                    .claude_connections()
-                    .first()
-                    .map(|profile| profile.id.clone())
-            })
+            .or_else(|| public.claude_connections().next())
+            .map(|profile| profile.id.clone())
             .unwrap_or_default();
-        let open = |app: &Self, id: &str| {
-            app.core
-                .channel_index(id)
-                .is_some_and(|index| !app.core.channels[index].archived)
-        };
+        let is_open = |id: &String| public.channel(id).is_some_and(|channel| !channel.archived);
         let channel = self
             .viewed_channel_id()
-            .filter(|id| open(self, id))
+            .filter(is_open)
             .or_else(|| {
-                self.core
-                    .channels
-                    .iter()
-                    .find(|channel| !channel.archived)
-                    .map(|channel| channel.id.clone())
+                let mut channels = public.channels.iter();
+                let open = channels.find(|channel| !channel.archived)?;
+                Some(open.id.clone())
             })
             .unwrap_or_default();
-        let mut dialog = crate::import::ImportDialog {
+        self.request(Command::Settings(SettingsCommand::OpenImport {
+            connection,
             channel,
-            ..Default::default()
-        };
-        let generation = self.core.next_import_generation();
-        dialog.restart(connection, generation);
-        self.core.imports.mac = Some(dialog);
-        self.on_core(|core| core.start_import_list(generation));
+        }));
     }
 
     /// 「既存の会話を開く」の窓。上の段は 接続（Claude の接続が 2 つ以上のときだけ、色の点つき）・入れるチャンネル・
     /// 検索の順。候補の行を選んで（紫）、右下の「取り込む」で決めます。閉じるのは右上の ×。
     fn import_dialog(&mut self, ui: &mut Ui) {
-        let Some(mut dialog) = self.core.imports.mac.take() else {
+        let public = self.snapshot();
+        let Some(dialog) = public.dialogs.import.as_ref() else {
+            self.import_input = None;
             return;
         };
+        let mut input = match self.import_input.take() {
+            Some(input) if input.generation == dialog.generation => input,
+            previous => ImportInput::of(dialog, previous),
+        };
+        let found = dialog.found.as_deref();
+        let chosen = |input: &ImportInput| {
+            let selected = input.selected.as_deref()?;
+            let mut shown = matching(found?, &input.query);
+            shown
+                .find(|found| found.id == selected)
+                .map(|found| found.id.clone())
+        };
         let l = self.public.l.clone();
-        let connection_items: Vec<SelectItem<'static, String>> = self
-            .core
+        let connection_items: Vec<SelectItem<'static, String>> = public
             .claude_connections()
-            .into_iter()
             .map(|profile| {
                 SelectItem::new(
                     profile.id.clone(),
@@ -17505,8 +17514,7 @@ impl TanacodeApp {
                 .dot(self.profile_dot(profile))
             })
             .collect();
-        let channel_items: Vec<SelectItem<'static, String>> = self
-            .core
+        let channel_items: Vec<SelectItem<'static, String>> = public
             .channels
             .iter()
             .filter(|channel| !channel.archived)
@@ -17529,7 +17537,7 @@ impl TanacodeApp {
         } else {
             l.t("import_confirm")
         };
-        let can_import = !dialog.reading && dialog.chosen().is_some();
+        let can_import = !dialog.reading && chosen(&input).is_some();
         let response = Dialog::new(
             "import",
             DialogSize::Large,
@@ -17554,20 +17562,18 @@ impl TanacodeApp {
                 widgets::form_label(ui, &l.t("import_channel"), None);
                 Select::new("import_channel", channel_items)
                     .width(width)
-                    .show(ui, &mut dialog.channel);
+                    .show(ui, &mut input.channel);
                 ui.add_space(tokens::SP_4);
-                TextField::search(&mut dialog.query, &clear)
+                TextField::search(&mut input.query, &clear)
                     .hint(l.t("import_search"))
                     .width(width)
                     .show(ui);
                 ui.add_space(tokens::SP_4);
-                let Some(_) = &dialog.found else {
+                let Some(found) = found else {
                     widgets::form_help(ui, &l.t("import_searching"));
                     return;
                 };
-                let rows: Vec<(String, String, String)> = dialog
-                    .shown()
-                    .into_iter()
+                let rows: Vec<(String, String, String)> = matching(found, &input.query)
                     .map(|found| {
                         let folder = import_folder(&found.cwd, home.as_deref());
                         // 投稿の時刻と同じ書き方（今日なら時刻だけ、ほかの日は日付も）。
@@ -17583,7 +17589,7 @@ impl TanacodeApp {
                     widgets::form_help(ui, &l.t("import_none"));
                 }
                 for (id, title, detail) in rows {
-                    let on = dialog.selected.as_deref() == Some(id.as_str());
+                    let on = input.selected.as_deref() == Some(id.as_str());
                     if widgets::choice_row(
                         ui,
                         ("import_row", &id),
@@ -17595,11 +17601,11 @@ impl TanacodeApp {
                     )
                     .clicked()
                     {
-                        dialog.selected = Some(id);
-                        dialog.error = None;
+                        input.selected = Some(id);
+                        input.hides_error = true;
                     }
                 }
-                if let Some(error) = &dialog.error {
+                if let Some(error) = dialog.error.as_ref().filter(|_| !input.hides_error) {
                     ui.add_space(tokens::SP_4);
                     widgets::form_error(ui, error);
                 }
@@ -17612,21 +17618,29 @@ impl TanacodeApp {
             )
         });
         let close = response.close;
-        if response.inner == Some(DialogChoice::Confirm) {
-            let mut shown = self.shown_now();
-            self.on_core(|core| core.begin_import(&mut dialog, Some(&mut shown)));
+        if response.inner == Some(DialogChoice::Confirm)
+            && !dialog.reading
+            && let Some(conversation) = chosen(&input)
+        {
+            input.hides_error = false;
+            self.request(Command::Settings(SettingsCommand::BeginImport {
+                generation: dialog.generation,
+                conversation,
+                channel: input.channel.clone(),
+            }));
         }
-        if connection != dialog.connection {
-            let generation = self.core.next_import_generation();
-            dialog.restart(connection, generation);
-            self.core.imports.mac = Some(dialog);
-            self.on_core(|core| core.start_import_list(generation));
+        if close {
+            // 取り込んでいる途中に閉じても、読み終えたら作る（失敗はトーストで知らせる。`finish_imports`）。
+            self.request(Command::Settings(SettingsCommand::CloseImport));
             return;
         }
-        // 取り込んでいる途中に閉じても、読み終えたら作る（失敗はトーストで知らせる。`finish_imports`）。
-        if !close {
-            self.core.imports.mac = Some(dialog);
+        if connection != dialog.connection {
+            self.request(Command::Settings(SettingsCommand::OpenImport {
+                connection,
+                channel: input.channel.clone(),
+            }));
         }
+        self.import_input = Some(input);
     }
 
     /// tanacode-ex のツールの群の入り・切り（tanacode の「MCP の設定」のサーバーごとの入り・切り）。
@@ -18665,6 +18679,7 @@ impl TanacodeApp {
     /// 接続が無いうちはエージェントを置かない（つながらないエージェントがいると紛らわしいため）。
     /// チャンネルを作るダイアログ。名前・作業フォルダ・チャンネルマスター（必須）・参加者を選びます。
     fn channel_dialog(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         // この窓から新しいテンプレを作っている間は、そちらだけを出す（窓は 1 つずつ。作るか閉じると、書きかけのまま戻る）。
         if self.agent_profile.is_some() {
             return;
@@ -18673,6 +18688,7 @@ impl TanacodeApp {
             return;
         };
         let l = &self.public.l;
+        let waiting = self.saves.waits(SaveForm::ChannelDraft);
         let mut choose_folder = false;
         let mut new_template = false;
         let mut create = false;
@@ -18725,7 +18741,7 @@ impl TanacodeApp {
                                 increase: &increase,
                                 at_max: &increase,
                             };
-                            for template in self.core.templates.iter() {
+                            for template in public.dialogs.templates.iter() {
                                 let source = &template.id;
                                 let count = draft
                                     .members
@@ -18765,7 +18781,7 @@ impl TanacodeApp {
                                 }
                             }
                             // 進んだあとに、チャンネルマスターのツールで全部消えたとき。
-                            if self.core.templates.is_empty() {
+                            if public.dialogs.templates.is_empty() {
                                 new_template = no_templates(ui, l);
                             }
                         });
@@ -18796,7 +18812,7 @@ impl TanacodeApp {
                         ))
                         .confirm(
                             DialogButton::new(Icon::Check, &create_label, ButtonTone::Primary)
-                                .enabled(any),
+                                .enabled(any && !waiting),
                         ),
                 ) {
                     Some(DialogChoice::Confirm) => create = true,
@@ -18822,12 +18838,12 @@ impl TanacodeApp {
                 ui.add_space(tokens::SP_8);
                 caption(ui, l.t("channel_create_master"));
                 // 選べるエージェント定義が無ければ、欄の代わりに、作成する入口を出す。
-                if self.core.templates.is_empty() {
+                if public.dialogs.templates.is_empty() {
                     new_template = no_templates(ui, l);
                 } else {
                     let app: &Self = self;
-                    let painters: Vec<widgets::MarkPainter<'_>> = app
-                        .core
+                    let painters: Vec<widgets::MarkPainter<'_>> = public
+                        .dialogs
                         .templates
                         .iter()
                         .map(|template| {
@@ -18836,8 +18852,8 @@ impl TanacodeApp {
                             }) as Box<dyn Fn(&Ui, Rect) + '_>
                         })
                         .collect();
-                    let items = app
-                        .core
+                    let items = public
+                        .dialogs
                         .templates
                         .iter()
                         .zip(&painters)
@@ -18879,7 +18895,7 @@ impl TanacodeApp {
         });
         if response.close {
             cancel = true;
-            let written = draft.adding || draft.name != self.core.next_channel_name();
+            let written = draft.adding || draft.name != public.next_channel_name();
             if response.escaped && written {
                 draft.problem = None;
                 self.kept_drafts.channel = Some(draft.clone());
@@ -18892,8 +18908,8 @@ impl TanacodeApp {
             return;
         }
         if next {
-            match self.core.check_channel_draft(&draft) {
-                Ok(_) => {
+            match public.check_channel_draft(&draft) {
+                Ok(()) => {
                     draft.problem = None;
                     draft.adding = true;
                 }
@@ -18908,11 +18924,13 @@ impl TanacodeApp {
             draft.members.clear();
             create = true;
         }
-        if create {
-            match self.create_channel_with(&draft) {
-                Ok(_) => return,
-                Err(problem) => draft.problem = Some(problem),
-            }
+        if create && !waiting {
+            draft.problem = None;
+            let ticket = self.saves.begin(SaveForm::ChannelDraft);
+            self.request(Command::Settings(SettingsCommand::CreateChannel {
+                ticket,
+                draft: Box::new(draft.clone()),
+            }));
         }
         self.channel_draft = Some(draft);
         if new_template {
@@ -19111,14 +19129,15 @@ impl TanacodeApp {
 
     /// テンプレが使う接続とモデル（決めていなければ今の既定）を 1 行にした物。
     fn template_uses(&self, template: &StoredTemplate) -> String {
+        let public = self.snapshot();
         let chosen = template
             .connection_id
             .as_deref()
-            .and_then(|id| self.core.connection_profile(id))
+            .and_then(|id| public.connection_profile(id))
             .zip(template.model.as_deref());
         let (connection, model) = match chosen {
             Some((profile, model)) => (Some(profile), model),
-            None => (self.core.default_connection(), self.core.model.trim()),
+            None => (public.default_connection(), public.model.trim()),
         };
         let connection = connection.map_or("", |profile| profile.name.as_str());
         [connection, model]
@@ -19130,36 +19149,39 @@ impl TanacodeApp {
 
     /// 名前とアイコンを変える窓を開きます。
     fn open_profile(&mut self, member: Member) {
+        let public = self.snapshot();
         let name = match &member {
-            Member::User => self.core.user_name().to_owned(),
-            Member::Agent(key) => match self.core.agent_index(key) {
-                Some(index) => self.core.agents[index].name.clone(),
+            Member::User => public.user_name().to_owned(),
+            Member::Agent(key) => match public.agent(key) {
+                Some(agent) => agent.name.clone(),
                 None => return,
             },
         };
         self.picker.opened(picker::Form::ProfileDialog);
+        self.saves.forget(SaveForm::Profile);
         self.profile = Some((member, name));
     }
 
     /// 自分かエージェントの、名前とアイコンを変える窓。
     fn profile_window(&mut self, ui: &mut Ui) {
+        let public = self.snapshot();
         let Some((member, mut draft)) = self.profile.take() else {
             return;
         };
-        let index = match &member {
+        let agent = match &member {
             Member::User => None,
-            Member::Agent(key) => match self.core.agent_index(key) {
-                Some(index) => Some(index),
+            Member::Agent(key) => match public.agent(key) {
+                Some(agent) => Some(agent),
                 None => return,
             },
         };
-        let title = match index {
+        let title = match agent {
             None => self.public.l.t("profile_title"),
-            Some(index) => format!("@{}", self.core.agents[index].name),
+            Some(agent) => format!("@{}", agent.name),
         };
-        let original = match index {
-            None => self.core.user_name().to_owned(),
-            Some(index) => self.core.agents[index].name.clone(),
+        let original = match agent {
+            None => public.user_name().to_owned(),
+            Some(agent) => agent.name.clone(),
         };
         let mut input = user_profile::ProfileInput::default();
         let close_label = self.public.l.t("close");
@@ -19186,13 +19208,18 @@ impl TanacodeApp {
         let save = input.entered || response.inner == Some(DialogChoice::Confirm);
         let open = !response.close;
         self.apply_profile_avatar(&member, &input, picker::Form::ProfileDialog);
-        if save {
-            let renamed = match index {
-                None => self.rename_user(&draft),
-                Some(index) => self.rename_agent(index, &draft),
-            };
-            if renamed {
-                return;
+        if save && !self.saves.waits(SaveForm::Profile) {
+            match agent {
+                None if self.rename_user(&draft) => return,
+                None => {}
+                Some(agent) => {
+                    let ticket = self.saves.begin(SaveForm::Profile);
+                    self.request(Command::Settings(SettingsCommand::RenameAgent {
+                        ticket,
+                        agent: agent.key.clone(),
+                        name: draft.clone(),
+                    }));
+                }
             }
         }
         if open {
@@ -51844,6 +51871,7 @@ mod tests {
     fn 案内の名前は飛ばせて_氏名の候補は使わない() {
         let dir = workspace();
         let mut app = welcome_app(dir.path());
+        app.update_public();
         app.new_channel();
         assert!(app.channel_draft.is_some());
         assert_eq!(app.core.user_name(), "user");
@@ -55376,6 +55404,8 @@ mod tests {
         let desk = app.core.agents[0].desk.clone();
         let mut waiting = desk.place_for_test("q1");
         app.make_master_with_undo(0, 1);
+        // 知らせは、次のフレームの始めに出る。
+        app.show_effects();
         assert_eq!(app.core.channels[0].master, second);
         let undo = UndoAction::MasterSwapped {
             channel: app.core.channels[0].id.clone(),
@@ -55630,6 +55660,8 @@ mod tests {
         let mut app = ollama_app(dir.path());
         app.invite_new_agent(0, None, None);
         app.apply_list_action(Some(ListAction::MakeMaster(0, 1)), 0.0);
+        // 知らせは、次のフレームの始めに出る。
+        app.show_effects();
         assert_eq!(app.core.channels[0].master, app.core.agents[1].key);
         assert!(
             app.toasts
@@ -55638,7 +55670,10 @@ mod tests {
         );
         // 作業中なら交代せず、注意を出す。
         app.core.agents[0].busy = true;
+        app.update_public();
         app.apply_list_action(Some(ListAction::MakeMaster(0, 0)), 0.0);
+        // 知らせは、次のフレームの始めに出る。
+        app.show_effects();
         assert_eq!(app.core.channels[0].master, app.core.agents[1].key);
         assert!(
             app.toasts
@@ -57947,7 +57982,7 @@ mod tests {
         app.core
             .begin_import(&mut dialog, Some(&mut Shown::default()));
         assert!(dialog.reading);
-        app.core.imports.mac = Some(dialog);
+        *app.core.imports.mac = Some(dialog);
         settle_import(&mut app, |app| app.core.imports.mac.is_none());
         assert_eq!(app.core.agents.len(), before + 1);
         let index = app.core.agents.len() - 1;
@@ -58114,6 +58149,7 @@ mod tests {
         app.core.channels[0].archived = true;
         app.core.channels.push(open);
         app.set_view(View::Channel(0));
+        app.update_public();
         app.open_import();
         assert_eq!(
             app.core.imports.mac.as_ref().unwrap().channel,
@@ -58162,6 +58198,7 @@ mod tests {
             "moved",
             &[json!({ "type": "user", "cwd": gone, "message": { "content": "依頼" } })],
         );
+        app.update_public();
         app.open_import();
         settle_import(&mut app, |app| {
             app.core.imports.mac.as_ref().unwrap().found.is_some()
@@ -58171,7 +58208,7 @@ mod tests {
         dialog.selected = Some("moved".to_owned());
         app.core
             .begin_import(&mut dialog, Some(&mut Shown::default()));
-        app.core.imports.mac = Some(dialog);
+        *app.core.imports.mac = Some(dialog);
         settle_import(&mut app, |app| {
             !app.core.imports.mac.as_ref().unwrap().reading
         });

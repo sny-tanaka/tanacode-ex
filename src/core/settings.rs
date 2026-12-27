@@ -26,10 +26,7 @@ impl Core {
     }
 
     /// エージェント定義を一覧に入れ（同じ ID なら置き換え）、書きます。書けなくても、開いている間は一覧に残します。
-    pub(in crate::core) fn save_template(
-        &mut self,
-        template: StoredTemplate,
-    ) -> Result<(), Failure> {
+    pub(crate) fn save_template(&mut self, template: StoredTemplate) -> Result<(), Failure> {
         let mut written = Ok(());
         if let Some(db) = self.db.as_mut()
             && let Err(error) = db.save_template(&template)

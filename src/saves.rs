@@ -37,6 +37,11 @@ impl Saves {
         self.waiting.iter().any(|(waiting, _)| *waiting == form)
     }
 
+    /// 欄を開き直したので、前の保存の結果で閉じないようにします。
+    pub(crate) fn forget(&mut self, form: SaveForm) {
+        self.waiting.retain(|(waiting, _)| *waiting != form);
+    }
+
     /// 結果が届いた欄。待っていない（始め直した）番号なら `None`。
     pub(crate) fn finish(&mut self, ticket: u64) -> Option<SaveForm> {
         let position = self.waiting.iter().position(|(_, id)| *id == ticket)?;

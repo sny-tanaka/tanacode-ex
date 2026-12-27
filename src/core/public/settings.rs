@@ -6,15 +6,19 @@ use crate::{
     app_update::Status,
     archive_retention::{PREVIEW_REFRESH_SECS, Preview, Retention},
     avatar_id::Avatar,
-    channel::{self, Member},
+    channel::{self, Channel, Member},
     claude_settings::Roots,
     claude_version::VersionMatch,
     core::{
-        CliError, Core, PluginFolder, Section, plugin_sections_of, retention_label,
-        retention_lines,
+        ChannelDraft, CliError, Core, MasterSwapBlock, NamedAgent, PersonaImport, PluginFolder,
+        Section, blank_template, check_channel_draft, import_persona, name_taken,
+        next_channel_name, persona_imports, plugin_sections_of, retention_label, retention_lines,
+        swap_check, template_name_taken,
         usage::{UsageAccount, usage_accounts},
     },
+    import::ImportDialog,
     l10n::L10n,
+    persona::Persona,
     plugin_cli::Listing,
     provider::{self, Builtins, CliStatus},
     settings::{self, ConnectionProfile, Settings},
@@ -67,6 +71,13 @@ public_part! {
             make: PluginChecks::of,
             same: PluginChecks::is_current
         },
+        /// Mac で開いている、既存の会話の取り込み。
+        import: Arc<Option<ImportDialog>> = with {
+            make: |core: &Core| core.imports.mac.share(),
+            same: |old: &Arc<Option<ImportDialog>>, core: &Core| core.imports.mac.is(old)
+        },
+        /// worktree を用意している途中のエージェント。
+        preparing_worktrees: HashSet<String> = copied(preparing_worktrees),
         /// スマホの画面とつなぐハンドル。
         remote_link: RemoteLink = with {
             make: |core: &Core| RemoteLink(core.remote_app.link()),
@@ -330,6 +341,17 @@ fn avatar_of(
     (chosen.unwrap_or(Avatar::Template(fallback)), fallback)
 }
 
+impl AgentHead {
+    fn named(&self) -> NamedAgent<'_> {
+        NamedAgent {
+            key: &self.key,
+            name: &self.name,
+            channel: &self.channel,
+            archived: self.archived,
+        }
+    }
+}
+
 impl Public {
     /// 登録した接続（ID）。
     pub(crate) fn connection_profile(&self, id: &str) -> Option<&ConnectionProfile> {
@@ -339,6 +361,12 @@ impl Public {
     /// 既定の接続。選んでいる接続が無くなっていれば、登録した最初の接続。
     pub(crate) fn default_connection(&self) -> Option<&ConnectionProfile> {
         default_connection(&self.settings)
+    }
+
+    /// 取り込みの元にできる接続（Claude Code で動く接続）。
+    pub(crate) fn claude_connections(&self) -> impl Iterator<Item = &ConnectionProfile> {
+        let connections = self.settings.connections.iter();
+        connections.filter(|profile| profile.kind == ProviderKind::Claude)
     }
 
     /// エージェントが使う接続とモデル。選んでいないか、選んだ接続が消えていれば既定。接続が 1 つも無ければ `None`。
@@ -368,6 +396,87 @@ impl Public {
     /// 自分の名前。
     pub(crate) fn user_name(&self) -> &str {
         &self.settings.user_name
+    }
+
+    /// エージェント定義（ID）。
+    pub(crate) fn template(&self, id: &str) -> Option<&StoredTemplate> {
+        let mut templates = self.dialogs.templates.iter();
+        templates.find(|template| template.id == id)
+    }
+
+    /// 作る前の、空の下書き（名前は空いているもの）。
+    pub(crate) fn blank_template(&self) -> StoredTemplate {
+        let id = crate::store::new_id();
+        blank_template(
+            id,
+            &self.dialogs.templates,
+            &self.model,
+            self.default_connection(),
+        )
+    }
+
+    /// 名前 `name` を、`id` のほかの定義が使っているか。
+    pub(crate) fn template_name_taken(&self, id: &str, name: &str) -> bool {
+        template_name_taken(&self.dialogs.templates, id, name)
+    }
+
+    /// 下書きに取り込める定義を、ホームと各チャンネルの作業フォルダから読みます。
+    pub(crate) fn persona_imports(&self) -> Vec<PersonaImport> {
+        let channels = self.channels.iter();
+        persona_imports(
+            &self.l,
+            channels.filter_map(|channel| channel.workspace.as_ref()),
+        )
+    }
+
+    /// ファイルの定義を下書きに写します。
+    pub(crate) fn import_persona(&self, draft: &mut StoredTemplate, persona: &Persona) {
+        let connections = &self.settings.connections;
+        let default = self.default_connection();
+        import_persona(
+            draft,
+            persona,
+            &self.dialogs.templates,
+            connections,
+            default,
+        );
+    }
+
+    /// 名前を、エージェント `agent` のほかのだれかが、同じチャンネルで使っているか。
+    pub(crate) fn agent_name_taken(&self, name: &str, agent: &AgentHead) -> bool {
+        let user = self.user_name();
+        let agents = self.agents.iter().map(|agent| agent.named());
+        let place = (name, agent.channel.as_str());
+        name_taken(place, Some(&agent.key), user, agents, &self.archived_agents)
+    }
+
+    /// エージェントをチャンネルのマスターにできるか。交代の操作を出さないときは `None`。
+    pub(crate) fn master_swap_check(
+        &self,
+        channel: &Channel,
+        agent: &AgentHead,
+    ) -> Option<Result<(), MasterSwapBlock>> {
+        let master_busy = self
+            .agent(&channel.master)
+            .is_some_and(|master| master.busy);
+        let preparing = self.dialogs.preparing_worktrees.contains(&agent.key);
+        swap_check(
+            channel,
+            &agent.named(),
+            agent.busy || master_busy,
+            preparing,
+        )
+    }
+
+    /// まだ使っていないチャンネルの名前。
+    pub(crate) fn next_channel_name(&self) -> String {
+        next_channel_name(self.channels.iter().map(|channel| channel.name.as_str()))
+    }
+
+    /// チャンネルを作るダイアログの 1 段目を確かめ、使えない物があれば理由の文言のキーを返します。
+    pub(crate) fn check_channel_draft(&self, draft: &ChannelDraft) -> Result<(), &'static str> {
+        let taken = |name: &str| self.channels.iter().any(|channel| channel.name == name);
+        check_channel_draft(draft, taken, &self.dialogs.templates).map(drop)
     }
 
     /// 自分の名前として使えるか確かめ、そろえた名前か、使えない理由を返します。

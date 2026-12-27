@@ -68,12 +68,12 @@ pub(crate) use archive::{ArchiveKind, Archived, retention_label, retention_lines
 pub(crate) use archive::{PruneWait, gate_allows_delete};
 pub(crate) use asks::{elicitation_id, remote_card_id, this_run};
 pub(crate) use attached::{card_line, info_line, shown_in};
-pub(crate) use channels::ChannelDraft;
+pub(crate) use channels::{ChannelDraft, check_channel_draft, next_channel_name};
 pub(crate) use clock::{Clock, SYNC_TICK};
 pub(crate) use commands::{
     ChannelsCommand, ChannelsEffect, Command, ConnectionDraft, InputCommand, InputEffect,
-    ListsCommand, ListsEffect, SaveRefusal, Secret, SettingChange, SettingsCommand, SettingsEffect,
-    TalkEffect,
+    ListsCommand, ListsEffect, NewMember, SaveRefusal, Secret, SettingChange, SettingsCommand,
+    SettingsEffect, TalkEffect,
 };
 #[cfg(test)]
 pub(crate) use config::RestartReply;
@@ -83,7 +83,8 @@ pub(crate) use conversations::{
     READ_RETRY_FIRST, READ_RETRY_MAX, RELEASE_CONVERSATION_AFTER, read_retry_wait,
 };
 pub(crate) use definitions::{
-    InviteChoice, PersonaImport, agent_settings, template_avatar, template_base_name,
+    InviteChoice, PersonaImport, agent_settings, blank_template, import_persona, persona_imports,
+    template_avatar, template_base_name, template_name_taken,
 };
 #[cfg(test)]
 pub(crate) use delivery::{
@@ -95,7 +96,8 @@ pub(crate) use events::answers_without_conversation;
 pub(crate) use exports::ExportDialog;
 pub(crate) use imports::{PhoneImport, import_folder};
 pub(crate) use members::{
-    ArchiveCause, Invited, MasterSwapBlock, RestoreRefusal, later_failure, settings_workspace,
+    ArchiveCause, Invited, MasterSwapBlock, NamedAgent, RestoreRefusal, later_failure, name_taken,
+    settings_workspace, swap_check,
 };
 pub(crate) use notices::NOTICE_TEXT_CHARS;
 pub(crate) use phone::{PhonePermission, card_id};

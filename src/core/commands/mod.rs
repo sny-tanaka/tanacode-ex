@@ -13,7 +13,7 @@ pub(crate) use channels::{ChannelsCommand, ChannelsEffect};
 pub(crate) use input::{InputCommand, InputEffect};
 pub(crate) use lists::{ListsCommand, ListsEffect};
 pub(crate) use settings::{
-    ConnectionDraft, SaveRefusal, Secret, SettingChange, SettingsCommand, SettingsEffect,
+    ConnectionDraft, NewMember, SaveRefusal, Secret, SettingChange, SettingsCommand, SettingsEffect,
 };
 pub(crate) use talk::{TalkCommand, TalkEffect};
 

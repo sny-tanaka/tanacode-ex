@@ -291,12 +291,21 @@ struct Combinations {
 
 impl Combinations {
     fn new(lists: Vec<Vec<String>>) -> Self {
-        Self {
+        let mut new = Self {
             count: lists.len(),
             longest: lists.iter().map(Vec::len).max().unwrap_or_default(),
             #[cfg(test)]
             copied: lists.iter().map(Vec::len).sum(),
             lists,
+        };
+        new.trim();
+        new
+    }
+
+    /// 語が多すぎれば最初の並びだけを調べる。残りは作り続けない。
+    fn trim(&mut self) {
+        if self.too_many() {
+            self.lists.truncate(1);
         }
     }
 
@@ -338,10 +347,7 @@ impl Combinations {
                 }
             }
         }
-        // 語が多すぎれば最初の並びだけを調べる。残りは作り続けない。
-        if self.too_many() {
-            self.lists.truncate(1);
-        }
+        self.trim();
     }
 
     fn too_many(&self) -> bool {

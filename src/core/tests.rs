@@ -1042,10 +1042,7 @@ fn チャンネルのアーカイブでも_全員の_cli_と_monitor_を止め_�
     let saved = core.db.as_ref().unwrap().remote_sessions().unwrap();
     assert!(saved.is_empty(), "{saved:?}");
     let [first, second] = dropped;
-    assert_eq!(
-        core.take_effects(),
-        [Effect::ArchivesChanged, first, second, Effect::ChannelsGone,]
-    );
+    assert_eq!(core.take_effects(), [first, second, Effect::ChannelsGone]);
     // 戻すと、並びはそのままで、エージェントが自分で入れた予約だけが残る。
     assert!(core.channels.is_empty());
     assert!(core.restore_channel(&channel).is_ok());
@@ -1554,7 +1551,7 @@ fn 更新して閉じるときは_区切りで止めて続きを予約し_未保
     let dir = tempfile::tempdir().unwrap();
     let (mut core, key) = core_to_quit(dir.path(), true);
     core.settings.update_on_quit = true;
-    core.updater = Some(Updater::ready_for_test("9.9.9"));
+    core.updater = Some(Arc::new(Updater::ready_for_test("9.9.9")));
     let secs = crate::store::now_secs();
     let shown = Shown::default();
     assert_eq!(
@@ -1620,7 +1617,7 @@ fn 更新せずに止めて閉じたら_入れ替えず_続きの予約も残さ
     let dir = tempfile::tempdir().unwrap();
     let (mut core, key) = core_to_quit(dir.path(), true);
     core.settings.update_on_quit = true;
-    core.updater = Some(Updater::ready_for_test("9.9.9"));
+    core.updater = Some(Arc::new(Updater::ready_for_test("9.9.9")));
     assert_eq!(
         core.request_quit(1.0, &Unsaved::new()),
         QuitAnswer::WaitPause

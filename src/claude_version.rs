@@ -182,14 +182,27 @@ impl Watch {
         Some(self.generation)
     }
 
-    /// 接続の種類に出す印（比べた結果と、版の語）。Claude Code の接続でないか、まだ版を知らなければ `None`。
-    pub(crate) fn mark(&self, kind: ProviderKind) -> Option<(VersionMatch, Option<&str>)> {
-        if kind != ProviderKind::Claude {
-            return None;
-        }
-        let output = self.known.as_ref()?.as_deref();
-        Some((VersionMatch::of(output, VERIFIED), output.and_then(number)))
+    /// 覚えているバージョンの出力。
+    pub(crate) fn known(&self) -> Option<&Option<String>> {
+        self.known.as_ref()
     }
+
+    /// 接続の種類に出す印（`mark`）。
+    pub(crate) fn mark(&self, kind: ProviderKind) -> Option<(VersionMatch, Option<&str>)> {
+        mark(self.known(), kind)
+    }
+}
+
+/// 接続の種類に出す印（比べた結果と、バージョンの語）。Claude Code の接続でないか、まだバージョンを知らなければ `None`。
+pub(crate) fn mark(
+    known: Option<&Option<String>>,
+    kind: ProviderKind,
+) -> Option<(VersionMatch, Option<&str>)> {
+    if kind != ProviderKind::Claude {
+        return None;
+    }
+    let output = known?.as_deref();
+    Some((VersionMatch::of(output, VERIFIED), output.and_then(number)))
 }
 
 #[cfg(test)]

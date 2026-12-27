@@ -203,6 +203,13 @@ pub(crate) struct Updater {
     data_dir: Option<PathBuf>,
 }
 
+impl PartialEq for Updater {
+    /// 同じ物か（状態は比べない）。
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
 impl Updater {
     /// 動いているアプリの場所とバージョンから始める（確かめるのは裏のスレッド）。
     pub(crate) fn start(

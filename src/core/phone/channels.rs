@@ -145,9 +145,11 @@ impl Core {
         json!({ "state": "done" })
     }
 
-    fn archived_channels_for_phone(&self) -> Value {
-        let channels: Vec<Value> = self
-            .archived(&ArchiveKind::Channels)
+    pub(crate) fn archived_channels_for_phone(&self) -> Value {
+        let Ok(archived) = self.read_archived(&ArchiveKind::Channels) else {
+            return self.refused("", "archive_read_failed");
+        };
+        let channels: Vec<Value> = archived
             .channels
             .into_iter()
             .map(|(id, name)| json!({ "id": id, "name": name }))

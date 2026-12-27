@@ -25,7 +25,7 @@ use cef::{
     CefString, CefStringVisitor, Client, CommandLine, DevToolsMessageObserver, DictionaryValue,
     DownloadHandler, DownloadItem, DownloadItemCallback, Errorcode, Frame, ImplApp,
     ImplBeforeDownloadCallback, ImplBrowser, ImplBrowserHost, ImplBrowserProcessHandler,
-    ImplCefStringVisitor, ImplClient, ImplCommandLine, ImplCookieManager,
+    ImplCallback, ImplCefStringVisitor, ImplClient, ImplCommandLine, ImplCookieManager,
     ImplDevToolsMessageObserver, ImplDownloadHandler, ImplDownloadItem, ImplDownloadItemCallback,
     ImplFrame, ImplKeyboardHandler, ImplLifeSpanHandler, ImplLoadHandler, ImplPostData,
     ImplPostDataElement, ImplRequest, ImplRequestHandler, ImplResourceHandler,

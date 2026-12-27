@@ -2053,6 +2053,7 @@
   "worktree_cleaned_backup": "Uncommitted changes and commits on no branch are kept in the backup {ref}",
   "worktree_cleaned_kept_branch": "Kept the branch {branch}: {count} commit(s) exist only here",
   "worktree_cleanup_failed": "Couldn't clean up the worktree",
+  "worktree_kept_failed": "{names}: {reason}",
   "worktree_kept_in_use": "Kept the worktree of {names} because another agent or channel is using it",
   "worktree_kept_terminal": "Kept the worktree of {names} because a terminal tab of an archived channel is using it",
   "worktree_cleaning_restore_channel": "Couldn't restore the channel because the worktree of its master @{name} is being removed. Restore it after the removal finishes",

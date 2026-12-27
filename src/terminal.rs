@@ -179,7 +179,7 @@ pub(crate) struct TabParts {
 fn current_dir(pid: u32) -> Option<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let pid = i32::try_from(pid).ok()?;
-    // SAFETY: proc_vnodepathinfo は数と字の配列だけの構造体なので、0 で埋めた値は正しい。
+    // SAFETY: proc_vnodepathinfo は数と文字の配列だけの構造体なので、0 で埋めた値は正しい。
     let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
     let size = i32::try_from(std::mem::size_of::<libc::proc_vnodepathinfo>()).ok()?;
     // SAFETY: 渡す領域は info そのもので、大きさも info の大きさ。カーネルはそこに書くだけ。
@@ -549,8 +549,9 @@ impl Terminals {
         }
     }
 
-    /// シェルが動いていて、`folder` かその中を使っているターミナルの、持ち主のチャンネル。開いた場所と、シェルが今
-    /// いる場所のどちらかが中なら、使っているものとします。
+    /// シェルが動いていて、`folder` かその中を使っているターミナルの、持ち主のチャンネル。開いた場所、シェルが今いる
+    /// 場所、フォアグラウンドのプロセス（`(cd … && …)` などのサブシェル）がいる場所のどれかが中なら、使っているもの
+    /// とします。バックグラウンドのジョブがいる場所は見ません。
     pub(crate) fn owners_using(&self, folder: &Path) -> Vec<String> {
         let Ok(folder) = folder.canonicalize() else {
             return Vec::new();
@@ -564,12 +565,19 @@ impl Terminals {
             .iter()
             .filter(|terminal| terminal.running())
             .filter(|terminal| {
+                #[cfg(unix)]
+                let foreground = terminal
+                    .master
+                    .process_group_leader()
+                    .and_then(|pid| u32::try_from(pid).ok());
+                #[cfg(not(unix))]
+                let foreground = None;
                 inside(Path::new(&terminal.cwd))
-                    || terminal
-                        .child
-                        .process_id()
-                        .and_then(current_dir)
-                        .is_some_and(|path| inside(&path))
+                    || [terminal.child.process_id(), foreground]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(current_dir)
+                        .any(|path| inside(&path))
             })
             .map(|terminal| terminal.agent.clone())
             .collect()
@@ -2069,6 +2077,23 @@ mod tests {
         terminals.received(&id, b"\x1b[H\x1b[2J\x1b(0lqk\x1b(B");
         let shown = terminals.with(&id, |terminal| terminal.parser.screen().contents());
         assert!(shown.unwrap().starts_with("┌─┐"));
+        terminals.close(&id);
+    }
+
+    #[test]
+    fn 外で開いたタブも_シェルかサブシェルが移った先を使っているとみなす() {
+        let (outside, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let terminals = Terminals::default();
+        let id = terminals.open("ch", outside.path(), 24, 80).unwrap();
+        let used = || !terminals.owners_using(folder.path()).is_empty();
+        assert!(!used());
+        let at = folder.path().to_str().unwrap();
+        terminals.write(&id, format!("(cd '{at}' && sleep 30)\r").as_bytes());
+        crate::test_wait::until("サブシェルの移動", used);
+        terminals.write(&id, b"\x03");
+        crate::test_wait::until("サブシェルの終了", || !used());
+        terminals.write(&id, format!("cd '{at}'\r").as_bytes());
+        crate::test_wait::until("シェルの移動", used);
         terminals.close(&id);
     }
 }

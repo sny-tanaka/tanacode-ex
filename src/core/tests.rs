@@ -1333,6 +1333,46 @@ fn マスターの_worktree_を消している間は_チャンネルを戻さな
 }
 
 #[test]
+fn チャンネルの_worktree_を消せなければ_名前を付けて_1_回だけ知らせる() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut core, _) = core_with_agent(dir.path());
+    let (first, first_path) = invite_with_worktree(&mut core, repo.path());
+    let invited = core.try_invite_new_agent(0, None, Some("second".to_owned()));
+    let second = invited.unwrap_or_else(|reason| panic!("{reason}")).index;
+    crate::test_wait::until("worktree の用意", || {
+        core.finish_worktree_prepares();
+        core.preparing_worktrees.is_empty()
+    });
+    let second_path = core.agents[second].workspace.clone().unwrap();
+    for path in [first_path, second_path] {
+        git(repo.path(), &["worktree", "lock", path.to_str().unwrap()]);
+    }
+    let names = [first, second].map(|index| format!("@{}", core.agents[index].name));
+    assert!(core.archive_channel(0, &mut Shown::default()));
+    tick_at(&mut core, 0.0);
+    core.take_effects();
+    tick_at(&mut core, 31.0);
+    finish_cleanup(&mut core);
+    tick_at(&mut core, 33.0);
+    finish_cleanup(&mut core);
+    let warnings: Vec<String> = core
+        .take_effects()
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::Warning(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    let locked = core.l.t("worktree_cleanup_locked");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains(&locked), "{warnings:?}");
+    assert!(names.iter().all(|name| warnings[0].contains(name)));
+}
+
+#[test]
 fn 自動で消せなかった_worktree_はやり直さない() {
     if !crate::worktree::tests::git_available() {
         return;
@@ -1369,12 +1409,9 @@ fn ほかのチャンネルが使っている_worktree_は自動で消さない(
     finish_cleanup(&mut core);
     assert!(path.exists());
     let effects = core.take_effects();
-    assert!(
-        effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::Info(_))),
-        "{effects:?}"
-    );
+    let kept = core.l.t("worktree_kept_in_use");
+    let kept = kept.replace("{names}", &format!("@{}", core.agents[index].name));
+    assert!(effects.contains(&Effect::Info(kept)), "{effects:?}");
 }
 
 #[test]

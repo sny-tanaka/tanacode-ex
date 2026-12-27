@@ -2053,6 +2053,7 @@
   "worktree_cleaned_backup": "未コミットの変更や、どのブランチにも含まれないコミットをバックアップ {ref} に保存しました",
   "worktree_cleaned_kept_branch": "ローカルにしかないコミットが {count} 個あるため、ブランチ {branch} は残しました",
   "worktree_cleanup_failed": "worktree を削除できませんでした",
+  "worktree_kept_failed": "{names}: {reason}",
   "worktree_kept_in_use": "{names} の worktree は、ほかのエージェントかチャンネルが使っているため残しました",
   "worktree_kept_terminal": "{names} の worktree は、アーカイブしたチャンネルのターミナルのタブで使っているため残しました",
   "worktree_cleaning_restore_channel": "チャンネルマスター @{name} の worktree を削除中のため、チャンネルを復元できませんでした。削除が終わってから復元してください",

@@ -55,7 +55,7 @@ pub(crate) type WorktreeCleanup = (String, CleanupOutcome);
 /// アーカイブしてから worktree を自動で消すまでの秒数（「元に戻す」のトーストより長くする）。
 pub(crate) const AUTO_CLEANUP_DELAY_SECS: f64 = 30.0;
 
-/// 裏のコマンドや node_modules の準備が終わるのを待つ間、見直す間隔。
+/// 裏のコマンドや node_modules の準備、ターミナルのタブ、ほかの削除が終わるのを待つ間、見直す間隔。
 const AUTO_CLEANUP_RETRY: Duration = Duration::from_secs(2);
 
 /// worktree を自動で消す予定。
@@ -64,19 +64,24 @@ pub(crate) struct AutoCleanup {
     at: Option<f64>,
     /// チャンネルごとアーカイブしたときの、そのチャンネル。
     channel: Option<String>,
+    /// この予定で削除を始めた（始める前に手動で削除したときは、手動の知らせ方をする）。
+    started: bool,
 }
 
 /// 自動では消さずに残した理由。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum KeptReason {
     /// ほかのエージェントかチャンネルが使っている。
     InUse,
     /// 閉じたチャンネルのターミナルのタブが使っている（画面に出ないので、閉じるのを待てない）。
     Terminal,
+    /// 削除できなかった（ロック・サブモジュール・失敗）。知らせる文を持つ。
+    Failed(String),
 }
 
 /// 自動では消さずに残し、まだ知らせていない worktree。
 pub(crate) struct KeptWorktree {
+    key: String,
     name: String,
     channel: Option<String>,
     reason: KeptReason,
@@ -394,6 +399,7 @@ impl Core {
             let planned = AutoCleanup {
                 at: None,
                 channel: channel.map(str::to_owned),
+                started: false,
             };
             self.auto_cleanups.insert(key.to_owned(), planned);
         }
@@ -471,6 +477,9 @@ impl Core {
                 .get(&key)
                 .and_then(|planned| planned.channel.clone());
             if self.cleanup_worktree(&key, check) {
+                if let Some(planned) = self.auto_cleanups.get_mut(&key) {
+                    planned.started = true;
+                }
                 self.effects.push(Effect::ArchiveUndoExpired {
                     agent: key,
                     channel,
@@ -498,6 +507,7 @@ impl Core {
     fn keep_worktree(&mut self, key: &str, channel: Option<String>, reason: KeptReason) {
         let name = self.agent_name(key);
         self.auto_kept.push(KeptWorktree {
+            key: key.to_owned(),
             name,
             channel,
             reason,
@@ -520,21 +530,41 @@ impl Core {
                         .any(|planned| planned.channel == kept.channel)
             });
         self.auto_kept = waiting;
-        for (reason, text) in [
-            (KeptReason::InUse, "worktree_kept_in_use"),
-            (KeptReason::Terminal, "worktree_kept_terminal"),
-        ] {
+        // 待つ間に戻したエージェントの分は知らせない。
+        let ready: Vec<KeptWorktree> = ready
+            .into_iter()
+            .filter(|kept| self.still_archived(&kept.key))
+            .collect();
+        let mut reasons: Vec<&KeptReason> = Vec::new();
+        for kept in &ready {
+            if !reasons.contains(&&kept.reason) {
+                reasons.push(&kept.reason);
+            }
+        }
+        for reason in reasons {
             let mut names: Vec<String> = ready
                 .iter()
-                .filter(|kept| kept.reason == reason)
+                .filter(|kept| kept.reason == *reason)
                 .map(|kept| format!("@{}", kept.name))
                 .collect();
-            if names.is_empty() {
-                continue;
-            }
             names.sort();
             let names = names.join(&self.l.t("list_separator"));
-            self.inform(self.l.t(text).replace("{names}", &names));
+            match reason {
+                KeptReason::InUse => {
+                    self.inform(self.l.t("worktree_kept_in_use").replace("{names}", &names));
+                }
+                KeptReason::Terminal => {
+                    self.inform(
+                        self.l
+                            .t("worktree_kept_terminal")
+                            .replace("{names}", &names),
+                    );
+                }
+                KeptReason::Failed(text) => {
+                    let line = self.l.t("worktree_kept_failed").replace("{names}", &names);
+                    self.warn(line.replace("{reason}", text));
+                }
+            }
         }
     }
 
@@ -558,6 +588,7 @@ impl Core {
         self.cleanup_failures.remove(key);
         // 消せなくても、自動ではやり直さない（アーカイブの一覧からは削除できる）。
         let planned = self.auto_cleanups.remove(key);
+        let planned = planned.filter(|planned| planned.started);
         let result = match outcome {
             CleanupOutcome::Ran(result) => result,
             CleanupOutcome::InUse => {
@@ -572,6 +603,11 @@ impl Core {
             }
         };
         let cleaned = result.is_ok();
+        // 自動の削除で残した理由は、名前を付けてまとめて知らせる。
+        let failed = match &result {
+            Ok(_) => None,
+            Err(_) => planned,
+        };
         match result {
             Ok(removal) => self.worktree_cleaned(key, &removal),
             Err(worktree::RemoveError::Locked(reason)) => {
@@ -582,27 +618,40 @@ impl Core {
                         .t("worktree_cleanup_locked_reason")
                         .replace("{reason}", &reason)
                 };
-                self.cleanup_failures.insert(key.to_owned(), reason.clone());
-                self.warn(reason);
+                self.cleanup_failed(key, reason, failed);
             }
             Err(worktree::RemoveError::SubmoduleChanges(paths)) => {
                 let reason = self
                     .l
                     .t("worktree_cleanup_submodules")
                     .replace("{paths}", &paths.join(", "));
-                self.cleanup_failures.insert(key.to_owned(), reason.clone());
-                self.warn(reason);
+                self.cleanup_failed(key, reason, failed);
             }
             Err(error @ worktree::RemoveError::Failed(_)) => {
                 let reason = self.l.t("worktree_cleanup_failed");
-                self.cleanup_failures.insert(key.to_owned(), reason);
-                self.fail("worktree_cleanup_failed", error);
+                if failed.is_none() {
+                    self.cleanup_failures.insert(key.to_owned(), reason);
+                    self.fail("worktree_cleanup_failed", error);
+                } else {
+                    self.cleanup_failed(key, reason, failed);
+                }
             }
         }
         // 古いアーカイブを消す前の片付けなら、そのチャンネルの待ちを減らす（すべて片付いたら消す）。
         self.prune_worktree_done(key, cleaned);
         // 開いているアーカイブの一覧を読み直す（片付けた行のボタンを消す）。
         self.effects.push(Effect::ArchiveListChanged);
+    }
+
+    /// 削除できなかった理由を残して知らせます。自動の削除（`planned` がある）なら、まとめて知らせます。
+    fn cleanup_failed(&mut self, key: &str, reason: String, planned: Option<AutoCleanup>) {
+        self.cleanup_failures.insert(key.to_owned(), reason.clone());
+        match planned {
+            Some(planned) => {
+                self.keep_worktree(key, planned.channel, KeptReason::Failed(reason));
+            }
+            None => self.warn(reason),
+        }
     }
 
     /// 片付けた worktree のエージェントの作業フォルダとブランチを外して保存し、何を残したかを知らせます。

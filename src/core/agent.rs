@@ -1413,6 +1413,11 @@ impl Agent {
                     .answer
                     .send(ToolResult::error("投稿を変更できませんでした。"));
             }
+            UiEvent::NameThread(request) => {
+                let _ = request
+                    .answer
+                    .send(ToolResult::error("スレッドの名前を変更できませんでした。"));
+            }
             UiEvent::Read(request) => {
                 let _ = request
                     .answer

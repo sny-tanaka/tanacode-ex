@@ -144,7 +144,7 @@ When work stops because of an error or a usage limit, it is shown under the post
 
 You are notified on your Mac, on your phone and at the bottom right of the app when you are mentioned in a channel or thread. This includes questions and permission requests addressed to you there. Reminders you set on a post with "Remind me" also notify you when their time comes. Finished work, errors, usage limits and requests in one-to-one conversations do not notify you, so check the sidebar and the Inbox for them. The same goes for an agent that waits for you to log in to an MCP server or enter a key, even during work in a channel: it is shown in the sidebar and the Inbox without a notification.
 
-Mentions of you and things waiting for your answer are collected in the Inbox in the sidebar. Threads lists the threads from every channel, most recent reply first. You can name a thread from its header or by right-clicking it. Press ⇧⌘A to open the things waiting for your answer one by one, in the same order as the Inbox.
+Mentions of you and things waiting for your answer are collected in the Inbox in the sidebar. Threads lists the threads from every channel, most recent reply first. You can name a thread from its header or by right-clicking it. You can also ask an agent to name one. Agents never change or remove a name you gave. Press ⇧⌘A to open the things waiting for your answer one by one, in the same order as the Inbox.
 
 ### Mentions and completion
 

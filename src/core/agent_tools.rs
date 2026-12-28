@@ -1,4 +1,4 @@
-//! エージェントのツールからの頼み（投稿、スタンプ、投稿の変更、読むこと、マスターへの確認）。
+//! エージェントのツールからの依頼（投稿、スタンプ、投稿の変更、スレッドの名前、読むこと、マスターへの確認）。
 
 use super::{ChatItem, ChatItems, Core, Effect, NewPost, PostChangeError, PostImages, Shown};
 use crate::core::ChannelsEffect;
@@ -482,6 +482,56 @@ impl Core {
         }
     }
 
+    /// エージェントからの、スレッドの名前を付ける・変更する・削除する依頼を受けます。参加しているチャンネルのスレッドだけが
+    /// 対象です。人が付けた名前は、変更も削除もしません（エージェントが付けた名前は、ほかのエージェントも変更できます）。
+    pub(crate) fn agent_name_thread(
+        &mut self,
+        index: usize,
+        request: &runtime::NameThreadRequest,
+    ) -> ToolResult {
+        let target = match self.joined_channel(index, &request.channel) {
+            Ok(target) => target,
+            Err(error) => return error,
+        };
+        let channel = &self.channels[target];
+        // 元の投稿を削除して返信も無いスレッドは、画面に出ないので対象にしない。
+        let Some(root) = channel
+            .root_of(&request.thread)
+            .filter(|root| channel.lists_root(root))
+        else {
+            return ToolResult::error(format!(
+                "#{} にスレッド {} が見つかりません。",
+                channel.name, request.thread
+            ));
+        };
+        let name = crate::thread_name::normalize(&request.name);
+        let current = self.thread_names.get(&root);
+        if current == name.as_deref() {
+            return ToolResult::ok(match current {
+                Some(name) => {
+                    format!("変更はありません（スレッド {root} の名前は既に「{name}」です）。")
+                }
+                None => format!("変更はありません（スレッド {root} に名前はありません）。"),
+            });
+        }
+        if let Some(current) = current
+            && self.thread_names.named_by_user(&root)
+        {
+            return ToolResult::error(format!(
+                "スレッド {root} の名前「{current}」はユーザーが付けたため、変更も削除もできません。変更が必要なときは、ユーザーに依頼してください。"
+            ));
+        }
+        let done = match &name {
+            Some(name) => format!("スレッド {root} の名前を「{name}」にしました。"),
+            None => format!("スレッド {root} の名前を削除しました。"),
+        };
+        if self.save_thread_name(target, &root, name, true) {
+            ToolResult::ok(done)
+        } else {
+            ToolResult::error("スレッドの名前を保存できませんでした。もう一度お試しください。")
+        }
+    }
+
     /// 投稿を消します。人が消すときも、エージェントが自分の投稿を消すときも、どの古さの投稿でも、ここを通ります。引用した側の
     /// 場所と指紋・訳・「後で見る」の印も、一緒に片付けます。消せないわけ（無い・書き手でない）は、中の `Err` で返します。
     pub(crate) fn delete_post(
@@ -674,6 +724,9 @@ impl Core {
                     channel.name,
                     posts.len()
                 );
+                if let Some(name) = self.thread_name_line(&root) {
+                    text.push_str(&name);
+                }
                 for post in &posts {
                     text.push('\n');
                     text.push_str(&show(channel, post));
@@ -795,6 +848,9 @@ impl Core {
                 for (post, replies) in &page {
                     text.push('\n');
                     text.push_str(&show(channel, post));
+                    if let Some(name) = self.thread_name_line(&post.id) {
+                        text.push_str(&name);
+                    }
                     if *replies > 0 {
                         text.push_str(&format!(
                             "（スレッドの返信 {replies} 件。read_thread で読めます）\n"
@@ -918,6 +974,17 @@ impl Core {
                 ToolResult::ok(text).with_posts(shown)
             }
         }
+    }
+
+    /// 読むツールの結果に添える、スレッド（根の ID）の名前の行。名前が無ければ `None`。
+    fn thread_name_line(&self, root: &str) -> Option<String> {
+        let name = self.thread_names.get(root)?;
+        let by = if self.thread_names.named_by_user(root) {
+            "。ユーザーが付けた名前です"
+        } else {
+            ""
+        };
+        Some(format!("（スレッドの名前: 「{name}」{by}）\n"))
     }
 
     /// スレッド `thread`（その根か返信）の根の ID と、根（あれば先頭）と消していない返信。スレッドが無ければ `None`。

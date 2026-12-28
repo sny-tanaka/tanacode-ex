@@ -38040,7 +38040,7 @@ mod tests {
         let channel = app.core.channels[0].id.clone();
         app.core
             .thread_names
-            .set(&channel, &root, Some("税率".to_owned()));
+            .set(&channel, &root, Some("税率".to_owned()), false);
         assert_eq!(work(&mut app).as_deref(), Some("税率"));
         // 1 対 1 の依頼は、その依頼の 1 行目。
         let agent = &mut app.core.agents[1];
@@ -59214,7 +59214,7 @@ mod tests {
         let kept = published(&app).conversations["view:threads"].clone();
         app.core
             .thread_names
-            .set(&channel, &root, Some("名前を付けた".to_owned()));
+            .set(&channel, &root, Some("名前を付けた".to_owned()), false);
         app.sync_remote_app(11.0);
         assert!(Arc::ptr_eq(
             &kept,

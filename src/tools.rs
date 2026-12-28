@@ -424,6 +424,12 @@ pub(crate) fn summarize(name: &str, args: &Value) -> String {
             text("channel").trim_start_matches('#'),
             text("thread")
         ),
+        NAME_THREAD => format!(
+            "#{} {} {}",
+            text("channel").trim_start_matches('#'),
+            text("thread"),
+            text("name")
+        ),
         _ if name.starts_with("mcp__") && args.as_object().is_some_and(|args| !args.is_empty()) => {
             args.to_string()
         }
@@ -641,7 +647,7 @@ pub(crate) fn search_posts_definition() -> Value {
 pub(crate) fn read_channel_definition() -> Value {
     function(
         "read_channel",
-        "Read the recent top-level posts of a tanacode-ex channel you belong to, newest first, with each post's ID, author, text, stamps and the number of replies in its thread. Use this to trace the conversation that led up to a request; call read_thread to read a thread's replies. To go further back, call again with before set to the ID of the oldest post you got.",
+        "Read the recent top-level posts of a tanacode-ex channel you belong to, newest first, with each post's ID, author, text, stamps, the number of replies in its thread and the thread's name if it has one. Use this to trace the conversation that led up to a request; call read_thread to read a thread's replies. To go further back, call again with before set to the ID of the oldest post you got.",
         json!({
             "channel":{"type":"string","description":"Channel name without the leading #. You must be a member of it."},
             "limit":{"type":"integer","description":"Maximum number of posts to return, 1 to 50. Optional; the default is 20."},
@@ -705,12 +711,29 @@ pub(crate) fn archive_agent_definition() -> Value {
 pub(crate) fn read_thread_definition() -> Value {
     function(
         "read_thread",
-        "Read every post of a thread in a tanacode-ex channel you belong to, oldest first, with each post's ID, author, text and stamps.",
+        "Read every post of a thread in a tanacode-ex channel you belong to, oldest first, with the thread's name if it has one and each post's ID, author, text and stamps.",
         json!({
             "channel":{"type":"string","description":"Channel name without the leading #. You must be a member of it."},
             "thread":{"type":"string","description":"ID of the thread's root post, or of any reply in it."}
         }),
         &["channel", "thread"],
+    )
+}
+
+/// スレッドに名前を付けるツール。
+pub(crate) const NAME_THREAD: &str = "name_thread";
+
+/// スレッドに名前を付けるツールの定義。投稿のツールと同じく、親のエージェントにだけ渡します。
+pub(crate) fn name_thread_definition() -> Value {
+    function(
+        NAME_THREAD,
+        "Give a thread in a tanacode-ex channel you belong to a name, or change or remove the name an agent gave it. The name is shown to the user and the other agents in place of the beginning of the thread's first post, in the thread's header and in the list of threads. Use it when you are asked to, or when the thread has no name and its first post does not make clear what the thread is about. Keep the name short and specific, in the language of the thread, and do not keep changing it as the work goes on. You cannot change or remove a name the user gave. read_thread and read_channel show the current name. Naming does not notify anyone.",
+        json!({
+            "channel":{"type":"string","description":"Channel name without the leading #. You must be a member of it."},
+            "thread":{"type":"string","description":"ID of the thread's root post, or of any reply in it."},
+            "name":{"type":"string","description":"The new name: one line, up to 80 characters (the rest is cut off). An empty string removes the name."}
+        }),
+        &["channel", "thread", "name"],
     )
 }
 

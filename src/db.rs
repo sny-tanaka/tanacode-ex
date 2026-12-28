@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 /// データベースの形の版（`PRAGMA user_version`）。形を変えたら上げます。`ADDITIVE_FROM` から後の版は、
 /// 順に今の形へ移し、中身を引き継ぎます（`Db::migrate`）。それより古い版は、消さずに退けて新しく作ります（`Db::open`）。
-const SCHEMA_VERSION: i64 = 64;
+const SCHEMA_VERSION: i64 = 65;
 
 /// `channels.master_answers` の列に書く値。チャンネルマスターはいつもチャンネル内の実行許可に答える（切り替えは
 /// 無い）ので、この列は読みません。列は前の版のために残し、前の版がオンとして読むよう真を書きます。
@@ -154,13 +154,15 @@ CREATE TABLE IF NOT EXISTS thread_reads (
 );
 ";
 
-/// 人がスレッドに付けた名前（`crate::thread_name`。1 つのスレッドに 1 行。名前の無いスレッドは行を持たない）。
+/// 人かエージェントがスレッドに付けた名前（`crate::thread_name`。1 つのスレッドに 1 行。名前の無いスレッドは行を持たない）。
 /// `root` はスレッドの根の投稿の ID。チャンネルを消すと一緒に消えます。
 const THREAD_NAMES: &str = "
 CREATE TABLE IF NOT EXISTS thread_names (
     channel TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
     root TEXT NOT NULL,
     name TEXT NOT NULL,
+    -- エージェントが付けた名前か（バージョン 65 で追加した列）。
+    by_agent INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (channel, root)
 );
 ";
@@ -1321,6 +1323,15 @@ impl Db {
                 add_column(&tx, "channels", "folders", "TEXT NOT NULL DEFAULT '[]'")?;
                 add_column(&tx, "agents", "work_folders", "TEXT NOT NULL DEFAULT '[]'")?;
             }
+            if version < 65 {
+                // 64 → 65: スレッドの名前をエージェントが付けたかの列を追加する（以前のバージョンの名前は、すべて人が付けた物）。
+                add_column(
+                    &tx,
+                    "thread_names",
+                    "by_agent",
+                    "INTEGER NOT NULL DEFAULT 0",
+                )?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             return tx.commit();
         }
@@ -1345,18 +1356,20 @@ impl Db {
         tx.commit()
     }
 
-    /// スレッドの名前を書きます（`None` なら行を消す）。
+    /// スレッドの名前を書きます（`None` なら行を消す）。`by_agent` は、エージェントが付けた名前か。
     pub(crate) fn save_thread_name(
         &mut self,
         channel: &str,
         root: &str,
         name: Option<&str>,
+        by_agent: bool,
     ) -> rusqlite::Result<()> {
         match name {
             Some(name) => self.conn.execute(
-                "INSERT INTO thread_names (channel, root, name) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(channel, root) DO UPDATE SET name = excluded.name",
-                params![channel, root, name],
+                "INSERT INTO thread_names (channel, root, name, by_agent) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(channel, root)
+                 DO UPDATE SET name = excluded.name, by_agent = excluded.by_agent",
+                params![channel, root, name, by_agent],
             )?,
             None => self.conn.execute(
                 "DELETE FROM thread_names WHERE channel = ?1 AND root = ?2",
@@ -1371,12 +1384,13 @@ impl Db {
         &self,
     ) -> rusqlite::Result<Vec<crate::thread_name::ThreadName>> {
         self.conn
-            .prepare("SELECT channel, root, name FROM thread_names")?
+            .prepare("SELECT channel, root, name, by_agent FROM thread_names")?
             .query_map([], |row| {
                 Ok(crate::thread_name::ThreadName {
                     channel: row.get(0)?,
                     root: row.get(1)?,
                     name: row.get(2)?,
+                    by_agent: row.get(3)?,
                 })
             })?
             .collect()
@@ -5682,7 +5696,7 @@ mod tests {
             assert_eq!(user_version(&db.conn).unwrap(), SCHEMA_VERSION);
             assert!(db.undelivered().unwrap().is_empty());
             assert_eq!(db.count("thread_names"), 0);
-            db.save_thread_name(&channel.id, &root, Some("名前"))
+            db.save_thread_name(&channel.id, &root, Some("名前"), false)
                 .unwrap();
             assert_eq!(db.count("thread_names"), 1);
             let items = vec![crate::handover::Undelivered {
@@ -6588,11 +6602,13 @@ mod tests {
                  VALUES ('c-1', 'general', 'm', 1, 1);",
             )
             .unwrap();
-        db.save_thread_name("c-1", "p-1", Some("税率")).unwrap();
-        db.save_thread_name("c-1", "p-1", Some("税率の設定"))
+        db.save_thread_name("c-1", "p-1", Some("税率"), true)
             .unwrap();
-        db.save_thread_name("c-1", "p-2", Some("画面")).unwrap();
-        db.save_thread_name("c-1", "p-2", None).unwrap();
+        db.save_thread_name("c-1", "p-1", Some("税率の設定"), false)
+            .unwrap();
+        db.save_thread_name("c-1", "p-2", Some("画面"), false)
+            .unwrap();
+        db.save_thread_name("c-1", "p-2", None, false).unwrap();
         drop(db);
         let db = Db::open(&path).unwrap();
         assert_eq!(names(&db), [("p-1".to_owned(), "税率の設定".to_owned())]);
@@ -6608,6 +6624,53 @@ mod tests {
         let db = Db::open(&path).unwrap();
         assert_eq!(user_version(&db.conn).unwrap(), SCHEMA_VERSION);
         assert!(names(&db).is_empty());
+    }
+
+    #[test]
+    fn スレッドの名前は付けた側も保存し_バージョン64の名前は人が付けた物として読む() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(dir.path());
+        let names = |db: &Db| -> Vec<(String, bool)> {
+            let mut names: Vec<(String, bool)> = db
+                .load_thread_names()
+                .unwrap()
+                .into_iter()
+                .map(|item| (item.name, item.by_agent))
+                .collect();
+            names.sort();
+            names
+        };
+        let mut db = Db::open(&path).unwrap();
+        db.conn
+            .execute_batch(
+                "INSERT INTO channels (id, name, master, created_at, updated_at)
+                 VALUES ('c-1', 'general', 'm', 1, 1);",
+            )
+            .unwrap();
+        db.save_thread_name("c-1", "p-1", Some("a"), true).unwrap();
+        db.save_thread_name("c-1", "p-2", Some("b"), false).unwrap();
+        db.save_thread_name("c-1", "p-3", Some("c"), true).unwrap();
+        // 人が付け直すと、人の名前になる
+        db.save_thread_name("c-1", "p-3", Some("c"), false).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        let named = |a: bool| {
+            vec![
+                ("a".to_owned(), a),
+                ("b".to_owned(), false),
+                ("c".to_owned(), false),
+            ]
+        };
+        assert_eq!(names(&db), named(true));
+        db.conn
+            .execute_batch(
+                "ALTER TABLE thread_names DROP COLUMN by_agent; PRAGMA user_version = 64;",
+            )
+            .unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(user_version(&db.conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(names(&db), named(false));
     }
 
     #[test]

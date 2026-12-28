@@ -977,7 +977,7 @@ fn posts_more(app: &mut TanacodeApp, dir: &std::path::Path, files: &[String]) {
     app.core.saved.done(&roots[1], BASE + 30_000);
     app.core
         .thread_names
-        .set(&id, &roots[0], Some("名前を付けた話題".to_owned()));
+        .set(&id, &roots[0], Some("名前を付けた話題".to_owned()), false);
     let soon = 4_000_000_000;
     let scheduled = &app.core.scheduled;
     scheduled

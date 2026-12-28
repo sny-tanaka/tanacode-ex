@@ -505,6 +505,8 @@ pub(crate) struct Core {
     /// 別のスレッドで片付けている worktree（エージェントのキー）と、その結果を受け取るチャネル（画面を止めないため）。
     pub cleaning_worktrees: Kept<HashSet<String>>,
     pub worktree_cleanups: (Sender<WorktreeCleanup>, Receiver<WorktreeCleanup>),
+    /// worktree を片付ける順番。片付ける間だけ持ち、同じリポジトリの git を同時に動かさない。
+    worktree_turn: Arc<tokio::sync::Mutex<()>>,
     /// アーカイブしたエージェントの worktree を削除できなかったわけ（鍵ごと）。
     pub cleanup_failures: HashMap<String, String>,
     /// worktree を自動で消す予定（エージェントのキーごと）。
@@ -729,6 +731,7 @@ impl Core {
             checked_interrupted_prepares: false,
             cleaning_worktrees: Kept::default(),
             worktree_cleanups: mpsc::channel(),
+            worktree_turn: Arc::default(),
             cleanup_failures: HashMap::new(),
             auto_cleanups: HashMap::new(),
             auto_kept: Vec::new(),

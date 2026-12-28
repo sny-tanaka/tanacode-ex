@@ -2523,3 +2523,110 @@ fn チャンネルをアーカイブしたら_見ている場所もコアが移�
         assert_eq!((shown.screen, shown.place), (None, None), "{case}");
     }
 }
+
+/// 専用の worktree を持つメンバー 2 人ごとアーカイブし、起動し直した形にしたチャンネル。ID と worktree を返します。
+fn archived_with_two_worktrees(core: &mut Core, repo: &std::path::Path) -> (String, [PathBuf; 2]) {
+    let (_, first) = invite_with_worktree(core, repo);
+    let invited = core.try_invite_new_agent(0, None, Some("second".to_owned()));
+    let second = invited.unwrap_or_else(|reason| panic!("{reason}")).index;
+    crate::test_wait::until("worktree の用意", || {
+        core.finish_worktree_prepares();
+        core.preparing_worktrees.is_empty()
+    });
+    let second = core.agents[second].workspace.clone().unwrap();
+    let channel = core.channels[0].id.clone();
+    assert!(core.archive_channel(0, &mut Shown::default()));
+    // 画面に読み込んでいるエージェントは消さない。
+    core.agents.clear();
+    core.settings.archive_retention = Some(crate::archive_retention::Retention::Days30);
+    core.take_effects();
+    (channel, [first, second])
+}
+
+/// 31 日後の時刻で古いアーカイブを消し、終わるまで待つ。
+fn prune_to_end(core: &mut Core) -> Option<crate::archive_retention::Round> {
+    core.prune_archives(crate::store::now_secs() + 31 * 24 * 60 * 60);
+    finish_prune(core)
+}
+
+fn finish_prune(core: &mut Core) -> Option<crate::archive_retention::Round> {
+    finish_cleanup(core);
+    crate::test_wait::until("アーカイブの削除", || {
+        core.finish_archive_deletes();
+        core.deleting.is_empty()
+    });
+    core.last_prune_report.take()
+}
+
+#[test]
+fn 古いアーカイブの_worktree_は_1_つずつ消し_失敗しても残りを消して次の回に試す() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    use crate::archive_retention::Round;
+    let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut core, _) = core_with_agent(dir.path());
+    let (channel, [first, second]) = archived_with_two_worktrees(&mut core, repo.path());
+    let at = first.to_str().unwrap();
+    git(repo.path(), &["worktree", "lock", at]);
+    // ほかの片付けが終わるまでは、どれも始めない。
+    let turn = core.worktree_turn.clone();
+    let busy = turn.try_lock().unwrap();
+    core.prune_archives(crate::store::now_secs() + 31 * 24 * 60 * 60);
+    assert_eq!(core.cleaning_worktrees.len(), 2);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(core.worktree_cleanups.1.try_recv().is_err());
+    assert!(first.exists() && second.exists());
+    drop(busy);
+    // 片方を消せなくても、もう片方は消す。チャンネルは残す。
+    let round = finish_prune(&mut core);
+    assert!(first.exists() && !second.exists());
+    let kept = Round {
+        worktree_failed: 1,
+        ..Round::default()
+    };
+    assert_eq!(round, Some(kept));
+    let archived = |core: &Core| {
+        let channels = core.db.as_ref().unwrap().archived_channels().unwrap();
+        channels.iter().any(|(_, id, _)| *id == channel)
+    };
+    assert!(archived(&core));
+    // 次の回は、残った分だけを片付けて、チャンネルも消す。
+    git(repo.path(), &["worktree", "unlock", at]);
+    let deleted = Round {
+        deleted: 1,
+        ..Round::default()
+    };
+    assert_eq!(prune_to_end(&mut core), Some(deleted));
+    assert!(!first.exists() && !archived(&core));
+    // git の記録とブランチも残らない。
+    let list = git(repo.path(), &["worktree", "list", "--porcelain"]);
+    assert_eq!(list.matches("worktree ").count(), 1, "{list}");
+    let branches = git(repo.path(), &["branch", "--list", "tanacode/*"]);
+    assert!(branches.is_empty(), "{branches}");
+}
+
+#[test]
+fn アプリを閉じるときは_順番を待つ古いアーカイブの_worktree_を残し_やめれば次の回に消す() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut core, _) = core_with_agent(dir.path());
+    let (channel, paths) = archived_with_two_worktrees(&mut core, repo.path());
+    let turn = core.worktree_turn.clone();
+    let busy = turn.try_lock().unwrap();
+    core.prune_archives(crate::store::now_secs() + 31 * 24 * 60 * 60);
+    let answer = core.request_quit(0.0, &Unsaved::new());
+    assert_eq!(answer, QuitAnswer::WaitCleanup);
+    drop(busy);
+    finish_prune(&mut core);
+    assert!(paths.iter().all(|path| path.exists()));
+    assert!(!core.background_cleaning());
+    let channels = core.db.as_ref().unwrap().archived_channels().unwrap();
+    assert!(channels.iter().any(|(_, id, _)| *id == channel));
+    core.abandon_quit();
+    let round = prune_to_end(&mut core).unwrap();
+    assert_eq!((round.deleted, round.worktree_failed), (1, 0));
+    assert!(paths.iter().all(|path| !path.exists()));
+}

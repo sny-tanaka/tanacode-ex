@@ -778,7 +778,7 @@ impl Core {
     }
 
     /// 設定の日数より前に最後に動いた、アーカイブしたチャンネルを丸ごと消します（`now` は今の時刻・秒）。
-    /// メンバーに worktree が残っていれば先に片付け（`cleanup_worktree`。何も失わない）、すべて片付いたら消す。
+    /// メンバーに worktree が残っていれば先に 1 つずつ片付け（`cleanup_before_prune`。何も失わない）、すべて片付いたら消す。
     /// 作業中・確認待ち・予約のあるもの・画面に読み込んだままのものは消さない。消した数と残した数はトーストで知らせる。
     pub(crate) fn prune_archives(&mut self, now: u64) {
         use archive_retention::Decision;
@@ -812,7 +812,7 @@ impl Core {
                             deleting: deleting.clone(),
                             channel: channel.clone(),
                         });
-                        if self.cleanup_worktree(&key, check) {
+                        if self.cleanup_before_prune(&key, check) {
                             wait.pending.insert(key);
                         } else {
                             wait.failed = true;

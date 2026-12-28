@@ -50,6 +50,16 @@ const DEVICES: [&str; 7] = [
 const MAX_MATCHES: usize = 2_000;
 /// リンクを探して見る数の上限。
 const MAX_VISITS: usize = 3_000;
+/// 写すフォルダの中を一覧する数の上限。
+const MAX_LISTED: usize = 30_000;
+/// 写すフォルダの中で見つける、確かめる名前の数の上限。
+const MAX_FOUND: usize = 2_000;
+/// アーカイブの一覧の長さの上限（バイト）。
+const MAX_LISTING: u64 = 8_000_000;
+/// アーカイブの一覧を待つ時間の上限。
+const MAX_LISTING_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+/// 中身を比べるファイルの大きさの上限（バイト）。
+const MAX_COMPARED: u64 = 1_000_000;
 /// git の小さなファイルを読む長さの上限（バイト）。
 const MAX_SMALL_FILE: u64 = 4_096;
 /// ワイルドカードを含む 1 つの名前の長さの上限。
@@ -246,6 +256,70 @@ impl Surroundings {
             })
     }
 
+    /// フォルダ `folder` の下の、`hit` に当たる物の相対パス。`admits` に当たらない物の下へは入らない。`follows` ならリンクの先へも
+    /// 入る。`closed` に当たるフォルダは中へ入らず、それ 1 つを調べる。全部を見られなければ 2 つ目が偽。
+    pub(crate) fn names_below(
+        &self,
+        folder: &Path,
+        follows: bool,
+        admits: &dyn Fn(&Path) -> bool,
+        closed: &dyn Fn(&Path) -> bool,
+        hit: &dyn Fn(&Path) -> bool,
+    ) -> (Vec<PathBuf>, bool) {
+        let mut found = Vec::new();
+        if !folder.is_dir() {
+            return (found, true);
+        }
+        let mut visits = 0;
+        let mut rest = vec![PathBuf::new()];
+        while let Some(inside) = rest.pop() {
+            let Ok(entries) = std::fs::read_dir(folder.join(&inside)) else {
+                return (found, false);
+            };
+            for entry in entries.flatten() {
+                visits += 1;
+                if visits > MAX_LISTED || found.len() > MAX_FOUND {
+                    return (found, false);
+                }
+                let inside = inside.join(entry.file_name());
+                if !admits(&inside) {
+                    continue;
+                }
+                let Ok(kind) = entry.file_type() else {
+                    return (found, false);
+                };
+                let is_folder =
+                    kind.is_dir() || (follows && kind.is_symlink() && entry.path().is_dir());
+                if is_folder && !closed(&inside) {
+                    rest.push(inside);
+                } else if hit(&inside) {
+                    found.push(inside);
+                }
+            }
+        }
+        (found, true)
+    }
+
+    /// アーカイブの中の名前（展開する道具と同じ物に一覧を出させる）。読めなければ `None`。
+    pub(crate) fn archive_names(&self, file: &Path, zip: bool) -> Option<Vec<String>> {
+        let programs: &[(&str, &[&str])] = if zip {
+            &[("unzip", &["-Z1"])]
+        } else {
+            &[("tar", &["-tf"])]
+        };
+        // 書く側を待つパイプと、終わりの無いデバイスは読まない。`unzip x` は `x.zip` も探す。
+        let mut file = file.to_path_buf();
+        if zip && file.symlink_metadata().is_err() {
+            file.as_mut_os_string().push(".zip");
+        }
+        if !std::fs::metadata(&file).is_ok_and(|meta| meta.is_file()) {
+            return None;
+        }
+        programs
+            .iter()
+            .find_map(|(program, args)| listed_by(program, args, &file))
+    }
+
     /// `folder` で git を動かすとき、git が作業フォルダの中のファイルを設定として読まないか。上へたどって最初に見つかるのが
     /// ふつうの `.git` なら真で、git のディレクトリの形をした物が先にあれば偽。
     pub(crate) fn git_ready(&self, folder: &Path) -> bool {
@@ -287,10 +361,74 @@ impl Surroundings {
     }
 }
 
-/// 普通の小さなファイルの中身。終わりの無いデバイスと、書く側を待つパイプは読まない。
+/// 道具の出す名前の一覧。失敗するか、時間がかかりすぎるか、多すぎれば `None`。
+fn listed_by(program: &str, args: &[&str], file: &Path) -> Option<Vec<String>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args(args)
+        .arg(file)
+        // 日本語の名前があると、文字コードの決まらない macOS の tar は失敗を返す。
+        .env("LC_ALL", "en_US.UTF-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let out = child.stdout.take()?;
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let read = out.take(MAX_LISTING + 1).read_to_end(&mut bytes);
+        let _ = send.send(read.ok().map(|_| bytes));
+    });
+    let bytes = receive.recv_timeout(MAX_LISTING_TIME).ok().flatten();
+    // 途中でやめた物は、ここで終わらせる。読み終えた物は終わっているので、結果は変わらない。
+    let bytes = bytes.filter(|bytes| bytes.len() as u64 <= MAX_LISTING);
+    if bytes.is_none() {
+        let _ = child.kill();
+    }
+    let ended = child.wait().ok()?;
+    let bytes = bytes.filter(|_| ended.success())?;
+    Some(
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// 2 つが同じ中身のファイルか（動かせるかも比べる）。リンクなら同じ先を指すか。大きすぎれば偽。
+pub(crate) fn same(one: &Path, other: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let (Ok(first), Ok(second)) = (
+        std::fs::symlink_metadata(one),
+        std::fs::symlink_metadata(other),
+    ) else {
+        return false;
+    };
+    if first.is_symlink() && second.is_symlink() {
+        return std::fs::read_link(one).ok() == std::fs::read_link(other).ok();
+    }
+    first.is_file()
+        && second.is_file()
+        && first.len() == second.len()
+        && first.len() <= MAX_COMPARED
+        && first.permissions().mode() & 0o111 == second.permissions().mode() & 0o111
+        && std::fs::read(one)
+            .ok()
+            .is_some_and(|bytes| std::fs::read(other).is_ok_and(|other| other == bytes))
+}
+
+/// 普通の小さなファイルの中身。
 fn small_file(path: &Path) -> Option<String> {
+    text_of(path, MAX_SMALL_FILE)
+}
+
+/// `limit` バイトまでの普通のファイルの中身。終わりの無いデバイスと、書く側を待つパイプは読まない。
+pub(crate) fn text_of(path: &Path, limit: u64) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
-    if meta.is_file() && meta.len() <= MAX_SMALL_FILE {
+    if meta.is_file() && meta.len() <= limit {
         std::fs::read_to_string(path).ok()
     } else {
         None
@@ -348,7 +486,7 @@ fn all_folders(starts: Vec<PathBuf>) -> Option<Vec<PathBuf>> {
 }
 
 /// `text` が `pattern` に当たるか。`[…]` はどの 1 文字にも当たるとみなす（広く当てて、確かめる物を増やす側に倒す）。
-fn wildcard(pattern: &str, text: &str) -> bool {
+pub(crate) fn wildcard(pattern: &str, text: &str) -> bool {
     let mut parts: Vec<char> = Vec::new();
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {

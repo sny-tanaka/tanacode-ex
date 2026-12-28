@@ -68,6 +68,7 @@ impl Checker<'_> {
                 if !args.iter().all(|arg| HARMLESS.contains(&arg.as_str())) {
                     self.unreadable();
                 }
+                self.dots |= args.iter().any(|arg| arg == "dotglob");
             }
             "unset" => {
                 for arg in args.iter().filter(|arg| *arg != "-v") {
@@ -171,7 +172,7 @@ impl Checker<'_> {
                 return Stream::data();
             }
             "tar" | "zip" | "unzip" => return self.archive(state, name, args),
-            "git" => return self.git(state, args),
+            "git" => return self.git(state, args, stdin),
             "kill" => {
                 // この文の中で始めた物（`$!`・`%1`）だけ。シグナルの後ろの `-1` は全部のプロセスを指す。
                 let signal = usize::from(args.first().is_some_and(|arg| arg.starts_with('-')));
@@ -1333,6 +1334,12 @@ impl Checker<'_> {
                 .filter(|name| !name.is_empty())
                 .map(str::to_owned)
                 .collect();
+            // 保存する名前は URL で決まる。
+            let folder = split.value(&["-P", "--directory-prefix"]);
+            for name in &names {
+                let path = folder.map_or_else(|| name.clone(), |folder| format!("{folder}/{name}"));
+                self.path(state, &path, Role::Write);
+            }
             self.note_written(state, &names, None, !local);
         }
         for (option, value) in &split.values {

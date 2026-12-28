@@ -184,7 +184,7 @@ const HARMLESS_SETTINGS: [&str; 6] = [
 const KEEPS_FILES: [&str; 7] = ["add", "commit", "push", "fetch", "branch", "tag", "remote"];
 
 impl Checker<'_> {
-    pub(super) fn git(&mut self, outer: &mut State, args: &[String]) -> Stream {
+    pub(super) fn git(&mut self, outer: &mut State, args: &[String], stdin: &Stream) -> Stream {
         let mut state = outer.clone();
         let mut at = 0;
         while let Some(option) = args.get(at).filter(|arg| arg.starts_with('-')) {
@@ -232,7 +232,7 @@ impl Checker<'_> {
         if !LOOKS.contains(&sub.as_str()) {
             self.at_work(&state);
         }
-        self.git_change(&state, &sub, args);
+        self.git_change(&state, &sub, args, stdin);
         if !KEEPS_FILES.contains(&sub.as_str()) {
             self.touched = true;
             let creates = args
@@ -378,7 +378,7 @@ impl Checker<'_> {
         branches.map_or_else(Stream::data, Stream::items)
     }
 
-    fn git_change(&mut self, state: &State, sub: &str, args: &[String]) {
+    fn git_change(&mut self, state: &State, sub: &str, args: &[String], stdin: &Stream) {
         let rewrite = CommandRisk::Known(RiskyCommand::GitRewrite);
         let first = args.first().map_or("", String::as_str);
         match sub {
@@ -620,6 +620,25 @@ impl Checker<'_> {
                 self.check_split(&split);
                 for path in &split.rest {
                     self.path(state, path, Role::Read);
+                }
+                // 作業フォルダのファイルを書き換えない使い方。
+                if split.has_any(&["--check", "--stat", "--cached"]) {
+                    return;
+                }
+                let strips = split.value(&["-p"]).map_or(Some(1), |it| it.parse().ok());
+                let input = "-".to_owned();
+                let files = if split.rest.is_empty() {
+                    std::slice::from_ref(&input)
+                } else {
+                    &split.rest
+                };
+                for file in files {
+                    let text = if file == "-" {
+                        stdin.text.clone()
+                    } else {
+                        self.patch_text(state, file)
+                    };
+                    self.patched(state, text.as_deref(), strips);
                 }
             }
             // 消す物の一覧を出すだけ。

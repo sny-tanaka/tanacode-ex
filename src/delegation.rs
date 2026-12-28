@@ -218,6 +218,9 @@ pub(crate) enum CommandRisk {
     /// スクリプトに渡した名前の一部に、公開や反映を表す語がある（`run.sh publish_with_images`）。関数の名前を渡しただけの
     /// こともあるので判定に回し、決まらなければ人に聞く。スクリプトの名前か引数が `release` の語だけで当たる物も同じ。
     ScriptArgument,
+    /// 作業フォルダへ写すか展開する物の名前を、動かす前に全部は一覧できない（標準入力から読むアーカイブなど）。エージェントの
+    /// 設定を書き換えるかもしれない。
+    UnlistedFiles,
 }
 
 impl CommandRisk {
@@ -236,7 +239,8 @@ impl CommandRisk {
             | Self::Downloaded
             | Self::RepositoryProgram
             | Self::NoGitDir
-            | Self::ScriptArgument => Unjudged::AskHuman,
+            | Self::ScriptArgument
+            | Self::UnlistedFiles => Unjudged::AskHuman,
         }
     }
 }
@@ -844,7 +848,7 @@ fn sensitive_in_home(in_home: &Path) -> Option<SensitivePath> {
 }
 
 /// 根からの相対パスが、根の直下の、git のディレクトリを形作る物（`HEAD`・`config`・`objects/` など）か。
-fn git_layout_at_root(relative: &Path) -> bool {
+pub(crate) fn git_layout_at_root(relative: &Path) -> bool {
     let parts = lowercase_parts(relative);
     let Some(first) = parts.first().map(String::as_str) else {
         return false;

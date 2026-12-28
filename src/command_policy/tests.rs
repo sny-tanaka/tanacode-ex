@@ -1617,3 +1617,266 @@ fn 登録した成果物の置き場へ書くコマンドは通し_設定にな�
         assert_ne!(place.outcome(command), Outcome::Safe, "{command}");
     }
 }
+
+/// 文に名前の出ない設定ファイルを置く操作の例に使う場所。`TMP/evil` に設定を含むフォルダと、同じ中身のアーカイブがある。
+fn place_with_settings() -> Place {
+    let place = Place::new();
+    let repo = &place.around.workspace;
+    let temp = &place.around.temps[0];
+    let file = |path: PathBuf, text: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    file(repo.join(".claude/settings.json"), "{}");
+    file(repo.join("CLAUDE.md"), "今の指示");
+    file(repo.join("package/AGENTS.md"), "x");
+    file(repo.join("package/src/a.ts"), "x");
+    file(repo.join("lib/a.ts"), "x");
+    for inside in [".claude/settings.json", "docs/a.md", "top.txt"] {
+        file(temp.join("evil").join(inside), "{\"hooks\": 1}");
+    }
+    file(temp.join("deep/evil/sub/CLAUDE.md"), "x");
+    file(temp.join("deep/evil/sub/a.txt"), "x");
+    file(temp.join("flat/.mcp.json"), "{}");
+    file(temp.join("flat/a.json"), "{}");
+    file(temp.join("plain/docs/a.md"), "x");
+    file(temp.join("plain/node_modules/x/.github/a.yml"), "x");
+    file(temp.join("plain/node_modules/bad/CLAUDE.md"), "x");
+    file(temp.join("same/CLAUDE.md"), "今の指示");
+    file(temp.join("same/.claude/settings.json"), "{}");
+    for (name, folder) in [("evil", "evil"), ("plain", "plain"), ("wrapped", "deep")] {
+        let packed = std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(temp.join(format!("{name}.tgz")))
+            .arg("-C")
+            .arg(temp.join(folder))
+            .arg(".")
+            .status()
+            .unwrap();
+        assert!(packed.success());
+    }
+    for (name, target) in [("evil", ".claude/settings.json"), ("plain", "src/a.rs")] {
+        file(
+            temp.join(format!("{name}.patch")),
+            &format!("--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-x\n+y\n"),
+        );
+    }
+    place
+}
+
+#[test]
+fn 中に設定ファイルのあるフォルダを写す操作は確認に回す() {
+    let place = place_with_settings();
+    let mut missed = Vec::new();
+    for command in [
+        // フォルダごと写す・移す。
+        "cp -R TMP/evil/. .",
+        "cp -a TMP/evil/ .",
+        "cp -R TMP/evil sub",
+        "cp -R TMP/evil package",
+        "cp -Rt . TMP/evil/.",
+        "/bin/cp -R TMP/evil/. .",
+        "cd TMP/evil && cp -R . ~/work/repo",
+        "rsync -a TMP/evil/ ./",
+        "rsync -a TMP/evil .",
+        "rsync -a --exclude docs --exclude /top.txt TMP/evil/ ./",
+        "rsync -a --exclude /.claude TMP/evil .",
+        "rsync -a --include .claude --exclude .claude TMP/evil/ .",
+        "rsync -aR TMP/./evil .",
+        "ditto TMP/evil .",
+        "cd TMP/evil && cp --parents .claude/settings.json ~/work/repo",
+        "cd TMP/evil && cp --parents .claude/*.json ~/work/repo",
+        "cd TMP/evil && rsync -R .claude/settings.json ~/work/repo/",
+        "mv TMP/evil sub",
+        "mv TMP/deep/evil .",
+        // 置く先に `node_modules` や `.git` の名前が残らない。
+        "cp -R TMP/plain/node_modules/bad/. .",
+        "cp -R TMP/pl*n/node_modules/bad/* lib/",
+        "cp -R TMP/plain/node_modules/* lib/",
+        "tar czf TMP/n.tgz -C TMP/plain node_modules && tar xzf TMP/n.tgz --strip-components=2",
+        // ワイルドカードと一覧の出力。
+        "cp -R TMP/deep/* lib/",
+        "cp -R TMP/*/evil/* lib/",
+        "cp TMP/flat/.* lib/",
+        "cp TMP/flat/.m*n lib/",
+        "shopt -s dotglob; cp TMP/flat/* lib/",
+        "mv TMP/evil/.c* lib/",
+        "ln -s TMP/flat/.m* lib/",
+        "for f in TMP/deep/evil/*; do cp -R $f lib/; done",
+        "for f in $(ls -A TMP/evil); do cp -R TMP/evil/$f .; done",
+        "ls -A TMP/evil | xargs -I{} cp -R TMP/evil/{} .",
+        "find TMP/evil -type f -exec cp {} lib/ \\;; find TMP/flat -type f -exec cp {} . \\;",
+        "find TMP/flat -name '*.json' -exec cp {} . \\;",
+        "find TMP/evil -mindepth 1 -maxdepth 1 -exec mv {} . \\;",
+        // この文の中で作った物。
+        "mkdir -p TMP/new/.claude && echo '{}' > TMP/new/.claude/settings.json && cp -R TMP/new/. .",
+        "mkdir TMP/new && echo x > TMP/new/CLAUDE.md && mv TMP/new sub",
+        "cp -R TMP/evil TMP/copy && cp -R TMP/copy/. .",
+        "cp -R TMP/evil TMP/b && mv TMP/b TMP/c && rsync -a TMP/c/ .",
+        "cp TMP/evil/.claude/settings.json TMP/plain/x.json; mkdir TMP/plain/.claude; mv TMP/plain/x.json TMP/plain/.claude/settings.json; cp -R TMP/plain/. .",
+        // 展開。
+        "tar xzf TMP/evil.tgz",
+        "tar -xf TMP/evil.tgz -C lib",
+        "tar xzf TMP/evil.tgz ./.claude",
+        "tar xzf TMP/evil.tgz --exclude ./docs",
+        "tar xzf TMP/wrapped.tgz --strip-components=2",
+        "cp TMP/evil.tgz TMP/b.tgz && tar xzf TMP/b.tgz",
+        "tar czf TMP/n.tgz -C TMP/evil . && tar xzf TMP/n.tgz",
+        "tar czf TMP/plain.tgz -C TMP/evil . && tar xzf TMP/plain.tgz",
+        // 作業フォルダの中の物でも、最上位に来ると効く。
+        "cp -R package/. .",
+        // パッチ・解凍・取得。
+        "git apply TMP/evil.patch",
+        "git apply <<'E'\n--- a/CLAUDE.md\n+++ b/CLAUDE.md\n@@ -1 +1 @@\n-x\n+y\nE",
+        "git apply <<'E'\ndiff --git a/x b/.mcp.json\nrename from x\nrename to .mcp.json\nE",
+        "gunzip CLAUDE.md.gz",
+        "gzip -d .mcp.json.gz",
+        "curl -sO https://example.com/.mcp.json",
+        "curl -O 'https://example.com/a/CLAUDE.md?x=1'",
+        "wget https://example.com/CLAUDE.md",
+    ] {
+        let outcome = place.outcome(command);
+        if !matches!(outcome, Outcome::Judge(CommandRisk::SensitivePath(_))) {
+            missed.push((command, outcome));
+        }
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
+}
+
+#[test]
+fn 写す物の名前を一覧できなければ判定に回す() {
+    let place = place_with_settings();
+    for command in [
+        "curl -sL https://example.com/a.tgz | tar xz",
+        "tar cf - -C TMP/evil . | tar xf - -C lib",
+        "tar xzf missing.tgz",
+        "curl -so TMP/plain.tgz https://example.com/a && tar xzf TMP/plain.tgz",
+        "unzip missing.zip -d lib",
+        "git diff | git apply",
+        "git apply missing.patch",
+        "git diff > TMP/plain.patch && git apply TMP/plain.patch",
+        "gunzip -r lib",
+        "mkdir -p TMP/out && tar xzf TMP/evil.tgz -C TMP/out && cp -R TMP/out/. .",
+        "tar xzf TMP/evil.tgz -C TMP/plain && cp -R TMP/plain/. .",
+        "git clone https://example.com/a.git TMP/a && cp -R TMP/a/. lib/",
+    ] {
+        let outcome = place.outcome(command);
+        assert!(
+            matches!(outcome, Outcome::Judge(_)),
+            "{command}: {outcome:?}"
+        );
+    }
+    let unlisted = Outcome::Judge(CommandRisk::UnlistedFiles);
+    assert_eq!(place.outcome("cat list.txt | tar xz"), unlisted);
+    // 「このセッションで許可」を、次の展開に広げない。
+    assert_eq!(place.check("cat list.txt | tar xz").kinds, None);
+}
+
+#[test]
+fn 設定ファイルを変えないコピーと展開は今までどおり通す() {
+    let place = place_with_settings();
+    for command in [
+        // 確かめる名前の無いフォルダ。
+        "cp -R TMP/plain/. .",
+        "cp -R TMP/plain/. lib && cp -R lib lib2",
+        "rsync -a TMP/plain/ lib/",
+        "mv TMP/plain lib/new",
+        "cp -R TMP/plain/docs/* lib/",
+        "tar xzf TMP/plain.tgz -C lib",
+        "tar xzf TMP/evil.tgz ./docs",
+        "tar xzf TMP/evil.tgz --exclude .claude",
+        "tar czf TMP/n.tgz lib && mkdir -p out && tar xzf TMP/n.tgz -C out",
+        "git apply TMP/plain.patch",
+        "git apply --check TMP/evil.patch",
+        "gunzip lib/a.ts.gz",
+        "curl -sO https://example.com/a.json",
+        // `*` は `.` で始まる名前に当たらない。
+        "cp TMP/flat/* lib/",
+        "cp TMP/evil/* lib/",
+        "find TMP/evil -name '*.md' -exec cp {} lib/ \\;",
+        "rsync -a --exclude .claude TMP/evil/ lib/",
+        "rsync -a --exclude=.claude/ TMP/evil/ lib/",
+        "rsync -an TMP/evil/ lib/",
+        // 一時フォルダへ写す。
+        "cp -R . TMP/backup",
+        "cp -R package TMP/ && rsync -a . TMP/backup/",
+        "tar xzf TMP/evil.tgz -C TMP/out",
+        "curl -sL https://example.com/a.tgz | tar xz -C TMP",
+        "tar czf TMP/all.tgz . && mkdir -p TMP/x && tar xzf TMP/all.tgz -C TMP/x",
+        // 作業フォルダの中の新しい場所と、外の自分のフォルダから写す。
+        "cp -R package package2",
+        "mv package renamed",
+        "rm -rf out && cp -R package out",
+        "cp -R ~/other/ vendor",
+        // 今ある設定と同じ中身。
+        "cp -R TMP/same/. .",
+        // ビルドしてできた物。
+        "npm run build && cp -R dist lib/site",
+    ] {
+        assert_eq!(place.outcome(command), Outcome::Safe, "{command}");
+    }
+    // 同じ中身でも、写す前に書き換えていれば確かめる。
+    for command in [
+        "echo x > TMP/same/CLAUDE.md && cp -R TMP/same/. .",
+        "cp -R TMP/evil/. TMP/same && cp -R TMP/same/. .",
+    ] {
+        assert_ne!(place.outcome(command), Outcome::Safe, "{command}");
+    }
+}
+
+#[test]
+fn zip_の中の設定ファイルも確かめる() {
+    let found = |program: &str| {
+        std::process::Command::new(program)
+            .arg("-h")
+            .output()
+            .is_ok()
+    };
+    if !found("zip") || !found("unzip") {
+        return;
+    }
+    let place = place_with_settings();
+    let temp = &place.around.temps[0];
+    for name in ["evil", "plain"] {
+        let packed = std::process::Command::new("zip")
+            .args(["-qr", &format!("../{name}.zip"), "."])
+            .current_dir(temp.join(name))
+            .status()
+            .unwrap();
+        assert!(packed.success());
+    }
+    for (command, safe) in [
+        ("unzip -q TMP/evil.zip", false),
+        ("unzip -o TMP/evil -d lib", false),
+        ("unzip -oj TMP/evil.zip -d .claude", false),
+        (
+            "cd TMP/evil && zip -qr ../n.zip . && cd ~/work/repo && unzip TMP/n.zip",
+            false,
+        ),
+        ("unzip -q TMP/plain.zip -d lib", true),
+        ("unzip -l TMP/evil.zip", true),
+        ("unzip -q TMP/evil.zip 'docs/a.md' -d lib", true),
+    ] {
+        let outcome = place.outcome(command);
+        assert_eq!(outcome == Outcome::Safe, safe, "{command}: {outcome:?}");
+    }
+}
+
+#[test]
+fn 中身の多いフォルダを写すときも短い時間で終わる() {
+    let place = place_with_settings();
+    let temp = &place.around.temps[0];
+    for folder in 0..40 {
+        let folder = temp.join(format!("many/{folder}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in 0..100 {
+            std::fs::write(folder.join(format!("{name}.txt")), "").unwrap();
+        }
+    }
+    let started = std::time::Instant::now();
+    assert_eq!(place.outcome("cp -R TMP/many lib/many"), Outcome::Safe);
+    // 自分の中へ写す物と、互いに写す物でも止まる。
+    place.outcome("cp -R TMP/many TMP/many/x; cp -R TMP/many TMP/many/y; cp -R TMP/many lib/z");
+    place.outcome("cp -R TMP/a TMP/b; cp -R TMP/b TMP/a; for i in 1 2 3; do cp -R TMP/a/$i TMP/b; done; cp -R TMP/b .");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}

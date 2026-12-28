@@ -19172,10 +19172,11 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"続けま�
     #[cfg(unix)]
     const FAKE_LIVE_CLI: &str = r##"#!/bin/bash
 dir=$(dirname "$0")
-echo run >> "$dir/runs.txt"
 # 起動と終わりの順（log.txt に start と exit を書く）。
 echo start >> "$dir/log.txt"
 printf '%s\n' "$@" > "$dir/args.txt"
+# runs.txt は最後に書く。テストはこの行を待ってから、上の 2 つを読む（`wait_launches`）。
+echo run >> "$dir/runs.txt"
 config=""
 prev=""
 for arg in "$@"; do

@@ -465,7 +465,7 @@ const APP_ICONS: [(&str, Icon); 65] = [
 const APP_ICON_SIZE: IconSize = IconSize::Medium;
 
 /// スマホの画面で、Mac の画面と同じ文をそのまま使う文言の鍵（ロケールの鍵のまま。画面のスクリプトでも同じ名前で引く）。
-const APP_SHARED_KEYS: [&str; 304] = [
+const APP_SHARED_KEYS: [&str; 305] = [
     "image_viewer_title",
     "image_previous",
     "image_next",
@@ -531,6 +531,7 @@ const APP_SHARED_KEYS: [&str; 304] = [
     "channel_create_remove",
     "channel_master_pick",
     "channel_folder_note",
+    "channel_folders_add",
     "agent_workspace_none",
     "master_hears_all_toggle",
     "master_hears_all_hint",
@@ -1885,6 +1886,8 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
     // `scm_changed` を送り、スマホが読み直す（前の 5 秒ごとの読み直しの代わり。Mac の画面のソース管理と同じく、変わったとき
     // だけ読み直す）。見張りを付けられなかったときは、ずれの備えの見直しで付け直す
     let mut scm_agent: Option<String> = None;
+    // 見ているのが 2 つ目以降の作業フォルダなら、その絶対パス（無ければ null）
+    let mut scm_root = Value::Null;
     let mut scm_watch: Option<crate::remote_watch::FileWatch> = None;
     let scm_changed = Arc::new(tokio::sync::Notify::new());
     let mut scm_due: Option<tokio::time::Instant> = None;
@@ -2034,9 +2037,13 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                     drop(scm_watch.take());
                 }
                 if scm_watch.is_none() {
-                    scm_watch =
-                        start_scm_watch(&watchers, &current, scm_agent.as_deref(), &scm_changed)
-                            .await;
+                    scm_watch = start_scm_watch(
+                        &watchers,
+                        &current,
+                        (scm_agent.as_deref(), &scm_root),
+                        &scm_changed,
+                    )
+                    .await;
                 }
                 scm_due.get_or_insert_with(tokio::time::Instant::now);
             }
@@ -2195,7 +2202,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                         // 前の見張りを先に外してから付ける
                         drop(scm_watch.take());
                         let current: Arc<Snapshot> = snapshot.borrow().clone();
-                        scm_watch = start_scm_watch(&watchers, &current, scm_agent.as_deref(), &scm_changed).await;
+                        scm_watch = start_scm_watch(&watchers, &current, (scm_agent.as_deref(), &scm_root), &scm_changed).await;
                     }
                 }
             }
@@ -2215,7 +2222,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                     if scm_watch.as_ref().is_some_and(crate::remote_watch::FileWatch::stale) {
                         drop(scm_watch.take());
                         let current: Arc<Snapshot> = snapshot.borrow().clone();
-                        scm_watch = start_scm_watch(&watchers, &current, scm_agent.as_deref(), &scm_changed).await;
+                        scm_watch = start_scm_watch(&watchers, &current, (scm_agent.as_deref(), &scm_root), &scm_changed).await;
                     }
                     scm_due.get_or_insert_with(|| (scm_sent + SCM_GAP).max(tokio::time::Instant::now()));
                 }
@@ -2229,7 +2236,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                     }
                     if scm_watch.is_none() && scm_agent.is_some() {
                         let current: Arc<Snapshot> = snapshot.borrow().clone();
-                        scm_watch = start_scm_watch(&watchers, &current, scm_agent.as_deref(), &scm_changed).await;
+                        scm_watch = start_scm_watch(&watchers, &current, (scm_agent.as_deref(), &scm_root), &scm_changed).await;
                         // 付いたら、付くまでの間の変化を読み直させる
                         if scm_watch.is_some() {
                             scm_due.get_or_insert_with(tokio::time::Instant::now);
@@ -2511,12 +2518,13 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                         .as_str()
                         .filter(|key| key.len() <= crate::remote_app::MAX_AGENT_KEY)
                         .map(str::to_owned);
+                    scm_root = message["root"].clone();
                     scm_due = None;
                     scm_watch = None;
                     attach = AttachRetry::new();
                     if visible {
                         let current: Arc<Snapshot> = snapshot.borrow().clone();
-                        scm_watch = start_scm_watch(&watchers, &current, scm_agent.as_deref(), &scm_changed).await;
+                        scm_watch = start_scm_watch(&watchers, &current, (scm_agent.as_deref(), &scm_root), &scm_changed).await;
                     }
                     continue;
                 }
@@ -2590,7 +2598,7 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
                         scm_due = None;
                     } else if !visible {
                         let current: Arc<Snapshot> = snapshot.borrow().clone();
-                        scm_watch = start_scm_watch(&watchers, &current, scm_agent.as_deref(), &scm_changed).await;
+                        scm_watch = start_scm_watch(&watchers, &current, (scm_agent.as_deref(), &scm_root), &scm_changed).await;
                     }
                     visible = shown;
                     repaint(&shared);
@@ -2614,10 +2622,13 @@ async fn serve_client(shared: Arc<Shared>, mut socket: WebSocket, token: String,
 async fn start_scm_watch(
     watchers: &Watchers,
     current: &Snapshot,
-    agent: Option<&str>,
+    (agent, root): (Option<&str>, &Value),
     changed: &Arc<tokio::sync::Notify>,
 ) -> Option<crate::remote_watch::FileWatch> {
-    let root = current.workspaces.get(agent?)?.root.clone();
+    let workspace = current.workspaces.get(agent?)?.clone();
+    let root = crate::remote_contents::rooted(Some(workspace), root)
+        .ok()??
+        .root;
     // 付けるのは止まって待つ仕事なので、止まってよい糸で行い、付け終わるまで待つ
     let (attach, changed) = (watchers.scm.clone(), changed.clone());
     tokio::task::spawn_blocking(move || attach(root, changed))
@@ -2913,6 +2924,7 @@ async fn answer(
             .cloned();
         let message = message.clone();
         let done = tokio::task::spawn_blocking(move || {
+            let workspace = contents::rooted(workspace, &message["root"])?;
             crate::remote_search::run(kind, workspace.as_ref(), &message)
         })
         .await
@@ -2942,6 +2954,10 @@ async fn answer(
             Err(failure) => return (contents::reply_error(id, failure, None), None),
         };
         let workspace = current.workspaces.get(&call.agent).cloned();
+        let workspace = match contents::rooted(workspace, &message["root"]) {
+            Ok(workspace) => workspace,
+            Err(failure) => return (contents::reply_error(id, failure, None), None),
+        };
         let texts = shared.git_texts.clone();
         let agent = call.agent.clone();
         // 書く操作は、同じ作業フォルダのものを 1 つずつ動かす（ほかの接続のものも。後から来たものは前が終わるまで待つ）。

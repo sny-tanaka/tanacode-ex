@@ -431,3 +431,44 @@ fn 添付のボタンは選択を始める() {
         })
     );
 }
+
+#[test]
+fn チャンネルの編集で_作業フォルダを足し_外せる() {
+    let (mut app, _, dir) = app();
+    let folder = |name: &str| {
+        let path = dir.path().join("more").join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    };
+    let (front, docs) = (folder("front"), folder("docs"));
+    let main = dir.path().join("back");
+    std::fs::create_dir_all(&main).unwrap();
+    app.core.channels[0].workspace = Some(main.clone());
+    app.update_public();
+    app.open_channel_edit(0);
+    for path in [&front, &docs] {
+        app.pick_field(Form::ChannelEditMore);
+        answer(&mut app, std::slice::from_ref(path));
+    }
+    assert_eq!(app.channel_edit.as_ref().unwrap().workspace, Some(main));
+    let remove = app.core.l.t("channel_folder_remove");
+    let remove = remove.replace("{folder}", &docs.to_string_lossy());
+    let (add, save) = (app.core.l.t("channel_folders_add"), app.core.l.t("save"));
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 900.0))
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .with_context_setup(theme::apply)
+        .build_ui_state(|ui, app: &mut TanacodeApp| app.channel_edit_dialog(ui), app);
+    harness.run_steps(3);
+    assert!(harness.query_by_label(&add).is_some());
+    harness.get_by_label(&remove).click();
+    // 行が減ってダイアログの高さが変わるので、落ち着いてから保存を押す。
+    harness.run_steps(8);
+    harness.get_by_label(&save).click();
+    harness.run_steps(2);
+    let app = harness.state_mut();
+    advance(app);
+    assert_eq!(app.core.channels[0].folders, [front]);
+    assert!(app.channel_edit.is_none());
+}

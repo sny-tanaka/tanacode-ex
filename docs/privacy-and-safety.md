@@ -90,6 +90,8 @@ AI が判定できないとき（時間切れやエラー、判定用のモデ�
 
 ## 信頼できないリポジトリ
 
+チャンネルに作業フォルダを 2 つ以上指定したときは、このページの「作業フォルダ」はそのすべてを指します。
+
 tanacode-ex は、フォルダを信頼するかどうかを確認する画面を表示しません。作業フォルダに選ぶ前に、`.claude/`・`.mcp.json`・`.tanacode/`・`CLAUDE.md`・`AGENTS.md` の内容を確認してください。
 
 - **Claude Code の接続では、そのフォルダの `.claude/settings.json` などに書かれた hooks・環境変数（`env`）・`apiKeyHelper` のような補助コマンドが、確認なしで使われます。** tanacode-ex は CLI を `claude -p` で実行し、この形式では CLI が信頼の確認を表示しないためです（[公式ドキュメント](https://code.claude.com/docs/en/permissions#what-runs-before-you-trust-a-folder)）。

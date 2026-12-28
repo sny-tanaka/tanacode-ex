@@ -794,6 +794,8 @@ pub(crate) struct AgentEnv {
     pub own_worktree: Option<crate::delegation::OwnWorktree>,
     /// ワークスペースのほかに、ファイルのツールで読み書きしてよいフォルダ（正規化済み）。
     pub added_folders: Vec<PathBuf>,
+    /// チャンネルの 2 つ目以降の作業フォルダ（システムプロンプトで説明する。読み書きは `added_folders` に含めて許す）。
+    pub work_folders: Vec<crate::work_folder::WorkFolder>,
     /// ホームフォルダ（シンボリックリンクを解いたもの。`delegation_facts::home_dir`）。ファイルのツールの `~` の展開と、
     /// ホームの下の機微な場所（`~/.ssh`・シェルの設定など）の見分けに使う。分からなければ `None`（そのとき書き換えも
     /// 外を読むのも安全とみなさない）。試しでは偽のホームを渡す。
@@ -2040,6 +2042,18 @@ pub(crate) fn trace_main_worktree_with(
     })
 }
 
+/// 追加フォルダのうち、チャンネルの作業フォルダとして説明しない物。
+fn only_added(env: &AgentEnv) -> Vec<PathBuf> {
+    let work: Vec<PathBuf> = (env.work_folders.iter())
+        .filter_map(|folder| folder.path.canonicalize().ok())
+        .collect();
+    let added = env.added_folders.iter();
+    added
+        .filter(|folder| !work.contains(folder))
+        .cloned()
+        .collect()
+}
+
 /// システムプロンプトに足す、追加フォルダの説明。無ければ空です。
 pub(crate) fn added_folders_prompt(folders: &[PathBuf]) -> String {
     if folders.is_empty() {
@@ -2154,7 +2168,11 @@ async fn agent_system(
     {
         system.push_str(&crate::output_styles::prompt_section(style));
     }
-    system.push_str(&added_folders_prompt(&env.added_folders));
+    system.push_str(&crate::work_folder::prompt(
+        &env.work_folders,
+        MAX_INSTRUCTIONS_CHARS,
+    ));
+    system.push_str(&added_folders_prompt(&only_added(env)));
     system.push_str(crate::file_ref::INSTRUCTIONS);
     if is_root && let Some((name, prompt)) = &env.persona {
         system.push_str(&persona_prompt(name, prompt));
@@ -8014,6 +8032,7 @@ mod tests {
             master_desk: None,
             own_worktree: None,
             added_folders: Vec::new(),
+            work_folders: Vec::new(),
             home: crate::delegation_facts::home_dir(),
             workspace: workspace.to_path_buf(),
             permissions: PermissionEngine::shared(),
@@ -9221,6 +9240,7 @@ mod tests {
             master_desk: None,
             own_worktree: None,
             added_folders: Vec::new(),
+            work_folders: Vec::new(),
             home: crate::delegation_facts::home_dir(),
             workspace: std::env::temp_dir(),
             permissions: PermissionEngine::shared(),
@@ -16803,6 +16823,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             master_desk: None,
             own_worktree: None,
             added_folders: Vec::new(),
+            work_folders: Vec::new(),
             home: crate::delegation_facts::home_dir(),
             workspace: dir.path().to_path_buf(),
             permissions: PermissionEngine::shared(),
@@ -17655,6 +17676,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             master_desk: None,
             own_worktree: None,
             added_folders: Vec::new(),
+            work_folders: Vec::new(),
             home: crate::delegation_facts::home_dir(),
             workspace: workspace.to_path_buf(),
             permissions: PermissionEngine::shared(),
@@ -18171,6 +18193,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
             master_desk: None,
             own_worktree: None,
             added_folders: Vec::new(),
+            work_folders: Vec::new(),
             home: crate::delegation_facts::home_dir(),
             workspace: dir.path().to_path_buf(),
             permissions: PermissionEngine::shared(),
@@ -22396,6 +22419,7 @@ sleep 30
             master_desk: None,
             own_worktree: None,
             added_folders: Vec::new(),
+            work_folders: Vec::new(),
             home: crate::delegation_facts::home_dir(),
             workspace: dir.path().to_path_buf(),
             permissions: PermissionEngine::shared(),

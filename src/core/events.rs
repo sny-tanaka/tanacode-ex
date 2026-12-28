@@ -146,12 +146,18 @@ impl Core {
                     match self.visible_agent(index, name) {
                         Ok(peer) => {
                             let folder = self.agents[peer].workspace.clone();
+                            let work = &self.agents[peer].work_folders;
+                            let others = crate::work_folder::reachable(work, &[]);
                             let path = path.clone();
                             let answer = request.answer;
                             std::thread::spawn(move || {
                                 let result = match folder {
                                     Some(folder) => {
-                                        match crate::peers::diff(&folder, path.as_deref()) {
+                                        match crate::peers::diff_all(
+                                            &folder,
+                                            &others,
+                                            path.as_deref(),
+                                        ) {
                                             Ok(text) => ToolResult::ok(text),
                                             Err(error) => ToolResult::error(error),
                                         }

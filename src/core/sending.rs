@@ -573,7 +573,7 @@ impl Core {
             self.refuse(self.l.t("channel_folder_choose"));
             return;
         };
-        let roots = crate::skills::Roots::of(&workspace, &self.agents[index].added_folders);
+        let roots = crate::skills::Roots::of(&workspace, &self.agents[index].other_folders());
         let styles = crate::output_styles::discover(&roots);
         let current = crate::output_styles::active(&roots)
             .map(|style| style.name)
@@ -781,7 +781,7 @@ impl Core {
             .clone()
             .filter(|_| body.trim_start().starts_with('/'))?;
         let list = crate::commands::list(
-            &crate::skills::Roots::of(&workspace, &agent.added_folders),
+            &crate::skills::Roots::of(&workspace, &agent.other_folders()),
             &agent.mcp.prompts(),
         );
         let vars = crate::skills::Vars {

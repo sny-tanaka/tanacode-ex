@@ -790,6 +790,7 @@ fn 消えた相手への操作は_ほかのエージェントとチャンネル�
             channel: gone(),
             name: "other".to_owned(),
             workspace: None,
+            folders: Vec::new(),
         },
         SettingsCommand::SetMasterHearsAll {
             channel: gone(),

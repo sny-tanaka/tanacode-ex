@@ -397,6 +397,19 @@
   // 画面が前に出ているかを知らせる（裏に回っても接続が残ることがあるため。前に出て見ている会話の知らせは、この端末へプッシュ通知を送らない）
   const sendVisible = () => send({ type: 'visible', visible: document.visibilityState === 'visible' });
   const inFiles = () => route().has('d') || route().has('f');
+  // 作業フォルダが 2 つ以上あるチャンネルで、変更と検索の画面が見ているフォルダ（&r=<絶対パス>。無ければ 1 つ目）
+  const rootOf = () => route().get('r') || '';
+  const withRoot = (root) => (root ? { r: root } : {});
+  // 場所（チャンネル・スレッド・エージェント）の、2 つ目以降の作業フォルダ { name, path }
+  function moreFolders(key) {
+    if (!list || !key) return [];
+    const room = isPosts(key) && list.channels.find((other) => other.id === key.split(':')[1]);
+    const row = !isPosts(key) && agentsOf().find(({ agent }) => agent.key === key);
+    return (room ? room.folders : row ? row.agent.folders : null) || [];
+  }
+  // `path` を含む、2 つ目以降の作業フォルダ（無ければ空）
+  const workRootOf = (key, path) => (moreFolders(key).find((folder) => path === folder.path || path.startsWith(`${folder.path}/`)) || { path: '' }).path;
+  const isWorkFolder = (key, path) => !path || moreFolders(key).some((folder) => folder.path === path);
   // 変更（ソース管理）の画面。#a=<鍵>&g= が一覧、&p=<パス>&s=<側>&b=<基点> を足すと差分
   const inScm = () => route().has('g');
   // ターミナルの画面。#a=<鍵>&t= がタブの一覧、&t=<ID> がそのターミナル
@@ -1028,6 +1041,15 @@
       tools.append(listRow({ lead: icon(name), name: label, to: { a: key, [param]: '' }, className: 'channel-row quiet' }));
     }
     view.append(tools);
+    // 2 つ目以降の作業フォルダは、ファイルと変更だけを出す（ターミナルの場所は、ターミナルの一覧で選ぶ）
+    for (const { name, path } of moreFolders(key)) {
+      const rows = el('div', 'rows');
+      rows.append(
+        listRow({ lead: icon('folder'), name: M.files, to: { a: key, d: path }, className: 'channel-row quiet' }),
+        listRow({ lead: icon('branch'), name: M.changes, to: { a: key, g: '', r: path }, className: 'channel-row quiet' }),
+      );
+      view.append(el('h3', 'section-title', `${title}: ${name}`), rows);
+    }
   }
   // 顔の代わりのアイコン
   function iconFace(name) {
@@ -1205,7 +1227,7 @@
 
   // ---- チャンネルの作成と編集の画面 ----
   // 検証は Mac が行う（core/phone/channels.rs）。作業フォルダは、Mac のフォルダの一覧から選ぶ（remote_folders.rs）。
-  // room: { key: 編集するチャンネルの ID（作成なら空）, form: 届いた中身, draft: { name, folder, master, members }, base, error, refused, saving, picking: 見ているフォルダの一覧 }
+  // room: { key: 編集するチャンネルの ID（作成なら空）, form: 届いた中身, draft: { name, folder, folders: 2 つ目以降, master, members }, base, error, refused, saving, picking: 見ているフォルダの一覧, more: 選んでいるのが 2 つ目以降か }
   let room = null;
   const roomId = () => (opened() ? opened().split(':')[1] : '');
   const roomUnsaved = () => Boolean(room && room.draft && JSON.stringify(room.draft) !== room.base);
@@ -1225,7 +1247,7 @@
       if (room !== mine || mine.form) return;
       if (form.state === 'gone') mine.error = M.error_not_found;
       else {
-        const draft = { name: form.name, folder: form.folder, ...(mine.key ? {} : { master: form.master, members: {} }) };
+        const draft = { name: form.name, folder: form.folder, folders: form.folders || [], ...(mine.key ? {} : { master: form.master, members: {} }) };
         Object.assign(mine, { form, draft, base: JSON.stringify(draft), error: '' });
       }
     } catch (error) {
@@ -1239,12 +1261,12 @@
     const mine = room;
     Object.assign(mine, { saving: true, refused: null });
     render();
-    const { name, folder, master, members } = mine.draft;
+    const { name, folder, folders, master, members } = mine.draft;
     let value;
     try {
       value = mine.key
-        ? await call('channel_save', { channel: mine.key, name, folder })
-        : await call('channel_create', { name, folder, master, members: Object.entries(members).map(([definition, count]) => ({ definition, count })) });
+        ? await call('channel_save', { channel: mine.key, name, folder, folders })
+        : await call('channel_create', { name, folder, folders, master, members: Object.entries(members).map(([definition, count]) => ({ definition, count })) });
     } catch (error) {
       // 切れたときは、Mac が作り終えていることがある（もう一度押すと、同じ名前なので断られる）
       value = { state: 'refused', field: '', reason: error.message === 'offline' && !mine.key ? M.room_unsure : failure(error) };
@@ -1299,8 +1321,16 @@
 
     const folder = el('div', 'field');
     const row = el('div', 'folder-row');
-    row.append(el('span', `folder-path${draft.folder ? '' : ' none'}`, draft.folder || M.agent_workspace_none), iconButton('tool-button', 'folder', M.room_pick_folder, () => go(roomRoute({ at: draft.folder || '' }), trailNow())));
+    row.append(el('span', `folder-path${draft.folder ? '' : ' none'}`, draft.folder || M.agent_workspace_none), iconButton('tool-button', 'folder', M.room_pick_folder, () => { room.more = false; go(roomRoute({ at: draft.folder || '' }), trailNow()); }));
     folder.append(el('span', 'field-name', M.room_folder), row);
+    draft.folders.forEach((path, at) => {
+      const more = el('div', 'folder-row');
+      const drop = iconButton('tool-button', 'close', M.added_folder_remove, () => { setRoom('folders', draft.folders.filter((_, other) => other !== at)); room.refused = null; render(); });
+      drop.setAttribute('aria-label', `${M.added_folder_remove}: ${path}`);
+      more.append(el('span', 'folder-path', path), drop);
+      folder.append(more);
+    });
+    if (draft.folder) folder.append(iconButton('secondary', 'add', M.channel_folders_add, () => { room.more = true; go(roomRoute({ at: parentOf(draft.folder) }), trailNow()); }));
     box.append(folder);
     why('folder');
     box.append(el('p', 'field-note', room.key ? M.channel_folder_note : M.room_folder_note));
@@ -1408,7 +1438,7 @@
     const foot = el('div', 'def-foot room-foot');
     foot.append(
       iconButton('secondary', 'add', M.file_new_folder, makeFolder),
-      button('primary', M.room_use_folder, () => { if (room.pick) { room.pick(path); return; } room.draft.folder = path; room.refused = null; go(roomRoute(), trailNow(), false, 'back'); }),
+      button('primary', M.room_use_folder, () => { if (room.pick) { room.pick(path); return; } if (room.more) room.draft.folders = [...room.draft.folders, path]; else room.draft.folder = path; room.refused = null; go(roomRoute(), trailNow(), false, 'back'); }),
     );
     view.append(foot);
   }
@@ -6055,13 +6085,13 @@
     if (!folder.entries) return showLoading(view);
     if (folder.dir) view.append(el('div', 'file-path', folder.dir));
     const tools = el('div', 'file-tools');
-    tools.append(iconButton('tool-button', 'search', M.tab_search, () => go({ a: folder.key, find: '' })));
+    tools.append(iconButton('tool-button', 'search', M.tab_search, () => go({ a: folder.key, find: '', ...withRoot(workRootOf(folder.key, folder.dir)) })));
     tools.append(
       iconButton('tool-button', 'file', M.file_new_file, () => createEntry(false)),
       iconButton('tool-button', 'folder', M.file_new_folder, () => createEntry(true)),
     );
     // 作業フォルダそのものは、名前を変えたりゴミ箱に入れたりしない（Mac のエクスプローラーと同じ）
-    moreTools(tools, folder.dir, true, folder.paths, !folder.dir);
+    moreTools(tools, folder.dir, true, folder.paths, isWorkFolder(folder.key, folder.dir));
     if (folder.note) tools.append(el('span', 'file-note', folder.note));
     view.append(tools);
     if (!folder.entries.length) return view.append(el('p', 'lead', M.files_empty));
@@ -6481,8 +6511,9 @@
   let findTimer = 0;
   function enterFind() {
     const key = opened();
-    const fresh = !find || find.key !== key;
-    if (fresh) find = { key, text: false, query: '', exact: false, regex: false, value: null, error: '', busy: false, round: 0 };
+    const root = rootOf();
+    const fresh = !find || find.key !== key || find.root !== root;
+    if (fresh) find = { key, root, text: false, query: '', exact: false, regex: false, value: null, error: '', busy: false, round: 0 };
     render();
     if (fresh || !find.value) lookFor(0);
     const input = document.querySelector('.finder-input');
@@ -6499,7 +6530,7 @@
       let error = '';
       let value = null;
       try {
-        value = await call(mine.text ? 'search_text' : 'search_names', { query: mine.query, case: mine.exact, regex: mine.regex });
+        value = await call(mine.text ? 'search_text' : 'search_names', { query: mine.query, case: mine.exact, regex: mine.regex, root: mine.root || null });
       } catch (failed) {
         if (failed.message !== 'offline') error = failure(failed);
       }
@@ -6509,7 +6540,7 @@
     }, wait);
   }
   function renderFind(view) {
-    setTitle(M.tab_search, nameOfPlace(opened()));
+    setTitle(M.tab_search, rootOf() ? nameOf(rootOf()) : nameOfPlace(opened()));
     if (!find) return;
     const wrap = el('label', 'finder');
     const input = el('input', 'finder-input');
@@ -6543,7 +6574,7 @@
       const ul = el('ul', 'entries found');
       ul.append(fileEntry(path), ...rows.map(({ line, text: [before, hit, after] }) => {
         const li = el('li');
-        const row = button('entry found-row', undefined, () => go({ a: find.key, f: path, l: line }));
+        const row = button('entry found-row', undefined, () => go({ a: find.key, f: join(find.root, path), l: line }));
         const text = el('span', 'found-text');
         text.append(before, el('mark', '', hit), after);
         row.append(el('span', 'found-line', line), text);
@@ -6556,7 +6587,7 @@
   }
   function fileEntry(path) {
     const li = el('li');
-    const row = button('entry', undefined, () => go({ a: find.key, f: path }));
+    const row = button('entry', undefined, () => go({ a: find.key, f: join(find.root, path) }));
     row.append(icon('file'), el('span', 'entry-name', nameOf(path)));
     if (parentOf(path)) row.append(el('span', 'entry-dir', parentOf(path)));
     li.append(row);
@@ -7339,8 +7370,9 @@
 
   function enterScm() {
     const key = opened();
-    if (!scm || scm.key !== key) {
-      scm = { key, state: null, stateText: '', error: '', note: '', busy: false, running: '', done: '', message: (edits.get(Edits.commit(key)) || { text: '' }).text, amend: false, branches: null, picking: false, newBranch: '', diff: null, diffText: '' };
+    const root = rootOf();
+    if (!scm || scm.key !== key || scm.root !== root) {
+      scm = { key, root, state: null, stateText: '', error: '', note: '', busy: false, running: '', done: '', message: (edits.get(Edits.commit(join(key, root))) || { text: '' }).text, amend: false, branches: null, picking: false, newBranch: '', diff: null, diffText: '' };
     }
     const params = route();
     scm.diff = params.has('p') ? { path: params.get('p'), side: params.get('s'), base: params.get('b') || '', data: null, error: '' } : null;
@@ -7356,7 +7388,7 @@
   function watchScm(on) {
     if (!on && !scmWatching) return;
     scmWatching = on;
-    send({ type: 'scm_watch', agent: on ? opened() : null });
+    send({ type: 'scm_watch', agent: on ? opened() : null, root: (on && rootOf()) || null });
   }
 
   // 様子（と、開いていれば差分）を読み直し、変わったときだけ描き直す（打っている途中の欄を描き直さないため）
@@ -7381,24 +7413,25 @@
   }
 
   async function readScm() {
-    const { key } = scm;
+    const { key, root } = scm;
+    const same = () => scm && scm.key === key && scm.root === root;
     let dirty = false;
     try {
-      const state = await call('git_state', {});
+      const state = await call('git_state', { root: root || null });
       const text = JSON.stringify(state);
-      if (scm && scm.key === key && text !== scm.stateText) {
+      if (same() && text !== scm.stateText) {
         Object.assign(scm, { state, stateText: text, error: '' });
         dirty = true;
       }
     } catch (error) {
-      if (scm && scm.key === key && error.message !== 'offline' && scm.error !== failure(error)) { scm.error = failure(error); dirty = true; }
+      if (same() && error.message !== 'offline' && scm.error !== failure(error)) { scm.error = failure(error); dirty = true; }
     }
     // 差分を見ているファイルが一覧から消えたら（ステージした・破棄したなど）、一覧に戻る（Mac が選びをやめるのと同じ）
-    if (scm && scm.diff && scm.state && !stillListed(scm.state, scm.diff)) return replaceRoute({ a: scm.key, g: '' });
+    if (scm && scm.diff && scm.state && !stillListed(scm.state, scm.diff)) return replaceRoute({ a: scm.key, g: '', ...withRoot(scm.root) });
     const diff = scm && scm.diff;
     if (diff) {
       try {
-        const data = await call('git_diff', { path: diff.path, side: diff.side, ...(diff.side === SIDES.branch ? { base: diff.base } : {}) });
+        const data = await call('git_diff', { root: root || null, path: diff.path, side: diff.side, ...(diff.side === SIDES.branch ? { base: diff.base } : {}) });
         const text = JSON.stringify(data);
         if (scm && scm.diff === diff && text !== scm.diffText) { Object.assign(diff, { data, error: '' }); scm.diffText = text; dirty = true; }
       } catch (error) {
@@ -7425,7 +7458,7 @@
     render();
     let ok = true;
     try {
-      await call('git_run', { action, ...args });
+      await call('git_run', { root: scm.root || null, action, ...args });
     } catch (error) {
       ok = false;
       scm.note = failure(error);
@@ -7449,12 +7482,12 @@
   }
 
   async function commit() {
-    const { key, message } = scm;
+    const { key, root, message } = scm;
     if (await runGit('commit', { message, amend: scm.amend }, M.scm_commit)) {
       // 待つ間に書き換えたメッセージは、次のコミットのために残す
-      if (scm.key === key && scm.message === message) {
+      if (scm.key === key && scm.root === root && scm.message === message) {
         scm.message = '';
-        edits.drop(Edits.commit(key));
+        edits.drop(Edits.commit(join(key, root)));
       }
       scm.amend = false;
       render();
@@ -7466,7 +7499,7 @@
     render();
     if (!scm.picking) return;
     try {
-      scm.branches = await call('git_branches', {});
+      scm.branches = await call('git_branches', { root: scm.root || null });
     } catch (error) {
       scm.note = failure(error);
     }
@@ -7483,7 +7516,7 @@
   // 一覧の 1 行（記号は Mac と同じ字と色合い。押すと差分）
   function scmRow(item, side, actions) {
     const li = el('li', 'scm-row');
-    const open = button('entry', undefined, () => go({ a: scm.key, g: '', p: item.path, s: side, ...(side === SIDES.branch ? { b: scm.state.base.merge_base } : {}) }));
+    const open = button('entry', undefined, () => go({ a: scm.key, g: '', ...withRoot(scm.root), p: item.path, s: side, ...(side === SIDES.branch ? { b: scm.state.base.merge_base } : {}) }));
     const name = el('span', 'entry-name', nameOf(item.path));
     const dir = parentOf(item.path);
     open.append(icon('file'), name);
@@ -7597,7 +7630,7 @@
   }
 
   function renderScm(view) {
-    setTitle(M.changes);
+    setTitle(M.changes, scm.root ? nameOf(scm.root) : '');
     if (scm.error) view.append(el('p', 'lead', scm.error));
     const state = scm.state;
     if (!state) return scm.error ? undefined : showLoading(view, M.scm_loading);
@@ -7635,7 +7668,7 @@
     message.value = scm.message;
     message.addEventListener('input', () => {
       scm.message = message.value;
-      keepEdit(Edits.commit(scm.key), scm.message.trim() ? { text: scm.message } : null);
+      keepEdit(Edits.commit(join(scm.key, scm.root)), scm.message.trim() ? { text: scm.message } : null);
     });
     const amend = el('label', 'check-row');
     const check = el('input', 'amend');
@@ -7645,7 +7678,7 @@
       scm.amend = check.checked;
       // 修正するときは、欄が空なら直前のメッセージを入れる（Mac と同じ）
       if (scm.amend && !scm.message.trim()) {
-        try { scm.message = (await call('git_last_message', {})).message; } catch { /* 入れられなくても、そのまま書ける */ }
+        try { scm.message = (await call('git_last_message', { root: scm.root || null })).message; } catch { /* 入れられなくても、そのまま書ける */ }
       }
       render();
     });
@@ -8506,10 +8539,10 @@
     const key = params.get('a');
     if (params.has('w')) back(params.get('w') ? { a: key, w: '' } : { a: key });
     else if (params.has('t')) back(params.get('t') ? { a: key, t: '' } : { a: key });
-    else if (params.has('g')) back(params.has('p') ? { a: key, g: '' } : { a: key });
+    else if (params.has('g')) back(params.has('p') ? { a: key, g: '', ...withRoot(params.get('r')) } : { a: key });
     else if (params.has('f')) back({ a: key, d: parentOf(params.get('f')) });
-    else if (params.has('d')) back(params.get('d') ? { a: key, d: parentOf(params.get('d')) } : { a: key });
-    else if (params.has('find')) back({ a: key, d: '' });
+    else if (params.has('d')) back(isWorkFolder(key, params.get('d')) ? { a: key } : { a: key, d: parentOf(params.get('d')) });
+    else if (params.has('find')) back({ a: key, d: params.get('r') || '' });
     else if (params.has('i')) back(params.has('at') ? { a: key, i: params.get('i') === 'folders' ? '' : 'edit' } : params.get('i') ? { a: key, i: '' } : { a: key });
     else if (params.get('v') === 'def') leaveDef();
     else if (params.has('at')) go({ v: 'channel' }, trailNow(), false, 'back');

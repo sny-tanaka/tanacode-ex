@@ -353,7 +353,8 @@ impl Core {
             self.save_agent(index);
         }
         let agent = &mut self.agents[index];
-        if crate::outside_reads::drop_added(&mut agent.outside_files, &agent.added_folders) {
+        let folders = agent.other_folders();
+        if crate::outside_reads::drop_added(&mut agent.outside_files, &folders) {
             self.save_outside_files(index);
         }
         Ok(())

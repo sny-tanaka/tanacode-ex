@@ -340,10 +340,15 @@ impl Core {
             lsp: self.lsp.clone(),
             lsp_unserved: agent.lsp_unserved.clone(),
             role,
+            // 1 つ目の作業フォルダの中の物は、足さなくても使える。
             added_folders: agent
-                .added_folders
+                .other_folders()
                 .iter()
                 .filter_map(|folder| tools::check_added_folder(&workspace, folder).ok())
+                .collect(),
+            work_folders: (agent.work_folders.iter())
+                .filter(|folder| folder.active && folder.path.is_dir())
+                .cloned()
                 .collect(),
             home: crate::delegation_facts::home_dir(),
             workspace,

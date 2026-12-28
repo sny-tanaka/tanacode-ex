@@ -2,7 +2,7 @@
 //! 失われる作業の判定と控えの作成は `crate::worktree` が行います。
 
 use super::{Core, Effect};
-use crate::{db::Db, l10n::L10n, worktree};
+use crate::{db::Db, l10n::L10n, work_folder::WorkFolder, worktree};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -100,7 +100,9 @@ pub(crate) enum CleanupOutcome {
     /// 古いアーカイブを消す前の片付けで、消す直前に確かめ直したら、ほかのものがその worktree を使っていたので
     /// 片付けずに残した。
     InUse,
-    /// 古いアーカイブを消す前の片付けで、順番を待つ間にアプリを閉じ始めたので、何もせずに残した。
+    /// 2 つ以上の worktree のうち 1 つを片付けた。残りの結果は、続けてほかの結果で 1 度だけ届く。
+    Partly(worktree::Removal),
+    /// 古いアーカイブを消す前の片付けで、順番を待つ間にアプリを閉じ始めたので、まだ始めていない分を残した。
     Postponed,
 }
 
@@ -228,22 +230,47 @@ pub(crate) fn cleanup_text(removal: &worktree::Removal, name: &str, l: &L10n) ->
     parts.join("\n")
 }
 
+/// 片付けた（フォルダが無くなった）worktree を、エージェントの作業フォルダから外します。
+fn forget_removed(
+    workspace: &mut Option<PathBuf>,
+    branch: &mut Option<String>,
+    others: &mut Vec<WorkFolder>,
+) {
+    if branch.is_some() && workspace.as_ref().is_some_and(|path| !path.is_dir()) {
+        *workspace = None;
+        *branch = None;
+    }
+    others.retain(|folder| folder.path.is_dir() || folder.path == folder.source);
+}
+
 impl Core {
-    /// アーカイブしたエージェント（キー）の、片付けられる worktree。専用の worktree（ブランチがある）で、フォルダが
-    /// まだあるときだけ。読み込んでいないエージェントは保存したものから読む。
+    /// アーカイブしたエージェント（キー）の、片付けられる worktree の 1 つ（1 つ目の作業フォルダの物があればそれ）。
     pub(crate) fn archived_worktree(&self, key: &str) -> Option<PathBuf> {
-        let (workspace, branch) = match self.agent_index(key) {
+        self.archived_worktrees(key).pop()
+    }
+
+    /// アーカイブしたエージェント（キー）の、片付けられる worktree。専用の worktree（ブランチがある）で、フォルダが
+    /// まだあるときだけ。読み込んでいないエージェントは保存したものから読む。1 つ目の作業フォルダの物が最後です。
+    pub(crate) fn archived_worktrees(&self, key: &str) -> Vec<PathBuf> {
+        let (workspace, branch, others) = match self.agent_index(key) {
             Some(index) => (
                 self.agents[index].workspace.clone(),
                 self.agents[index].branch.clone(),
+                self.agents[index].work_folders.clone(),
             ),
             None => {
-                let stored = self.db.as_ref()?.agent(key).ok().flatten()?;
-                (stored.workspace, stored.branch)
+                let stored = self.db.as_ref().and_then(|db| db.agent(key).ok().flatten());
+                let Some(stored) = stored else {
+                    return Vec::new();
+                };
+                (stored.workspace, stored.branch, stored.work_folders)
             }
         };
-        branch?;
-        workspace.filter(|path| worktree::removable(path))
+        let others = others.iter().filter_map(WorkFolder::worktree);
+        others
+            .chain(workspace.filter(|_| branch.is_some()))
+            .filter(|path| worktree::removable(path))
+            .collect()
     }
 
     /// 作業フォルダ `workspace` を、エージェント `except` のほかに、アーカイブしていないエージェントが使っているか。
@@ -262,8 +289,11 @@ impl Core {
 
     /// エージェントの worktree に node_modules を裏で用意し始めます（tanacode と同じく、終わるまで、そのエージェントには
     /// 指示を送らない）。画面を止めないよう待たず、終わったら `finish_worktree_prepares` が受け取る。
+    /// 作業フォルダが 2 つ以上のエージェントの分は、1 つずつ順に用意します。
     pub(crate) fn start_prepare(&mut self, key: &str, root: PathBuf, path: PathBuf) {
         if self.preparing_worktrees.contains(key) {
+            let queue = self.prepare_queue.entry(key.to_owned()).or_default();
+            queue.push((root, path));
             return;
         }
         self.preparing_worktrees.insert(key.to_owned());
@@ -291,22 +321,24 @@ impl Core {
         if std::mem::replace(&mut self.checked_interrupted_prepares, true) {
             return;
         }
-        // worktree のフォルダから元のフォルダ（最上位）までの段の数（`{最上位}/.tanacode/worktrees/{名前}`）。
-        let up = Path::new(worktree::WORKTREES_DIR).components().count() + 1;
         let found: Vec<(String, PathBuf, PathBuf)> = self
             .agents
             .iter()
-            .filter(|agent| !agent.archived && agent.branch.is_some())
-            .filter_map(|agent| {
-                let path = agent.workspace.clone()?;
-                let in_store = path
-                    .parent()
-                    .is_some_and(|parent| parent.ends_with(worktree::WORKTREES_DIR));
-                if !in_store || !crate::node_modules::interrupted(&path) {
+            .filter(|agent| !agent.archived)
+            .flat_map(|agent| {
+                let main = agent.workspace.clone().filter(|_| agent.branch.is_some());
+                let others = agent.work_folders.iter().filter_map(WorkFolder::worktree);
+                let paths: Vec<PathBuf> = main.into_iter().chain(others).collect();
+                paths.into_iter().map(|path| (agent.key.clone(), path))
+            })
+            .filter_map(|(key, path)| {
+                if worktree::containing(&path).as_ref() != Some(&path)
+                    || !crate::node_modules::interrupted(&path)
+                {
                     return None;
                 }
-                let root = path.ancestors().nth(up)?.to_path_buf();
-                Some((agent.key.clone(), root, path))
+                let root = worktree::root_of(&path)?;
+                Some((key, root, path))
             })
             .collect();
         for (key, root, path) in found {
@@ -329,6 +361,15 @@ impl Core {
             };
             self.preparing_worktrees.remove(&key);
             self.preparing_notes.remove(&key);
+            // 続けて用意する作業フォルダがあれば始める（すべて終わるまで、指示は待たせたまま）。
+            let queue = self.prepare_queue.get_mut(&key);
+            let next = queue.and_then(|queue| (!queue.is_empty()).then(|| queue.remove(0)));
+            match next {
+                Some((root, path)) => self.start_prepare(&key, root, path),
+                None => {
+                    self.prepare_queue.remove(&key);
+                }
+            }
             self.resume_inbox = true;
             // 用意を待って始められなかった予約を、すぐ見回り直す（予約は毎秒は見回らない）。
             if let Some(index) = self.agent_index(&key) {
@@ -374,9 +415,10 @@ impl Core {
         in_use: Option<InUseCheck>,
         quitting: Option<Arc<AtomicBool>>,
     ) -> bool {
-        let Some(path) = self.archived_worktree(key) else {
+        let paths = self.archived_worktrees(key);
+        if paths.is_empty() {
             return false;
-        };
+        }
         // node_modules を用意している間は片付けない（作っている最中のフォルダを消さない）。終わってから片付けられる。
         if self.preparing_worktrees.contains(key) {
             self.warn(self.l.t("worktree_cleanup_preparing"));
@@ -389,39 +431,68 @@ impl Core {
         let tx = self.worktree_cleanups.0.clone();
         let key = key.to_owned();
         // 消す worktree で動いている言語サーバーは、消す前に止める（同じフォルダを使うエージェントがいれば残す）。
-        let servers = (!self.workspace_shared(&path, None))
-            .then(|| self.lsp.clone())
-            .filter(|manager| manager.serves(&path));
+        let paths: Vec<_> = paths
+            .into_iter()
+            .map(|path| {
+                let servers = (!self.workspace_shared(&path, None))
+                    .then(|| self.lsp.clone())
+                    .filter(|manager| manager.serves(&path));
+                (path, servers)
+            })
+            .collect();
+        let in_use = in_use.map(Arc::new);
         let turn = self.worktree_turn.clone();
         self.rt.spawn(async move {
             // 失敗しても途中で落ちても、この変数が無くなると次の片付けへ順番が回る。
             let _turn = turn.lock().await;
-            if quitting.is_some_and(|quitting| quitting.load(Ordering::Relaxed)) {
-                let _ = tx.send((key, CleanupOutcome::Postponed));
-                crate::wake::wake();
-                return;
-            }
-            if let Some(check) = in_use {
-                let path = path.clone();
-                // データベースを読むのは、実行器を塞がないよう別の糸で。開けない・読めないときは使っている側に倒す。
-                let used = tokio::task::spawn_blocking(move || {
-                    Db::open(&check.db_path).map_or(true, |db| {
-                        db.workspace_in_use(&path, &check.deleting, check.channel.as_deref())
+            // 1 つ残しても、ほかの worktree は片付ける。
+            let mut kept = false;
+            let mut postponed = false;
+            let mut failed = None;
+            let mut removed = Vec::new();
+            for (path, servers) in paths {
+                // 閉じ始めたら、まだ始めていない worktree は次の回へ回す。
+                if (quitting.as_ref()).is_some_and(|quitting| quitting.load(Ordering::Relaxed)) {
+                    postponed = true;
+                    break;
+                }
+                if let Some(check) = in_use.clone() {
+                    let path = path.clone();
+                    // データベースを読むのは、実行器を塞がないよう別の糸で。開けない・読めないときは使っている側に倒す。
+                    let used = tokio::task::spawn_blocking(move || {
+                        Db::open(&check.db_path).map_or(true, |db| {
+                            db.workspace_in_use(&path, &check.deleting, check.channel.as_deref())
+                        })
                     })
-                })
-                .await
-                .unwrap_or(true);
-                if used {
-                    let _ = tx.send((key, CleanupOutcome::InUse));
-                    crate::wake::wake();
-                    return;
+                    .await
+                    .unwrap_or(true);
+                    if used {
+                        kept = true;
+                        continue;
+                    }
+                }
+                if let Some(manager) = servers {
+                    manager.shutdown_workspace(&path).await;
+                }
+                match worktree::remove(&path).await {
+                    Ok(removal) => removed.push(removal),
+                    Err(error) => {
+                        failed.get_or_insert(error);
+                    }
                 }
             }
-            if let Some(manager) = servers {
-                manager.shutdown_workspace(&path).await;
+            let last = match failed {
+                Some(error) => CleanupOutcome::Ran(Err(error)),
+                None if postponed => CleanupOutcome::Postponed,
+                None if kept => CleanupOutcome::InUse,
+                None => removed
+                    .pop()
+                    .map_or(CleanupOutcome::InUse, |last| CleanupOutcome::Ran(Ok(last))),
+            };
+            for removal in removed {
+                let _ = tx.send((key.clone(), CleanupOutcome::Partly(removal)));
             }
-            let result = worktree::remove(&path).await;
-            let _ = tx.send((key, CleanupOutcome::Ran(result)));
+            let _ = tx.send((key, last));
             crate::wake::wake();
         });
         true
@@ -480,8 +551,11 @@ impl Core {
                 self.wake_after(AUTO_CLEANUP_RETRY);
                 continue;
             }
-            if let Some(path) = self.archived_worktree(&key) {
-                let owners = self.terminals.owners_using(&path);
+            let paths = self.archived_worktrees(&key);
+            if !paths.is_empty() {
+                let owners: Vec<_> = (paths.iter())
+                    .flat_map(|path| self.terminals.owners_using(path))
+                    .collect();
                 // 閉じたチャンネルのタブはユーザーが閉じられないので、待たずに残す。
                 if owners.iter().any(|id| self.channel_index(id).is_none()) {
                     if let Some(planned) = self.auto_cleanups.remove(&key) {
@@ -631,6 +705,10 @@ impl Core {
 
     /// 片付けの結果を 1 つ反映します。
     pub(crate) fn worktree_cleanup_done(&mut self, key: &str, outcome: CleanupOutcome) {
+        if let CleanupOutcome::Partly(removal) = &outcome {
+            self.worktree_cleaned(key, removal);
+            return;
+        }
         self.cleaning_worktrees.remove(key);
         self.cleanup_failures.remove(key);
         // 消せなくても、自動ではやり直さない（アーカイブの一覧からは削除できる）。
@@ -638,6 +716,7 @@ impl Core {
         let planned = planned.filter(|planned| planned.started);
         let result = match outcome {
             CleanupOutcome::Ran(result) => result,
+            CleanupOutcome::Partly(_) => return,
             CleanupOutcome::InUse => {
                 // 自動の削除なら、残した理由を知らせる（古いアーカイブを消す前の片付けは、消した数と残した数を知らせる）。
                 if let Some(planned) = planned {
@@ -716,8 +795,12 @@ impl Core {
         self.post_files.lock().refresh();
         let name = match self.agent_index(key) {
             Some(index) => {
-                self.agents[index].workspace = None;
-                self.agents[index].branch = None;
+                let agent = &mut self.agents[index];
+                forget_removed(
+                    &mut agent.workspace,
+                    &mut agent.branch,
+                    &mut agent.work_folders,
+                );
                 self.save_agent(index);
                 self.agents[index].name.clone()
             }
@@ -725,8 +808,11 @@ impl Core {
                 let stored = self.db.as_ref().and_then(|db| db.agent(key).ok().flatten());
                 match stored {
                     Some(mut stored) => {
-                        stored.workspace = None;
-                        stored.branch = None;
+                        forget_removed(
+                            &mut stored.workspace,
+                            &mut stored.branch,
+                            &mut stored.work_folders,
+                        );
                         if let Some(db) = self.db.as_mut()
                             && let Err(error) = db.save_agent(&stored)
                         {

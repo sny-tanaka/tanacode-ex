@@ -18,10 +18,11 @@ use crate::{
     saved::Saved,
     terminal::Place,
     tools::truncate_chars,
+    work_folder::{self, WorkFolder},
 };
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -196,11 +197,12 @@ fn browser_owners(channel: &Channel, live: impl Fn(&str) -> bool) -> Vec<(String
         .collect()
 }
 
-/// 新しいターミナルを開ける場所。チャンネルの作業フォルダと、別のフォルダを持つメンバー（名前と作業フォルダ）。
+/// 新しいターミナルを開ける場所。チャンネルの作業フォルダと、別のフォルダを持つメンバー（名前、作業フォルダ、2 つ目以降の
+/// 作業フォルダ）。
 fn terminal_places<'a>(
     l: &L10n,
     channel: &Channel,
-    members: impl Iterator<Item = (&'a str, Option<&'a PathBuf>)>,
+    members: impl Iterator<Item = (&'a str, Option<&'a PathBuf>, &'a [WorkFolder])>,
 ) -> Vec<Place> {
     let folder = channel.workspace.clone().unwrap_or_else(home);
     let mut places = vec![Place {
@@ -208,7 +210,23 @@ fn terminal_places<'a>(
         label: l.t("terminal_in_channel").replace("{name}", &channel.name),
         cwd: folder.clone(),
     }];
-    for (name, workspace) in members {
+    let all: Vec<&Path> = std::iter::once(&folder)
+        .chain(&channel.folders)
+        .map(PathBuf::as_path)
+        .collect();
+    let in_folder = |name: &str, source: &Path| {
+        l.t("terminal_in_folder")
+            .replace("{name}", name)
+            .replace("{folder}", &work_folder::label(source, &all))
+    };
+    for more in &channel.folders {
+        places.push(Place {
+            tag: Some(work_folder::label(more, &all)),
+            label: in_folder(&format!("#{}", channel.name), more),
+            cwd: more.clone(),
+        });
+    }
+    for (name, workspace, others) in members {
         // チャンネルの作業フォルダと同じフォルダ（worktree を持たないマスターなど）は並べない。
         if let Some(workspace) = workspace.filter(|workspace| **workspace != folder) {
             let name = format!("@{name}");
@@ -217,6 +235,17 @@ fn terminal_places<'a>(
                 tag: Some(name),
                 cwd: workspace.clone(),
             });
+        }
+        // 専用の worktree だけを並べる（フォルダそのもので働くなら、上のチャンネルの行と同じ）。
+        for other in others {
+            if other.active && other.path != other.source {
+                let name = format!("@{name}");
+                places.push(Place {
+                    label: in_folder(&name, &other.source),
+                    tag: Some(name),
+                    cwd: other.path.clone(),
+                });
+            }
         }
     }
     places
@@ -311,7 +340,10 @@ impl Core {
             .filter_map(|key| self.agent_index(key))
             .map(|index| &self.agents[index])
             .filter(|agent| !agent.archived)
-            .map(|agent| (agent.name.as_str(), agent.workspace.as_ref()));
+            .map(|agent| {
+                let others = agent.work_folders.as_slice();
+                (agent.name.as_str(), agent.workspace.as_ref(), others)
+            });
         let places = terminal_places(&self.l, channel, members);
         (channel.id.clone(), places)
     }
@@ -383,9 +415,10 @@ impl Public {
             .filter(|agent| !agent.archived)
             .map(Arc::as_ref)
             .collect();
-        let folders = members
-            .iter()
-            .map(|agent| (agent.name.as_str(), agent.workspace.as_ref()));
+        let folders = members.iter().map(|agent| {
+            let others = agent.work_folders.as_slice();
+            (agent.name.as_str(), agent.workspace.as_ref(), others)
+        });
         let places = terminal_places(&self.l, channel, folders);
         (channel.id.clone(), places, members)
     }

@@ -85,6 +85,8 @@ You can turn off the built-in browser, web search and image generation in Settin
 
 ## Repositories you do not trust
 
+If a channel has two or more working folders, "working folder" on this page means all of them.
+
 tanacode-ex does not show a screen asking whether you trust a folder. Before you choose one as a working folder, check the contents of `.claude/`, `.mcp.json`, `.tanacode/`, `CLAUDE.md` and `AGENTS.md`.
 
 - **With a Claude Code connection, hooks, environment variables (`env`) and helper commands such as `apiKeyHelper` written in the folder's `.claude/settings.json` and similar files are used without confirmation.** This is because tanacode-ex runs the CLI as `claude -p`, where the CLI does not show its trust dialog ([official documentation](https://code.claude.com/docs/en/permissions#what-runs-before-you-trust-a-folder)).

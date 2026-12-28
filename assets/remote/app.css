@@ -809,7 +809,7 @@ body.app.typing .composer { padding-bottom: max(8px, env(safe-area-inset-bottom)
 .me-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
 .me-stamp { width: 44px; height: 44px; }
 .me-add-title { display: block; margin: 8px 0; color: var(--text-secondary); font-size: 13px; }
-.def-form > .secondary { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 16px; }
+.def-form > .secondary, .def-form > .field > .secondary { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 16px; }
 .def-form > .me-tools { margin: 0 0 16px; }
 .usage-card { margin: 0 0 12px; padding: 12px; }
 .usage-name { margin-bottom: 8px; color: var(--text-heading); font-size: 15px; font-weight: 600; }

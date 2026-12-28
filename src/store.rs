@@ -363,6 +363,8 @@ pub(crate) struct StoredAgent {
     pub workspace: Option<PathBuf>,
     /// エージェント専用の worktree のブランチ。`workspace` がその worktree です。
     pub branch: Option<String>,
+    /// チャンネルの 2 つ目以降の作業フォルダと、そこで働く場所。
+    pub work_folders: Vec<crate::work_folder::WorkFolder>,
     /// ワークスペースのほかに、ファイルのツールで読み書きしてよいフォルダ。
     pub added_folders: Vec<PathBuf>,
     /// 作るときに使った人格の名前と、そのときの指示。
@@ -1118,6 +1120,12 @@ pub(crate) mod tests {
             title: Some("ログイン画面を作る".to_owned()),
             workspace: Some(PathBuf::from("/tmp/project")),
             branch: Some("tanacode/claude-2".to_owned()),
+            work_folders: vec![crate::work_folder::WorkFolder {
+                source: PathBuf::from("/tmp/front"),
+                path: PathBuf::from("/tmp/front/.tanacode/worktrees/claude-2"),
+                branch: Some("tanacode/claude-2".to_owned()),
+                active: true,
+            }],
             added_folders: vec![PathBuf::from("/tmp/shared")],
             outside_files: Vec::new(),
             persona: Some("react-engineer".to_owned()),

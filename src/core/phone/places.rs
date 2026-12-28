@@ -343,7 +343,7 @@ impl Core {
             root: self
                 .channel_workspace(&self.channels[index])
                 .or_else(|| self.post_images_dir.clone())?,
-            added: Vec::new(),
+            added: self.channels[index].folders.clone(),
         })
     }
 

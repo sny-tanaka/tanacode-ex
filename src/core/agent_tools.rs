@@ -1121,6 +1121,13 @@ impl Core {
 "
             ));
         }
+        for folder in agent.work_folders.iter().filter(|folder| folder.active) {
+            text.push_str(&format!("ほかの作業フォルダ: {}", folder.path.display()));
+            if let Some(branch) = &folder.branch {
+                text.push_str(&format!("（ブランチ: {branch}）"));
+            }
+            text.push('\n');
+        }
         let mut list: Vec<crate::peers::Turn> = Vec::new();
         for (at, item) in agent.items.iter().enumerate() {
             match item {

@@ -19,10 +19,13 @@ impl Core {
                 AgentDeed::Info => self.agent_info(index, shown),
                 AgentDeed::Archive => self.archive_from_phone(index, shown),
                 AgentDeed::Master => self.make_master_from_phone(index),
-                AgentDeed::SaveDefinition => {
-                    self.save_as_template(index);
-                    json!({ "state": "done" })
-                }
+                AgentDeed::SaveDefinition => match self.save_as_template(index) {
+                    Ok(()) => json!({ "state": "done" }),
+                    Err(_) => json!({
+                        "state": "refused",
+                        "reason": self.l.t("remote_app_def_save_failed"),
+                    }),
+                },
             },
         };
         request.answer.send(value);

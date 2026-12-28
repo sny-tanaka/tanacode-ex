@@ -859,6 +859,12 @@ impl Agent {
         }
     }
 
+    /// 接続かモデルが替わったので、前のモデルの大きさと前の接続のキャッシュの数を忘れます。次の依頼で決め直します。
+    pub(in crate::core) fn forget_model_sizes(&mut self) {
+        self.context_window = None;
+        self.cache_usage = None;
+    }
+
     /// `save_agent` で書く形（外の一覧は `Db::save_outside_files` が別に書き、`save_agent` は書かないので写さない）。
     pub(crate) fn to_saved(&self) -> StoredAgent {
         StoredAgent {

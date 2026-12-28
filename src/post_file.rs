@@ -24,7 +24,7 @@ use std::{
 };
 
 /// 置き場の名前で、頭と元の名前を分ける字。
-const SEPARATOR: char = '~';
+pub(crate) const SEPARATOR: char = '~';
 /// 送る前のファイルの頭（下書きの画像と同じ。起動したときの片付けが、この頭の物だけを見る）。
 pub(crate) const DRAFT_HEAD: &str = "draft";
 /// エージェントとの 1 対 1 の会話で送ったファイルの頭。

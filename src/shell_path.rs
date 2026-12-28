@@ -1,7 +1,7 @@
 //! ユーザーのシェルの設定にある PATH。
 //!
-//! Finder から起動したアプリの PATH は最小限で、Homebrew や asdf のコマンドが見つかりません。ユーザーのシェルを
-//! 1 回だけ起動して PATH を取得し、CLI やコマンドを起動するときに渡します。取得するのは PATH だけで、
+//! Finder から起動したアプリの PATH は最小限で、Homebrew や asdf のコマンドが見つかりません。起動時に
+//! ユーザーのシェルから PATH を取得し、CLI やコマンドを起動するときに渡します。取得するのは PATH だけで、
 //! アプリ自身の環境変数は書き換えません。
 
 use std::{
@@ -240,7 +240,8 @@ fn capture(shell: &str, args: &[&str], original: &OsStr, limit: Duration) -> Opt
         command.current_dir(home);
     }
     // `pre_exec` があるので、ここは `fork` になる（macOS の標準ライブラリは `posix_spawn` でセッションを作れない）。
-    // 呼ぶのは起動直後の 1 回だけで、CEF などの初期化の前に始まり、失敗しても次の方法か今の PATH で動き続けるため残す。
+    // アプリの起動直後に呼び、失敗するともう 1 回呼ぶ。1 回目は最長で `INTERACTIVE_LIMIT` まで待つので、2 回目は
+    // CEF などの初期化の後になることがある。子が exec の前に落ちても今の PATH で動き続けるため、`fork` のまま残す。
     // SAFETY: fork の後に呼ぶのは async-signal-safe な setsid だけ。
     unsafe {
         command.pre_exec(|| {
@@ -507,6 +508,72 @@ pub(crate) mod tests {
         let mut bare = Command::new("sh");
         bare.env("PATH", "/bin");
         assert_eq!(run(bare).1, 1);
+    }
+
+    /// 名前だけのプログラムに PATH を直接渡すと `fork` に戻るため、本体のコードでは [`command_with_path`] か [`pass_path`] を
+    /// 使います。環境変数を外すだけの `env_remove` でも `fork` になります。
+    #[test]
+    fn 子の_path_を変えるのは決めた場所だけにする() {
+        let direct = regex::Regex::new(r#"\.env(?:_remove)?\(\s*"PATH""#).unwrap();
+        for code in [
+            r#"Command::new("git").env("PATH", path)"#,
+            "command.env(\n    \"PATH\",\n    path,\n);",
+            r#"command.env_remove("PATH");"#,
+        ] {
+            assert!(direct.is_match(code), "見つからない: {code}");
+        }
+        let tests = regex::Regex::new(r"(?ms)^(?:pub\(crate\) )?mod tests \{$.*?^\}$").unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut left = vec![root.clone()];
+        let mut found = Vec::new();
+        while let Some(path) = left.pop() {
+            // テストだけのファイルとフォルダは調べない。
+            if path
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("tests")
+            {
+                continue;
+            }
+            if path.is_dir() {
+                left.extend(
+                    std::fs::read_dir(&path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let code: String = std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(|line| [line, "\n"])
+                .collect();
+            let code = tests.replace_all(&code, "");
+            for hit in direct.find_iter(&code) {
+                let start = code[..hit.start()].rfind('\n').map_or(0, |at| at + 1);
+                let line = code[start..].lines().next().unwrap().trim();
+                let name = path.strip_prefix(&root).unwrap().display();
+                found.push(format!("{name}: {line}"));
+            }
+        }
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                // シェルの絶対パスを起動する `capture`
+                r#"shell_path.rs: .env("PATH", original)"#,
+                // `pass_path`
+                r#"shell_path.rs: command.env("PATH", path);"#,
+                // Windows だけのコード（`fork` が無い）
+                r#"tools.rs: process.env("PATH", path);"#,
+            ],
+            "`command_with_path` か `pass_path` を使ってください"
+        );
     }
 
     pub(crate) fn script(path: &Path, body: &str) {

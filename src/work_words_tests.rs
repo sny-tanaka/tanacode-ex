@@ -107,6 +107,7 @@ fn answer(origin: Option<(String, String)>, card: Option<&str>, text: &str) -> A
 
 fn permission(answer: PermissionAnswer) -> Answered {
     let pending = crate::core::PendingPermission {
+        to_master: false,
         number: 1,
         agent: "a".to_owned(),
         description: None,
@@ -159,6 +160,7 @@ fn ask_permission(app: &mut TanacodeApp, index: usize) {
         },
         route: crate::delegation::Route::AskMaster(crate::delegation::Risk::OutsideWorktree),
         master_note: None,
+        late: None,
         skill_call: None,
         answer,
     };
@@ -318,6 +320,7 @@ fn 投稿のカードへの答えも_カードを出した作業を続ける() {
     let root = post(&mut app, None, "@a 強制 push して");
     let origin = Some((app.core.channels[0].id.clone(), root));
     let card = crate::card::Card {
+        to_master: false,
         agent: app.core.agents[1].key.clone(),
         label: "a".to_owned(),
         origin: None,

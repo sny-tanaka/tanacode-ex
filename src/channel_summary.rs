@@ -683,6 +683,7 @@ pub(crate) mod tests {
                     format!("p-{}", back.min(i - 1) / 7 * 7)
                 });
                 let card = (i % 41 == 6).then(|| crate::card::Card {
+                    to_master: false,
                     agent: "a-2".to_owned(),
                     label: String::new(),
                     origin: None,
@@ -850,6 +851,7 @@ pub(crate) mod tests {
             closed: false,
             delivered: None,
             reason: None,
+            by_master: false,
         };
         // 直し方（区切り 1 の中）: 答えを待つカードに答える（p-211）・人の投稿のスタンプを外す（p-210）・人の投稿に
         // スタンプを付ける（p-205）・メンションの返信を消す（p-202）・返信を消す（p-214）・エージェントの根を消す（p-217）。

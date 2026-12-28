@@ -1,10 +1,10 @@
 //! エージェントが人に頼む確認、質問、入力。きっかけの投稿があればスレッドにカードを出し、無ければ会話に出します。
 
 use super::{
-    Agent, Asked, CardPost, Core, Effect, PendingElicitation, Shown, first_line, master_note_text,
-    permission_summary, with_master_note,
+    Agent, Asked, CardPost, Core, Effect, PendingElicitation, Shown, card_description, first_line,
+    master_note_text, permission_summary,
 };
-use crate::core::ListsEffect;
+use crate::core::{ListsEffect, late_asks::LatePlace};
 use crate::{
     channel::{Member, Post},
     permission::{PermissionAnswer, PermissionDetail, PermissionRequest},
@@ -93,6 +93,7 @@ impl Core {
     /// 実行許可の確認を、きっかけの投稿のスレッドにカードを付けて投稿し、エージェントへすぐ返事をします。
     /// 同じ中身の確認がまだ答えを待っていれば、投稿し直さずに返事だけします。きっかけの投稿が無い
     /// （セッションの画面から直接頼まれた）ときは、そのまま返します（セッションの画面のカードに出す）。
+    /// チャンネルマスターが答える確認（`late`）は、記録としてスレッドに出し、人には知らせません。
     pub(crate) fn post_permission_card(
         &mut self,
         index: usize,
@@ -120,15 +121,21 @@ impl Core {
         };
         let channel = &self.channels[target];
         let first = channel.posts.first();
-        let waiting = channel.posts.iter().any(same)
-            || (first > 0
-                && channel
-                    .prefix
-                    .merged()
-                    .waiting_cards()
-                    .any(|(spot, agent)| {
-                        *agent == key && channel.find_any(&spot.id).is_some_and(|post| same(&post))
-                    }));
+        // マスターが答える確認は、いま聞いている物とだけ比べる（人の答えを待つ以前のカードがあっても、マスターに聞く）。
+        let waiting = if request.late.is_some() {
+            self.asking_master(&key, &request)
+        } else {
+            channel.posts.iter().any(same)
+                || (first > 0
+                    && channel
+                        .prefix
+                        .merged()
+                        .waiting_cards()
+                        .any(|(spot, agent)| {
+                            *agent == key
+                                && channel.find_any(&spot.id).is_some_and(|post| same(&post))
+                        }))
+        };
         let PermissionRequest {
             agent,
             description,
@@ -136,6 +143,7 @@ impl Core {
             answer,
             route: _,
             master_note,
+            late,
             skill_call,
         } = request;
         if !waiting {
@@ -147,9 +155,17 @@ impl Core {
                 ),
                 200,
             );
-            let text = format!("{}: {summary}", self.l.t("card_permission"));
-            // マスターが人に回した理由は、カードの説明に 1 行添える（要約の文は今までどおり）。
-            let description = with_master_note(description, master_note.as_ref(), &self.l);
+            let to_master = late.is_some();
+            let call = skill_call.clone();
+            let title = if to_master {
+                "card_permission_to_master"
+            } else {
+                "card_permission"
+            };
+            let text = format!("{}: {summary}", self.l.t(title));
+            // だれが答えるかは、カードの説明に 1 行添える（要約の文には入れない）。
+            let description =
+                card_description(description, master_note.as_ref(), to_master, &self.l);
             let origin = self.agents[index].origin_post.clone();
             let card = crate::card::Card {
                 agent: key,
@@ -160,9 +176,13 @@ impl Core {
                     detail,
                     skill_call,
                 },
+                to_master,
                 answered: None,
             };
-            self.post_card(index, origin, &text, Asked::Card(Box::new(card)), shown);
+            let posted = self.post_card(index, origin, &text, Asked::Card(Box::new(card)), shown);
+            if let (Some((place, post)), Some(late)) = (posted, late) {
+                self.ask_master_later(index, LatePlace::Post(place.channel, post), *late, call);
+            }
         }
         let _ = answer.send(PermissionAnswer::Pending);
         None
@@ -206,6 +226,7 @@ impl Core {
             label: agent,
             origin: origin.as_ref().map(|(_, post)| post.clone()),
             kind: crate::card::CardKind::Question { questions },
+            to_master: false,
             answered: None,
         };
         self.post_card(index, origin, &text, Asked::Card(Box::new(card)), shown);
@@ -213,7 +234,7 @@ impl Core {
         None
     }
 
-    /// 人に頼むカードを、きっかけの投稿のスレッドに投稿し、人へのメンションとして知らせます。
+    /// 人に頼むカードを、きっかけの投稿のスレッドに投稿し、人へのメンションとして知らせます（マスターが答える確認は投稿だけ）。
     /// きっかけの投稿が無い（セッション画面から直接頼まれた）ときは投稿せず `None` を返します。
     pub(crate) fn post_card(
         &mut self,
@@ -227,10 +248,20 @@ impl Core {
         let target = self.channels.iter().position(|c| c.id == channel)?;
         let root = self.channels[target].root_of(&post)?;
         let key = self.agents[index].key.clone();
-        let text = format!("@{} {body}", self.user_name());
+        // チャンネルマスターが答える確認は、人を呼ばない（通知も出さない）。
+        let to_master = matches!(&asked, Asked::Card(card) if card.to_master);
+        let text = if to_master {
+            body.to_owned()
+        } else {
+            format!("@{} {body}", self.user_name())
+        };
         // 本文にほかのエージェントの名前があっても届けないよう、メンションは人だけにする。
         let author = Member::Agent(key);
-        let mentions = vec![Member::User];
+        let mentions = if to_master {
+            Vec::new()
+        } else {
+            vec![Member::User]
+        };
         let from = author.clone();
         let parent = Some(root.clone());
         let (id, waits) = match asked {
@@ -246,7 +277,7 @@ impl Core {
         };
         self.save_channel(target);
         let place = self.place_of(target, Some(&root));
-        if !self.viewing_place(target, Some(&root), shown.place.as_ref()) {
+        if !to_master && !self.viewing_place(target, Some(&root), shown.place.as_ref()) {
             let kind = crate::notice::NotificationKind::Await;
             let mut notice =
                 self.new_notice(target, (Some(root.clone()), place), &from, body, kind);

@@ -347,6 +347,7 @@ fn 許可と質問の答えは_出ているカードにだけ届く() {
     let key = app.core.agents[1].key.clone();
     let agent = &mut app.core.agents[1];
     agent.pending_permission = Some(Arc::new(crate::core::PendingPermission {
+        to_master: false,
         number: 7,
         agent: "coder".to_owned(),
         description: None,

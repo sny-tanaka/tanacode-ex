@@ -1318,7 +1318,7 @@ pub(crate) fn definitions() -> Vec<Value> {
     let web =
         json!({"type":"boolean","description":"Whether the provider's own web search is on."});
     let image = json!({"type":"boolean","description":"Whether the provider's own image generation is on."});
-    let confirm = " The user is asked to allow the change on a permission card first; this call does not wait. If they allow it, call this tool again with exactly the same arguments and the change is made once.";
+    let confirm = " The change may need permission first. Then this call does not wait, and the answer arrives later as a new message. If it is allowed, call this tool again with exactly the same arguments and the change is made once.";
     let no_secret = " Never ask the user for an API key, token or password and never put one in arguments or messages: the user types keys and logs in to CLIs themselves in tanacode-ex's settings window.";
     vec![
         function(

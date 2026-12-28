@@ -4159,7 +4159,7 @@ pub(crate) fn resource_definitions(servers: &[String]) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": READ_RESOURCE_TOOL,
-                "description": "Read a resource of an MCP server by its URI (from mcp_list_resources). The user is asked to allow it, like an MCP tool. Images are attached; a long text is saved and its beginning is shown.",
+                "description": "Read a resource of an MCP server by its URI (from mcp_list_resources). It may need permission first, like an MCP tool. Images are attached; a long text is saved and its beginning is shown.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -5283,6 +5283,21 @@ impl McpHub {
             take_launch(&mut state.denied, fingerprint);
         } else {
             state.denied.extend(answered);
+        }
+    }
+
+    /// 起動の確認のカードに、人の代わりにチャンネルマスターが答えました。許したら、同じ中身のあいだこのエージェントの
+    /// 起動だけを通します（人の許しではないので、ほかのエージェントには効かせない）。断ったら、次から起こしません。
+    pub(crate) fn answered_by_master(&self, fingerprint: &str, allowed: bool) {
+        let mut state = self.state();
+        let answered = take_launch(&mut state.awaiting, fingerprint);
+        if !allowed {
+            state.denied.extend(answered);
+            return;
+        }
+        drop(state);
+        for server in answered {
+            self.approve(&server);
         }
     }
 

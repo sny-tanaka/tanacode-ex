@@ -1821,8 +1821,8 @@ struct AnsweredParts {
 
 /// 答えたカードの畳んだ 1 行に出す物を決めます。
 ///
-/// 主に出す中身は、質問なら選んだ答え、許可なら何の許可か（コマンド・パス・サイトなど）、ほかは答えの文。拒否したときは
-/// 人が書いた理由だけを後ろに添えます。依頼したエージェントが既にいなければ、実行されたように見えないよう、届いていない
+/// 主に出す中身は、質問なら選んだ答え、許可なら何の許可か（コマンド・パス・サイトなど）、ほかは答えの文。人が拒否した
+/// 理由とチャンネルマスターが答えた理由は後ろに添えます。依頼したエージェントが既にいなければ、実行されたように見えないよう、届いていない
 /// ことを主にして、完了のチェックを使いません。
 fn answered_parts(
     l: &L10n,
@@ -1884,6 +1884,7 @@ pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crat
                 closed: true,
                 delivered: None,
                 reason: None,
+                by_master: false,
             };
             &not_closed_yet
         }
@@ -1913,7 +1914,12 @@ pub(super) fn answered_post_card(ui: &mut Ui, l: &L10n, post: &Post, card: &crat
     let right = if answered.closed {
         String::new()
     } else {
-        l.t("card_answered_by_you")
+        let who = if answered.by_master {
+            "card_answered_by_master"
+        } else {
+            "card_answered_by_you"
+        };
+        l.t(who)
             .replace("{time}", &post_clock(answered.at, store::now_secs()))
     };
     let row = Answered {
@@ -5788,6 +5794,7 @@ mod tests {
         channel.post(Member::User, String::new(), None, vec![]);
         let post = channel.posts.iter().next().unwrap().clone();
         let card = crate::card::Card {
+            to_master: false,
             agent: "a".to_owned(),
             label: "Claude Code".to_owned(),
             origin: None,
@@ -5800,6 +5807,7 @@ mod tests {
                 closed: false,
                 delivered: None,
                 reason: None,
+                by_master: false,
             }),
         };
         move |ui| {
@@ -5819,6 +5827,7 @@ mod tests {
             let l = L10n::load(is_ja);
             let card =
                 |declined: bool, delivered: Option<bool>, reason: Option<&str>| crate::card::Card {
+                    to_master: false,
                     agent: "a".to_owned(),
                     label: "Claude Code".to_owned(),
                     origin: None,
@@ -5839,6 +5848,7 @@ mod tests {
                         closed: false,
                         delivered,
                         reason: reason.map(str::to_owned),
+                        by_master: false,
                     }),
                 };
             let parts = |card: &crate::card::Card| {

@@ -407,6 +407,7 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
     ];
     // 答えた質問のカード。
     let answered = crate::card::Card {
+        to_master: false,
         agent: app_key(&d),
         label: "Gemini · gemini-3-pro".to_owned(),
         origin: Some(root.clone()),
@@ -443,6 +444,7 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
             closed: false,
             delivered: Some(true),
             reason: None,
+            by_master: false,
         }),
     };
     channel.post_card(
@@ -455,6 +457,7 @@ fn sample_app(workspace: &std::path::Path) -> TanacodeApp {
     channel.posts.last_mut().unwrap().created_at = t - 1000;
     // まだ答えていない実行の確認のカード。
     let waiting = crate::card::Card {
+        to_master: false,
         agent: app_key(&c),
         label: "Claude Code · claude-sonnet-5-5".to_owned(),
         origin: Some(thread.clone()),
@@ -687,6 +690,7 @@ fn master_log(app: &mut TanacodeApp) {
     ];
     let member = app.core.agents[coder].key.clone();
     let card = Card {
+        to_master: false,
         agent: member.clone(),
         label: "coder".to_owned(),
         origin: None,
@@ -1023,6 +1027,7 @@ fn coder_conversation(app: &mut TanacodeApp) -> usize {
             arguments: Default::default(),
         },
         UiEvent::Permission(PermissionRequest {
+            late: None,
             master_note: None,
             route: crate::delegation::Route::AskMaster(crate::delegation::Risk::SensitivePath(
                 crate::delegation::SensitivePath::CiConfig,
@@ -3333,6 +3338,7 @@ fn screenshots_judge() {
         app.core.agents[reviewer]
             .tx
             .send(UiEvent::Permission(PermissionRequest {
+                late: None,
                 master_note: Some(note),
                 route: crate::delegation::Route::AskMaster(crate::delegation::Risk::Command(
                     crate::delegation::CommandRisk::Known(crate::delegation::RiskyCommand::GitPush),
@@ -3458,6 +3464,7 @@ fn screenshots_mcp_setup() {
         app.core.agents[reviewer]
             .tx
             .send(UiEvent::Permission(PermissionRequest {
+                late: None,
                 master_note: None,
                 route: crate::delegation::Route::AskMaster(crate::delegation::Risk::Action(
                     crate::delegation::ActionKind::McpSetup,
@@ -6973,6 +6980,7 @@ fn screenshots_review_fixes() {
                 agent.items.push(ChatItem::User(request.to_owned()));
                 let (answer, answered) = oneshot::channel();
                 let request = PermissionRequest {
+                    late: None,
                     master_note: None,
                     route: crate::delegation::Route::AskMaster(crate::delegation::Risk::Command(
                         crate::delegation::CommandRisk::Known(

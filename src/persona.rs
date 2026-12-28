@@ -108,7 +108,7 @@ const RESOURCE_TOOLS: [&str; 2] = [
     crate::mcp::READ_RESOURCE_TOOL,
 ];
 
-const CHANNEL_TOOLS: [&str; 24] = [
+const CHANNEL_TOOLS: [&str; 27] = [
     "post_message",
     "add_reaction",
     "edit_message",
@@ -120,6 +120,10 @@ const CHANNEL_TOOLS: [&str; 24] = [
     "my_mentions",
     "create_agent",
     "archive_agent",
+    // 使えないと、チャンネルの確認と質問に答える人がいなくなる。
+    crate::master_ask::TOOL,
+    crate::master_ask::READ_TOOL,
+    crate::master_ask::QUESTION_TOOL,
     "list_templates",
     "list_connections",
     "get_app_settings",
@@ -673,6 +677,9 @@ mod tests {
             "run_command",
             "mcp__github__create_issue",
             "post_message",
+            "answer_member_permission",
+            "read_member_permission",
+            "answer_member_question",
             "add_reaction",
         ] {
             assert!(reviewer.tools.allows(allowed), "{allowed}");

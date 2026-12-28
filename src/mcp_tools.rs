@@ -1518,7 +1518,7 @@ impl McpWaits {
 
 pub(crate) fn definitions(role: AgentRole) -> Vec<serde_json::Value> {
     let no_secret = " Never ask the user for an API key, token or password and never put one in arguments or messages: write keys only as ${secret:name} in env or headers, and the user types them on a card (they are kept in the keychain).";
-    let confirm = " The user is asked to allow the change on a permission card first; this call does not wait. If they allow it, call this tool again with exactly the same arguments and the change is made once.";
+    let confirm = " The change may need permission first. Then this call does not wait, and the answer arrives later as a new message. If it is allowed, call this tool again with exactly the same arguments and the change is made once.";
     let server_fields = json!({
         "name": {"type": "string", "description": "Server name (letters, digits, _ and -). Its tools are named mcp__<name>__<tool>."},
         "catalog_id": {"type": "string", "description": "Id of a built-in server from mcp_find_server. When given, url, command, args, env, headers and origin are not used."},

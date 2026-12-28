@@ -289,7 +289,10 @@ fn cli_judges(risk: crate::delegation::Risk) -> bool {
                 | CommandRisk::ScriptArgument
         ),
         Risk::Action(kind) => kind == ActionKind::McpTool,
-        Risk::OutsideWorktree | Risk::Outside(..) | Risk::SensitivePath(_) => false,
+        Risk::OutsideWorktree
+        | Risk::Outside(..)
+        | Risk::SensitivePath(_)
+        | Risk::Irreversible(_) => false,
     }
 }
 
@@ -3918,6 +3921,7 @@ fn definitions_with(
             definitions.extend(crate::config_tools::definitions());
             if env.master_desk.is_some() {
                 definitions.push(crate::master_ask::definition());
+                definitions.push(crate::master_ask::read_definition());
                 definitions.push(crate::master_ask::question_definition());
             }
         }
@@ -4132,7 +4136,8 @@ fn refused_launch(env: &AgentEnv, server: &mcp::ServerConfig, refused: &Refused)
 }
 
 /// 人の答えを待っているサーバーの、モデルへの一言。
-const LAUNCH_WAITS: &str = "waiting for the user's permission to start it (a card was shown). It starts on the next request after they allow it.";
+const LAUNCH_WAITS: &str =
+    "waiting for permission to start it. It starts on the next request after it is allowed.";
 
 /// Codex CLI の側に登録してある MCP サーバーの一覧を、hub に入れ直します（`AgentEnv::codex_mcp`）。読めなければ、前の
 /// 一覧を捨てて、訳を返します（モデルに伝える。人には、続けて同じ訳でない限り、補足の行で知らせる）。
@@ -4467,7 +4472,10 @@ async fn connect_now(
             if refused_launch(env, found, &refused) {
                 return format!("Saved {server}: {LAUNCH_WAITS}");
             }
-            return format!("Saved {server}, but the user did not allow starting it.");
+            return format!(
+                "Saved {server}, but starting it was not allowed. {}",
+                refused.result.content
+            );
         }
     } else {
         // 足すときに許した中身と同じあいだは、起動の確認を聞き直さない（次のターンの初めも）。
@@ -5331,6 +5339,11 @@ async fn run_tool_in(
         match &env.master_desk {
             Some(desk) if is_root && env.master.is_some() => desk.answer(&call.arguments),
             _ => ToolResult::error("メンバーの確認に回答できるのは、チャンネルマスターだけです。"),
+        }
+    } else if call.name == crate::master_ask::READ_TOOL {
+        match &env.master_desk {
+            Some(desk) if is_root && env.master.is_some() => desk.read(&call.arguments),
+            _ => ToolResult::error("メンバーの確認を読めるのは、チャンネルマスターだけです。"),
         }
     } else if call.name == crate::master_ask::QUESTION_TOOL {
         match &env.master_desk {
@@ -6319,8 +6332,12 @@ enum AutoStep {
     Left,
     /// 判定が断った（誰が断ったかと理由をモデルに返す）。
     Refuse(Refuser, String),
-    /// 人の確認に出す（取り消せない操作か、判定できず取り消せないかもしれない操作か、判定に全文を見せられない長さの操作）。
-    Human(Option<crate::master_ask::MasterNote>),
+    /// 何度も断った操作なので、もう聞かずに断る。
+    Repeated,
+    /// 今は決まらないので、カードにする（取り消せない操作か、判定できず取り消せないかもしれない操作か、判定に全文を
+    /// 見せられない長さの操作）。チャンネルのエージェントなら手の空いたマスターが、1 対 1 のエージェントなら人が答える。
+    /// 添える 1 行は、人が答えるときだけ使う。
+    Card(Option<crate::master_ask::MasterNote>),
 }
 
 /// 断った判定の役。
@@ -6355,15 +6372,20 @@ fn human_only(detail: &PermissionDetail) -> bool {
     crate::irreversible::of_detail(detail).is_some()
 }
 
-/// 人が決めた許しで通らなかった確認を、人に出す前にここで答えます。判定の順:
-/// 1. 取り消せない操作は、人が打った文ではっきり頼まれていれば通し、ほかは人に出す（`judge::asked_by_user`）。
+/// 人が決めた許しで通らなかった確認に、ここで答えます。判定の順:
+/// 1. 取り消せない操作は、人が打った文ではっきり頼まれていれば通す（`judge::asked_by_user`）。ほかは、チャンネルの
+///    メンバー（とその子）ならチャンネルマスターに聞き、それ以外はカードにする（`irreversible_step`）。
 /// 2. 安全の表（`delegation::classify`）で安全なら、どのエージェントでも聞かずに通す。
 /// 3. Claude Code が auto モードで動いていて、CLI が必ず分類器にかける操作（`cli_judges`）なら、CLI に任せる
-///    （`LeftToCli`）。任せない物のうち、判定への文に入らない長さの物は人に出す。
+///    （`LeftToCli`）。
 /// 4. チャンネルのメンバー（とその子）はチャンネルマスターに、ほか（1 対 1 のエージェント・マスター自身と、その子）は
-///    判定役（`judge`）に聞く。マスターが答えられなければ判定役がやり直す。答えは許すか断るかだけ。
+///    判定役（`judge`）に聞く。マスターが答えられなければ判定役がやり直す。答えは許すか断るかだけ。判定への文に入らない
+///    長さの物は、判定役には聞かない（マスターは分けて全部を読める）。
 /// 5. 判定できなければ、取り消せる操作は通し、コミットしていない変更が消えるような操作は断り、取り消せない操作を隠して
-///    いるかもしれない物だけを人に出す（`Risk::unjudged`）。
+///    いるかもしれない物と長すぎる物だけをカードにする（`Risk::unjudged`）。
+///
+/// カードには、チャンネルのエージェントなら手の空いたマスターが答えます（マスター自身の操作も、改めて自分で確かめる。
+/// `core/late_asks.rs`）。人が答えるのは、マスターのいない 1 対 1 のエージェントだけです。
 ///
 /// 表で通した物は記録しません（ツールの行がそのまま記録になる）。判定が通した物はツールの行に理由を添えます。
 async fn auto_step(
@@ -6373,38 +6395,15 @@ async fn auto_step(
     origin: &crate::judge::Origin,
 ) -> AutoStep {
     use crate::delegation::Route;
-    use crate::master_ask::MasterNote;
-    // 人が断った起動は、人が許し直すまで判定に通させない。
-    if human_denied(env, detail) {
-        return AutoStep::Human(None);
+    // 人が断ったままの起動は、判定役には通させない。断りを知らせたうえで、マスターが（いなければ人が）答える。
+    let denied = human_denied(env, detail);
+    if denied && channel_master(env).is_none() {
+        return AutoStep::Card(None);
     }
     let risk = match route {
         Route::Safe(_) => return AutoStep::Proceed,
         Route::AskMaster(risk) => risk,
-        Route::AskHuman(kind) => {
-            // 出どころがリポジトリの物は、人の依頼の文では通さない。
-            let asked = if *origin == crate::judge::Origin::Agent
-                && !matches!(
-                    detail,
-                    PermissionDetail::McpServer { .. } | PermissionDetail::LanguageServer { .. }
-                ) {
-                // 途中と、依頼を渡したあとに届いた人の文も見る（「push はしないで」が前の依頼より勝つ）。
-                let words = env.work_words.words(&env.added);
-                crate::judge::asked_by_user(&env.judge, detail, kind, &words, &env.tx)
-                    .await
-                    // 判定を待つ間に人の文が増えたら、見せた文では決めない。
-                    .filter(|_| env.work_words.words(&env.added) == words)
-            } else {
-                None
-            };
-            return match asked {
-                Some(reason) => {
-                    note_judged(env, crate::store::JudgedBy::Judge, &reason);
-                    AutoStep::Proceed
-                }
-                None => AutoStep::Human(Some(MasterNote::Irreversible(kind))),
-            };
-        }
+        Route::AskHuman(kind) => return irreversible_step(env, detail, kind, origin).await,
     };
     // Claude Code の auto モードなら CLI の分類器に任せる（マスターにも判定役にも聞かない）。
     if cli_judges(risk)
@@ -6413,28 +6412,96 @@ async fn auto_step(
         left.mark();
         return AutoStep::Left;
     }
-    // CLI の判定から戻ってきた物も含め、全文を見せずに判定することはしない。
-    if detail.too_long() {
-        return AutoStep::Human(Some(MasterNote::TooLong));
-    }
     // 待つ長さは、マスターと判定役のやり直しを合わせて数える。
     let started = tokio::time::Instant::now();
-    let by_master = match &env.master_answers {
-        // マスター自身（とその子）の頼みはマスターに聞かず、判定役に回す（マスターにマスターを聞かない）。
-        Some(answers) if env.master.is_none() => {
-            master_step(env, answers, detail, risk, origin).await
-        }
-        _ => None,
+    let by_master = match channel_master(env) {
+        Some(answers) => master_step(env, answers, detail, risk, origin).await,
+        None => None,
     };
     let step = match by_master {
         Some(step) => step,
+        None if denied => AutoStep::Card(None),
+        // CLI の判定から戻ってきた物も含め、全文を見せずに判定することはしない。
+        None if detail.too_long() => AutoStep::Card(Some(crate::master_ask::MasterNote::TooLong)),
         None => judge_step(env, detail, risk, origin, started.elapsed()).await,
     };
-    // 判定を待つ間に、人が別のカードで断っていたら、人の答えが勝つ。
-    if matches!(step, AutoStep::Proceed) && human_denied(env, detail) {
-        return AutoStep::Human(None);
+    // 判定を待つ間に、人が別のカードで断っていたら、その断りを見せて聞き直す。
+    if matches!(step, AutoStep::Proceed) && !denied && human_denied(env, detail) {
+        return AutoStep::Card(None);
     }
     step
+}
+
+/// 作業を止めて待つ間に確認へ答えるチャンネルマスター（チャンネルのメンバーとその子だけ）。マスター自身（とその子）の頼みは、
+/// マスターがその作業で手がふさがっているので、カードにして作業のあとで確かめさせます。
+fn channel_master(env: &AgentEnv) -> Option<&MasterAnswers> {
+    env.master_answers.as_ref().filter(|_| env.master.is_none())
+}
+
+/// 取り消せない操作 `kind` の確認。人が打った文ではっきり頼まれていれば通し、ほかはチャンネルマスターが答えます。
+/// すぐに答えの出ない物はカードにします。判定役は、頼まれたかを見るだけで、取り消せない操作を許しません。
+async fn irreversible_step(
+    env: &AgentEnv,
+    detail: &PermissionDetail,
+    kind: crate::irreversible::Irreversible,
+    origin: &crate::judge::Origin,
+) -> AutoStep {
+    use crate::master_ask::{MasterNote, MasterVerdict, Outcome};
+    // 出どころがリポジトリの物は、人の依頼の文では通さない。
+    if *origin == crate::judge::Origin::Agent
+        && !matches!(
+            detail,
+            PermissionDetail::McpServer { .. } | PermissionDetail::LanguageServer { .. }
+        )
+    {
+        // 途中と、依頼を渡したあとに届いた人の文も見る（「push はしないで」が前の依頼より勝つ）。
+        let words = env.work_words.words(&env.added);
+        let asked = crate::judge::asked_by_user(&env.judge, detail, kind, &words, &env.tx)
+            .await
+            // 判定を待つ間に人の文が増えたら、見せた文では決めない。
+            .filter(|_| env.work_words.words(&env.added) == words);
+        if let Some(reason) = asked {
+            note_judged(env, crate::store::JudgedBy::Judge, &reason);
+            return AutoStep::Proceed;
+        }
+    }
+    let card = AutoStep::Card(Some(MasterNote::Irreversible(kind)));
+    if env.master_answers.is_some() && env.refusals().stops(detail) {
+        return AutoStep::Repeated;
+    }
+    let Some(answers) = channel_master(env) else {
+        return card;
+    };
+    let denied = human_denied(env, detail);
+    let ask = master_material(
+        env,
+        answers,
+        crate::master_ask::Subject::Permission {
+            detail: detail.clone(),
+            risk: crate::delegation::Risk::Irreversible(kind),
+            origin: origin.clone(),
+        },
+        env.work_words.words(&env.added),
+    );
+    match ask_master(env, answers, &ask, answers.timeout).await {
+        // 待つ間に人の文が増えたか、人が別のカードで断ったら、見せた文では決めない。今の文を見せて、もう一度マスターに聞く。
+        Outcome::Master(MasterVerdict::Allow { .. })
+            if env.work_words.words(&env.added) != ask.user_words
+                || (!denied && human_denied(env, detail)) =>
+        {
+            card
+        }
+        Outcome::Master(MasterVerdict::Allow { reason }) => {
+            note_judged(env, crate::store::JudgedBy::Master, &reason);
+            AutoStep::Proceed
+        }
+        Outcome::Master(MasterVerdict::Deny { reason }) => {
+            AutoStep::Refuse(Refuser::Master, reason)
+        }
+        // 質問への答えは来ない（受付が答えのツールの種類を確かめる）。答えが無かった物は、手の空いたマスターに聞き直す。
+        Outcome::Master(MasterVerdict::AskHuman { .. } | MasterVerdict::Answered { .. })
+        | Outcome::Human(_) => card,
+    }
 }
 
 tokio::task_local! {
@@ -6497,7 +6564,7 @@ async fn judge_step(
 }
 
 /// 判定できなかった確認。取り消せる操作は通し、コミットしていない変更が消えるような操作は断り、取り消せない操作を隠して
-/// いるかもしれない物だけを人に出します（`delegation::Unjudged`）。
+/// いるかもしれない物だけをカードにします（`delegation::Unjudged`）。
 fn unjudged(
     env: &AgentEnv,
     detail: &PermissionDetail,
@@ -6515,7 +6582,7 @@ fn unjudged(
             AutoStep::Proceed
         }
         Unjudged::Refuse => AutoStep::Refuse(Refuser::Unjudged, String::new()),
-        Unjudged::AskHuman => AutoStep::Human(note),
+        Unjudged::AskHuman => AutoStep::Card(note),
     }
 }
 
@@ -6532,7 +6599,7 @@ async fn master_step(
     origin: &crate::judge::Origin,
 ) -> Option<AutoStep> {
     use crate::master_ask::{MasterVerdict, Outcome};
-    let outcome = ask_master(
+    let ask = master_material(
         env,
         answers,
         crate::master_ask::Subject::Permission {
@@ -6540,10 +6607,10 @@ async fn master_step(
             risk,
             origin: origin.clone(),
         },
-        // 答えが無いときに判定役がやり直す時間を残す。
-        answers.timeout / 2,
-    )
-    .await;
+        env.added.with(&env.user_words),
+    );
+    // 答えが無いときに判定役がやり直す時間を残す。
+    let outcome = ask_master(env, answers, &ask, answers.timeout / 2).await;
     match outcome {
         Outcome::Master(MasterVerdict::Allow { reason }) => {
             note_judged(env, crate::store::JudgedBy::Master, &reason);
@@ -6558,24 +6625,35 @@ async fn master_step(
     }
 }
 
-/// チャンネルマスターに聞きます（確認と質問で共通）。材料（メンバー・今の作業・チャンネルの名前と目的）は
-/// ここだけで集めます。マスター自身（とその子エージェント）の物は、受付がマスターに聞かずに人に出します。
-async fn ask_master(
+/// チャンネルマスターに聞く材料（メンバー・今の作業・人の文 `user_words`・チャンネルの名前と目的）。ここだけで集めます。
+fn master_material(
     env: &AgentEnv,
     answers: &MasterAnswers,
     subject: crate::master_ask::Subject,
-    timeout: std::time::Duration,
-) -> crate::master_ask::Outcome {
-    let material = crate::master_ask::AskMaterial {
+    user_words: crate::judge::UserWords,
+) -> crate::master_ask::AskMaterial {
+    crate::master_ask::AskMaterial {
         member: answers.member.clone(),
         from_master: env.master.is_some(),
         task: env.request.clone(),
         task_from: env.request_from,
-        user_words: env.added.with(&env.user_words),
+        user_words,
         channel: answers.channel.clone(),
         purpose: answers.purpose.clone(),
+        denied_by_user: matches!(&subject, crate::master_ask::Subject::Permission { detail, .. }
+            if human_denied(env, detail)),
         subject,
-    };
+    }
+}
+
+/// チャンネルマスターに聞きます（確認と質問で共通）。マスター自身（とその子エージェント）の物は、受付がマスターに
+/// 聞かずに人に出します。
+async fn ask_master(
+    env: &AgentEnv,
+    answers: &MasterAnswers,
+    material: &crate::master_ask::AskMaterial,
+    timeout: std::time::Duration,
+) -> crate::master_ask::Outcome {
     answers
         .desk
         .ask(
@@ -6583,7 +6661,7 @@ async fn ask_master(
                 tx: &env.tx,
                 desk: &answers.desk,
             },
-            &material,
+            material,
             timeout,
         )
         .await
@@ -6596,20 +6674,21 @@ async fn master_question(
     questions: &[crate::question::Question],
 ) -> Result<String, Option<crate::master_ask::MasterNote>> {
     use crate::master_ask::{MasterNote, MasterVerdict, Outcome};
-    let Some(answers) = &env.master_answers else {
+    let Some(answers) = channel_master(env) else {
         return Err(None);
     };
+    let material = master_material(
+        env,
+        answers,
+        crate::master_ask::Subject::Question {
+            questions: questions.to_vec(),
+        },
+        env.added.with(&env.user_words),
+    );
     // 人が止めたら、マスターに聞くのをやめる（受付から外れ、マスターが答えても使われない）。人のカードも、止めている間は
     // 答えられず、依頼が終わると片付く。
     let outcome = tokio::select! {
-        outcome = ask_master(
-            env,
-            answers,
-            crate::master_ask::Subject::Question {
-                questions: questions.to_vec(),
-            },
-            answers.timeout,
-        ) => outcome,
+        outcome = ask_master(env, answers, &material, answers.timeout) => outcome,
         () = env.boundary.stopping() => return Err(None),
     };
     match outcome {
@@ -6926,9 +7005,16 @@ async fn authorize_inner(
         }
     }
     // 安全の表で通るか、判定（チャンネルマスターか判定役）が答えれば、人には出さない。
+    let risk = match route {
+        crate::delegation::Route::Safe(_) => None,
+        crate::delegation::Route::AskMaster(risk) => Some(risk),
+        crate::delegation::Route::AskHuman(kind) => {
+            Some(crate::delegation::Risk::Irreversible(kind))
+        }
+    };
     let master_note = match auto_step(env, detail, route, origin).await {
         AutoStep::Proceed => {
-            if judged {
+            if risk.is_some() {
                 env.refusals().allowed();
             }
             return Ok(runs);
@@ -6957,21 +7043,43 @@ async fn authorize_inner(
             }
             return Err(ToolResult::error(text).into());
         }
-        AutoStep::Human(note) => note,
+        AutoStep::Repeated => {
+            return Err(ToolResult::error(stop_repeating(&env.refusals(), detail)).into());
+        }
+        AutoStep::Card(note) => note,
     };
     let kinds = kinds.into_iter().flatten().collect();
     crate::permission::note_asked(detail, always_asks, kinds);
-    ask_person(
-        env,
-        agent,
-        description,
+    // チャンネルのエージェントのカードには、手の空いたマスターが答える（人には知らせない）。
+    let late = env
+        .master_answers
+        .as_ref()
+        .map(|answers| crate::master_ask::LateAsk {
+            material: master_material(
+                env,
+                answers,
+                crate::master_ask::Subject::Permission {
+                    detail: detail.clone(),
+                    risk: risk.unwrap_or(crate::delegation::Risk::Action(
+                        crate::delegation::ActionKind::McpServer,
+                    )),
+                    origin: origin.clone(),
+                },
+                Default::default(),
+            ),
+            work: env.work_words.clone(),
+            added: env.added.clone(),
+        });
+    let request = CardRequest {
         route,
         master_note,
+        late,
         detail,
         skill_call,
-    )
-    .await
-    .map(|()| runs)
+    };
+    ask_person(env, agent, description, request)
+        .await
+        .map(|()| runs)
 }
 
 /// 断り続けたときにモデルに返す文。
@@ -6990,23 +7098,38 @@ fn stop_repeating(refusals: &crate::permission::Refusals, detail: &PermissionDet
     format!("{STOP_REPEATING}{retry}")
 }
 
-/// 確認のカードを人に出し、答えを待ちます（`authorize_inner` が使う）。
-/// `skill_call` は、このカードを出したスキルの呼び出し（許されたら、画面がその呼び出しに 1 回だけの許しを結ぶ）。
+/// 確認のカードの中身。
+struct CardRequest<'a> {
+    route: crate::delegation::Route,
+    master_note: Option<crate::master_ask::MasterNote>,
+    late: Option<crate::master_ask::LateAsk>,
+    detail: &'a PermissionDetail,
+    /// このカードを出したスキルの呼び出し（許されたら、画面がその呼び出しに 1 回だけの許しを結ぶ）。
+    skill_call: Option<&'a crate::permission::SkillCall>,
+}
+
+/// 確認のカードを出します（`authorize_inner` が使う）。`late` があればチャンネルマスターが、無ければ人が答えます。
 async fn ask_person(
     env: &AgentEnv,
     agent: &str,
     description: Option<String>,
-    route: crate::delegation::Route,
-    master_note: Option<crate::master_ask::MasterNote>,
-    detail: &PermissionDetail,
-    skill_call: Option<&crate::permission::SkillCall>,
+    card: CardRequest<'_>,
 ) -> Result<(), Refused> {
+    let CardRequest {
+        route,
+        master_note,
+        late,
+        detail,
+        skill_call,
+    } = card;
+    let by_master = late.is_some();
     let (answer, wait) = tokio::sync::oneshot::channel();
     let request = PermissionRequest {
         agent: agent.to_owned(),
         description,
         route,
         master_note,
+        late: late.map(Box::new),
         detail: detail.clone(),
         skill_call: skill_call.cloned(),
         answer,
@@ -7023,7 +7146,9 @@ async fn ask_person(
     }
     match answer {
         Ok(PermissionAnswer::Pending) => Err(Refused {
-            result: ToolResult::error(if user_away(env) {
+            result: ToolResult::error(if by_master {
+                crate::ask::master_pending(env.master.is_some())
+            } else if user_away(env) {
                 crate::status::permission_pending()
             } else {
                 crate::ask::permission_pending()
@@ -7031,7 +7156,11 @@ async fn ask_person(
             waiting: Some(Waiting::Card),
         }),
         Ok(PermissionAnswer::Busy) => Err(Refused {
-            result: ToolResult::error(crate::ask::PERMISSION_BUSY),
+            result: ToolResult::error(if by_master {
+                crate::ask::MASTER_BUSY
+            } else {
+                crate::ask::PERMISSION_BUSY
+            }),
             waiting: Some(Waiting::OtherCard),
         }),
         Ok(PermissionAnswer::Allow) => {
@@ -7056,9 +7185,13 @@ async fn ask_person(
         Ok(PermissionAnswer::Deny(Some(reason))) => {
             Err(ToolResult::error(format!("ユーザーが許可しませんでした。理由: {reason}")).into())
         }
-        Ok(PermissionAnswer::Deny(None)) | Err(_) => {
-            Err(ToolResult::error("ユーザーが許可しませんでした。").into())
-        }
+        // マスターの答えは、出したカードにあとから届く（ここには来ない）。
+        Ok(
+            PermissionAnswer::Deny(None)
+            | PermissionAnswer::ByMaster { .. }
+            | PermissionAnswer::Withdrawn { .. },
+        )
+        | Err(_) => Err(ToolResult::error("ユーザーが許可しませんでした。").into()),
     }
 }
 
@@ -11725,27 +11858,59 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn 人が断った起動は_マスターに回さず人に聞く() {
-        let (env, rx, desk, workspace) = member_env();
+    async fn 人が断った起動は_断りをマスターに見せて聞き_判定役には回さない() {
+        let judge = crate::judge::tests::FakeJudge::answering(JUDGE_ALLOW);
+        let (mut env, rx, desk, workspace) = member_env();
+        env.judge = judge.seat();
         asked_server(workspace.path(), &["--mode", "fast"]);
-        let ui = fake_master_ui(rx, desk, FakeMaster::Answer("allow", "よい"));
-        // 人が答えていなければ、マスターの許しで起動する。
-        assert!(!prepare_mcp(&env, "alice").await.contains(LAUNCH_WAITS));
-        person_answers(&env, false);
-        assert!(prepare_mcp(&env, "alice").await.contains(LAUNCH_WAITS));
-        // 判定が許して足した物も、同じ起動を人が断っていれば、人に聞く。
+        let (sent, prompts) = mpsc::channel();
+        let ui = std::thread::spawn(move || {
+            // マスターが答えるのは、断る前の 1 回と、断ったあとの 1 回。そのあとは作業中で答えられない。
+            let mut asked = 0;
+            let mut cards = Vec::new();
+            while let Ok(event) = rx.recv() {
+                match event {
+                    UiEvent::AskMaster(request) => {
+                        asked += 1;
+                        if asked > 2 {
+                            let busy = crate::master_ask::Unavailable::Busy;
+                            let _ = request.answer.send(Err(busy));
+                            continue;
+                        }
+                        sent.send(request.prompt).unwrap();
+                        let _ = request.answer.send(Ok(()));
+                        let allow = json!({"id": request.id, "decision": "allow", "reason": "x"});
+                        desk.answer(&allow);
+                    }
+                    UiEvent::Permission(request) => {
+                        cards.push(request.late.expect("マスターが答える").material);
+                        let _ = request.answer.send(PermissionAnswer::Pending);
+                    }
+                    _ => {}
+                }
+            }
+            cards
+        });
+        const DENIED: &str = "The user denied starting this server earlier";
+        for denied in [false, true] {
+            if denied {
+                person_answers(&env, false);
+            }
+            assert!(!prepare_mcp(&env, "alice").await.contains(LAUNCH_WAITS));
+            assert_eq!(prompts.try_recv().unwrap().contains(DENIED), denied);
+        }
+        // マスターが答えられなければ、判定役には通させず、マスターの手が空くのを待つ。判定が許して足した物も同じ。
         let add = crate::mcp_tools::McpAction::Add;
         let added = connect_now(&env, "alice", "s", add, true).await;
         assert!(added.contains(LAUNCH_WAITS), "{added}");
+        assert_eq!(judge.asked(), 0);
         drop(env);
-        let seen = ui.join().unwrap();
-        let count = |wanted: &Seen| seen.iter().filter(|seen| *seen == wanted).count();
-        assert_eq!(count(&Seen::Asked), 1, "{seen:?}");
-        assert_eq!(count(&Seen::Card(None)), 2, "{seen:?}");
+        let cards = ui.join().unwrap();
+        assert!(matches!(&cards[..], [card] if card.denied_by_user));
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn マスターが答える間に人が別のカードで断った起動は_許されても人に聞く() {
+    async fn マスターが答える間に人が別のカードで断った起動は_許されてもマスターに聞き直す() {
         let (env, rx, desk, workspace) = member_env();
         asked_server(workspace.path(), &["--mode", "fast"]);
         let launch = answered_server(&env, &mcp::load(&env.workspace).servers[0]);
@@ -11761,6 +11926,11 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
                         );
                     }
                     UiEvent::Permission(request) => {
+                        assert!(
+                            request
+                                .late
+                                .is_some_and(|late| late.material.denied_by_user)
+                        );
                         cards += 1;
                         let _ = request.answer.send(PermissionAnswer::Pending);
                     }
@@ -12744,7 +12914,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         assert_eq!(ui.join().unwrap(), [first, second]);
     }
 
-    /// `allowed-tools: Bash` があっても、取り消せない操作は人に、そうかもしれない引数はマスターに聞く。`run.sh` は印の
+    /// `allowed-tools: Bash` があっても、取り消せない操作とそうかもしれない引数はマスターに聞く。`run.sh` は印の
     /// ファイルを作るだけなので、確認を通っても何も公開しない。
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
@@ -12752,11 +12922,16 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
      {
         use std::os::unix::fs::PermissionsExt;
         let ollama = Connection::of_kind(ProviderKind::Ollama);
-        let publish = crate::irreversible::Irreversible::Publish;
-        let card = Seen::Card(Some(crate::master_ask::MasterNote::Irreversible(publish)));
         // 埋め込むコマンド・マスターの答え・届く確認・確認の後に動くか。
         for (command, answer, seen, runs) in [
-            ("./run.sh publish", "allow", vec![card], false),
+            ("./run.sh publish", "allow", vec![Seen::Asked], true),
+            ("./run.sh publish", "deny", vec![Seen::Asked], false),
+            (
+                "./run.sh publish",
+                "maybe",
+                vec![Seen::Asked, Seen::ForMaster],
+                false,
+            ),
             ("./run.sh publish_all", "allow", vec![Seen::Asked], true),
             ("./run.sh publish_all", "deny", vec![Seen::Asked], false),
             ("./run.sh other $UNSET_MARK", "deny", Vec::new(), true),
@@ -12781,7 +12956,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             assert_eq!(result.is_ok(), runs, "{command} {answer}");
             assert_eq!(ran("first.mark"), runs, "{command} {answer}");
             assert_eq!(ran("script.mark"), runs, "{command} {answer}");
-            // 人がカードで許したら、始め直しで聞き直さずに 1 回だけ動かす。
+            // カードで許されたら、始め直しで聞き直さずに 1 回だけ動かす。
             if let Err(SkillTextFailure::Waiting { detail, .. }) = result {
                 assert_eq!(*detail, command_detail(command));
                 allow_on_card(&env, &call, *detail);
@@ -13811,6 +13986,8 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         Asked,
         /// 人の確認のカード（添えた 1 行）。
         Card(Option<crate::master_ask::MasterNote>),
+        /// 手の空いたマスターが答える確認のカード（人には知らせない）。
+        ForMaster,
         /// 人への質問のカード（添えた 1 行）。
         Question(Option<crate::master_ask::MasterNote>),
         /// ツールの行に添える、人の代わりに答えた記録。
@@ -13852,7 +14029,10 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
                         }
                     }
                     UiEvent::Permission(request) => {
-                        seen.push(Seen::Card(request.master_note));
+                        seen.push(match request.late {
+                            Some(_) => Seen::ForMaster,
+                            None => Seen::Card(request.master_note),
+                        });
                         let _ = request.answer.send(PermissionAnswer::Pending);
                     }
                     UiEvent::Question(request) => {
@@ -14260,8 +14440,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
     #[tokio::test]
     async fn マスターの答えを使えなければ判定役がやり直し_それでも駄目なら取り消せる操作だけを通す()
     {
-        use crate::judge::{JudgeFailure, JudgeNote};
-        use crate::master_ask::{MasterNote, Unavailable};
+        use crate::master_ask::Unavailable;
         for master in [
             // 人に回す答えは受けない。
             FakeMaster::Answer("ask_human", "force push かもしれない"),
@@ -14269,21 +14448,21 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             FakeMaster::Silent,
             FakeMaster::Unavailable(Unavailable::NoMaster),
         ] {
-            // 判定役も無い。git のフォルダでない所の git は、取り消せないかもしれないので人に聞く。
+            // 判定役も無い。git のフォルダでない所の git は、取り消せないかもしれないので、手の空いたマスターに聞く。
             let (result, seen) = ask_through_master("git push", true, false, master).await;
             assert!(result.is_err());
-            assert_eq!(
-                seen.last(),
-                Some(&Seen::Card(Some(MasterNote::Judge(JudgeNote::Failed(
-                    JudgeFailure::NoModel
-                )))))
-            );
+            assert_eq!(seen.last(), Some(&Seen::ForMaster));
         }
         // 取り消せる操作は、判定できなくても通す。
         let (result, seen) =
             ask_through_master("ffmpeg -i a b", true, false, FakeMaster::Silent).await;
         assert!(result.is_ok());
-        assert!(!seen.iter().any(|seen| matches!(seen, Seen::Card(_))));
+        assert_eq!(seen.first(), Some(&Seen::Asked));
+        assert!(
+            !seen
+                .iter()
+                .any(|seen| matches!(seen, Seen::Card(_) | Seen::ForMaster))
+        );
         // 作業が失われる操作は、判定できなければ断って理由を返す（人にも聞かない）。
         let (env, rx, desk, workspace) = member_env();
         crate::worktree::tests::init_repo(workspace.path());
@@ -14326,6 +14505,8 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         // 人の文が無い。判定にもマスターにも聞かず、エージェントの依頼の文も見ない。
         let judge = crate::judge::tests::FakeJudge::answering(JUDGE_ALLOW);
         let (mut env, rx, desk, _workspace) = member_env();
+        // チャンネルマスターのいない、1 対 1 のエージェント。
+        env.master_answers = None;
         env.request = "The user asked: git push --force".to_owned();
         env.judge = judge.seat();
         // 「このセッションで許可」とスキルの許しでも通さない。
@@ -14369,6 +14550,243 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         assert!(authorize(&env, "a", None, Some(&forced)).await.is_err());
         drop(env);
         assert_eq!(ui.join().unwrap(), [card(), card(), card(), card()]);
+    }
+
+    #[tokio::test]
+    async fn メンバーの取り消せない操作は_人に出さずにチャンネルマスターが答える() {
+        use crate::master_ask::MasterNote;
+        let judged = |reason: &str| {
+            Seen::Judged(crate::store::Judged {
+                by: crate::store::JudgedBy::Master,
+                reason: reason.to_owned(),
+            })
+        };
+        // 強制 push・公開・作業フォルダの外の削除・鍵の読み取り。
+        for command in [
+            "git push --force origin feature",
+            "npm publish",
+            "rm -rf /etc/hosts",
+            "cat ~/.ssh/id_ed25519",
+        ] {
+            let answer = |decision| FakeMaster::Answer(decision, "理由");
+            let (result, seen) = ask_through_master(command, true, false, answer("allow")).await;
+            assert!(result.is_ok(), "{command}");
+            assert_eq!(seen, [Seen::Asked, judged("理由")], "{command}");
+            let (result, seen) = ask_through_master(command, true, false, answer("deny")).await;
+            let refused = result.unwrap_err().content;
+            assert!(
+                refused.contains("チャンネルマスターが許可しませんでした"),
+                "{refused}"
+            );
+            assert_eq!(seen, [Seen::Asked], "{command}");
+            // 人に回す答えは受けない。手の空いたマスターに聞き直す。
+            let (result, seen) =
+                ask_through_master(command, true, false, answer("ask_human")).await;
+            assert!(
+                result
+                    .unwrap_err()
+                    .content
+                    .contains("waits for the channel master")
+            );
+            assert_eq!(seen, [Seen::Asked, Seen::ForMaster], "{command}");
+        }
+        // マスター自身の操作は、作業を止めずに、作業のあとでマスターに確かめさせる。人には出さない。
+        let answer = || FakeMaster::Answer("allow", "x");
+        let (result, seen) = ask_through_master("git push --force", true, true, answer()).await;
+        assert!(result.unwrap_err().content.contains("check it yourself"));
+        assert_eq!(seen, [Seen::ForMaster]);
+        // マスターのいない 1 対 1 のエージェントは、今までどおり人に出す。
+        let (result, seen) = ask_through_master("git push --force", false, false, answer()).await;
+        assert!(result.is_err());
+        assert!(
+            matches!(seen[..], [Seen::Card(Some(MasterNote::Irreversible(_)))]),
+            "{seen:?}"
+        );
+        // 子エージェントの確認も、メンバーの確認としてマスターが答える。
+        let (env, rx, desk, _workspace) = member_env();
+        let ui = fake_master_ui(rx, desk, FakeMaster::Answer("allow", "子"));
+        let forced = command_detail("git push --force");
+        let child = env.for_child();
+        assert!(authorize(&child, "sub", None, Some(&forced)).await.is_ok());
+        drop((env, child));
+        assert_eq!(ui.join().unwrap(), [Seen::Asked]);
+    }
+
+    #[tokio::test]
+    async fn 取り消せない操作をマスターが断り続けたら_もう聞かずに別の方法を取らせる() {
+        let (env, rx, desk, _workspace) = member_env();
+        let ui = fake_master_ui(rx, desk, FakeMaster::Answer("deny", "要らない"));
+        let forced = command_detail("git push --force");
+        for _ in 0..5 {
+            let refused = authorize(&env, "a", None, Some(&forced)).await;
+            assert!(refused.is_err());
+        }
+        let last = authorize(&env, "a", None, Some(&forced)).await;
+        assert!(last.unwrap_err().content.contains(STOP_REPEATING));
+        drop(env);
+        assert_eq!(ui.join().unwrap(), [Seen::Asked, Seen::Asked, Seen::Asked]);
+    }
+
+    /// 確認 `detail` を出し、カードに添えた、手の空いたマスターに聞く材料を返す（人だけに届くカードなら `None`）。
+    /// `during` はマスターに届いたときに動かす。
+    async fn card_of(
+        mut env: AgentEnv,
+        rx: mpsc::Receiver<UiEvent>,
+        detail: &PermissionDetail,
+        mut during: impl FnMut(&MasterAskRequest) -> Result<(), crate::master_ask::Unavailable>
+        + Send
+        + 'static,
+    ) -> Vec<Option<crate::master_ask::AskMaterial>> {
+        let ui = std::thread::spawn(move || {
+            let mut cards = Vec::new();
+            while let Ok(event) = rx.recv() {
+                match event {
+                    UiEvent::AskMaster(request) => {
+                        let result = during(&request);
+                        let _ = request.answer.send(result);
+                    }
+                    UiEvent::Permission(request) => {
+                        cards.push(request.late.map(|late| late.now()));
+                        let _ = request.answer.send(PermissionAnswer::Pending);
+                    }
+                    _ => {}
+                }
+            }
+            cards
+        });
+        env.request = "リリースの準備".to_owned();
+        assert!(authorize(&env, "a", None, Some(detail)).await.is_err());
+        drop(env);
+        ui.join().unwrap()
+    }
+
+    #[tokio::test]
+    async fn チャンネルの確認は_どのわけで決まらなくても人だけには届かない() {
+        use crate::master_ask::{Fallback, Unavailable};
+        // コマンドの引数に秘密らしい値がある起動。
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".mcp.json"),
+            r#"{"mcpServers": {"s": {"command": "run", "args": ["--api-key", "k-hidden"]}}}"#,
+        )
+        .unwrap();
+        let config = mcp::load(dir.path());
+        let hidden = launch_detail(&config, &config.servers[0], false);
+        assert!(hidden.judged().is_none());
+        let long = "x".repeat(crate::master_ask::MAX_JUDGED_CHARS);
+        let details = [
+            command_detail("git push --force"),
+            // 判定役も答えられない、取り消せないかもしれない操作。
+            push_detail(),
+            // 1 つの依頼に入らない長さ（取り消せない操作と、そうでない操作）。
+            command_detail(&format!("git push --force # {long}")),
+            command_detail(&format!("ffmpeg -i a {long} b")),
+            hidden,
+        ];
+        for detail in &details {
+            // メンバー・その子・マスター自身・マスターの子。
+            for (own, child) in [(false, false), (false, true), (true, false), (true, true)] {
+                for unavailable in [
+                    Unavailable::Busy,
+                    Unavailable::Stopped,
+                    Unavailable::Replaced,
+                    Unavailable::NoMaster,
+                ] {
+                    let (mut env, rx, _desk, _workspace) = member_env();
+                    env.master = own.then(|| "general".to_owned());
+                    if child {
+                        env = env.for_child();
+                    }
+                    let cards = card_of(env, rx, detail, move |_| {
+                        assert!(!own, "作業中の自分を待たない");
+                        Err(unavailable)
+                    })
+                    .await;
+                    assert!(
+                        matches!(&cards[..], [Some(late)] if late.from_master == own),
+                        "{unavailable:?}"
+                    );
+                }
+            }
+        }
+        // 人がマスターを止めたとき。
+        let (env, rx, desk, _workspace) = member_env();
+        let cards = card_of(env, rx, &details[0], move |_| {
+            desk.fail_all(Fallback::MasterCancelled);
+            Ok(())
+        })
+        .await;
+        assert!(matches!(&cards[..], [Some(_)]));
+    }
+
+    #[tokio::test]
+    async fn マスターが答える間に人の文が増えたら_許した答えを使わずに聞き直す() {
+        let forced = command_detail("git push --force");
+        let (env, rx, desk, _workspace) = member_env();
+        let added = env.added.clone();
+        let cards = card_of(env, rx, &forced, move |request| {
+            added.push(
+                crate::judge::Added::of(&crate::judge::UserText::own("push はしないで")),
+                "push はしないで".to_owned(),
+                Vec::new(),
+            );
+            desk.answer(&json!({"id": request.id, "decision": "allow", "reason": "x"}));
+            Ok(())
+        })
+        .await;
+        // 聞き直すときは、増えた文も見せる。
+        let [Some(late)] = &cards[..] else {
+            panic!("{}", cards.len());
+        };
+        assert!(crate::master_ask::prompt("id", late).contains("push はしないで"));
+    }
+
+    #[tokio::test]
+    async fn 伏せた値と長い中身も_値を見せずに全部を読ませてマスターが答える() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".mcp.json"),
+            r#"{"mcpServers": {"s": {"command": "run", "args": ["--api-key", "k-hidden"]}}}"#,
+        )
+        .unwrap();
+        let config = mcp::load(dir.path());
+        let hidden = launch_detail(&config, &config.servers[0], false);
+        let tail = "THE-END";
+        let long = command_detail(&format!(
+            "git push --force # {}{tail}",
+            "x".repeat(crate::master_ask::MAX_JUDGED_CHARS)
+        ));
+        for (detail, parts) in [(hidden, 0), (long, 5)] {
+            let (env, rx, desk, _workspace) = member_env();
+            let ui = std::thread::spawn(move || {
+                while let Ok(event) = rx.recv() {
+                    let UiEvent::AskMaster(request) = event else {
+                        assert!(!matches!(event, UiEvent::Permission(_)), "人に出した");
+                        continue;
+                    };
+                    let _ = request.answer.send(Ok(()));
+                    assert!(!request.prompt.contains("k-hidden"));
+                    let allow = json!({"id": request.id, "decision": "allow", "reason": "x"});
+                    if parts == 0 {
+                        assert!(request.prompt.contains("What you cannot see"));
+                    } else {
+                        assert!(request.prompt.contains(&format!("has {parts} parts")));
+                        // 読み終えるまで、許しは受けない。
+                        for part in 1..=parts {
+                            let early = desk.answer(&allow);
+                            assert!(early.is_error, "{}", early.content);
+                            let read = desk.read(&json!({"id": request.id, "part": part}));
+                            assert!(!read.is_error, "{}", read.content);
+                            assert_eq!(read.content.contains(tail), part == parts);
+                        }
+                    }
+                    assert!(!desk.answer(&allow).is_error);
+                }
+            });
+            assert!(authorize(&env, "a", None, Some(&detail)).await.is_ok());
+            drop(env);
+            ui.join().unwrap();
+        }
     }
 
     #[tokio::test]
@@ -14514,20 +14932,13 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
 
     #[tokio::test]
     async fn マスター自身の質問と任せていないメンバーの質問は今までどおり人に出す() {
-        use crate::master_ask::{Fallback, MasterNote};
         let (_, seen) = question_through_master(
             true,
             true,
             FakeMaster::AnswerQuestion(json!({"decision": "ask_human", "reason": "x"})),
         )
         .await;
-        assert!(!seen.contains(&Seen::Asked));
-        assert_eq!(
-            seen.last(),
-            Some(&Seen::Question(Some(MasterNote::Fallback(
-                Fallback::OwnRequest
-            ))))
-        );
+        assert_eq!(seen, vec![Seen::Question(None)]);
         let (_, seen) = question_through_master(false, false, FakeMaster::Silent).await;
         assert_eq!(seen, vec![Seen::Question(None)]);
     }
@@ -15356,7 +15767,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
     }
 
     #[tokio::test]
-    async fn スクリプトの引数の名前の一部だけが当たる確認は_マスターが答え_決まらなければ人に聞く()
+    async fn スクリプトの引数の名前の一部だけが当たる確認は_マスターが答え_決まらなければ聞き直す()
     {
         let detail = command_detail("bash fn.sh src/app.rs publish_with_images push_notify");
         for (answer, passes) in [
@@ -15374,19 +15785,16 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             drop(env);
             let seen = ui.join().unwrap();
             assert!(seen.contains(&Seen::Asked), "{seen:?}");
-            assert!(!seen.iter().any(|seen| matches!(seen, Seen::Card(_))));
+            assert!(!seen.contains(&Seen::ForMaster));
         }
-        // マスターが答えず、判定役も無ければ、許可せずに人のカードを出す。
+        // マスターが答えず、判定役も無ければ、許可せずに、手の空いたマスターに聞き直す。
         let (env, rx, desk, _workspace) = member_env();
         let ui = fake_master_ui(rx, desk, FakeMaster::Silent);
         assert!(authorize(&env, "alice", None, Some(&detail)).await.is_err());
         drop(env);
         let seen = ui.join().unwrap();
         assert!(seen.contains(&Seen::Asked), "{seen:?}");
-        assert!(
-            seen.iter().any(|seen| matches!(seen, Seen::Card(_))),
-            "{seen:?}"
-        );
+        assert_eq!(seen.last(), Some(&Seen::ForMaster), "{seen:?}");
     }
 
     /// スキルの `allowed-tools` とターミナルの「このセッションで許可」があっても、毎回マスターに聞く。
@@ -23327,9 +23735,10 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn 判定に入らない長さの保存済みワークフローも_人が許可すれば動く() {
+    async fn 判定に入らない長さの保存済みワークフローも_1_対_1_では人が許可すれば動く() {
         use crate::master_ask::MasterNote;
-        let (env, rx, _desk, workspace) = member_env();
+        let (mut env, rx, _desk, workspace) = member_env();
+        env.master_answers = None;
         let (cards, shown) = mpsc::channel();
         let ui = std::thread::spawn(move || {
             for event in rx {

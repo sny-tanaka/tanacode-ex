@@ -31,6 +31,24 @@ pub(crate) fn permission_pending() -> String {
     )
 }
 
+/// チャンネルマスターの回答を待つ確認のとき（`own` はマスター自身の操作）。人には聞かないので、人への案内は書かない。
+pub(crate) fn master_pending(own: bool) -> String {
+    let who = if own {
+        "This needs a permission check, so it did not run. You are the channel master, so tanacode-ex asks you to check it yourself in a new message after your turn ends"
+    } else {
+        "This needs the channel master's permission, so it did not run. The request now waits for the channel master, who answers when free"
+    };
+    format!(
+        "{who}; this call does not wait, and the answer will arrive later as a new message. If it is allowed, call this tool again with exactly the same arguments and it will run once. The user is not asked, so do not ask them to allow it, and do not look for another way to do the same thing. {MASTER_WAIT_RULE}"
+    )
+}
+
+/// マスターの回答を待つ間にどうするか。
+const MASTER_WAIT_RULE: &str = "If some of your work does not depend on the answer, you may finish that first, then end your turn. Do not guess the answer.";
+
+/// チャンネルマスターの回答を待つ、ほかの確認があるとき。
+pub(crate) const MASTER_BUSY: &str = "This needs the channel master's permission, so it did not run. Another request of yours is still waiting for the channel master's answer, so this one was not sent. That answer will arrive later as a new message; call this tool again after that. Do not look for another way to do the same thing.";
+
 /// ほかの確認がまだ答えを待っているとき。
 pub(crate) const PERMISSION_BUSY: &str = "This needs the user's permission, so it did not run. Another permission request is still waiting for the user's answer, so this one was not shown. Its answer will arrive later as a new message; call this tool again after that. Do not look for another way to do the same thing.";
 
@@ -55,26 +73,36 @@ pub(crate) enum PermissionOutcome<'a> {
     AllowLaunch,
     AllowForSession,
     Deny(Option<&'a str>),
+    /// チャンネルマスターの答えを得られなかったので、確認を取り下げた（理由）。
+    Withdrawn(&'a str),
 }
 
-/// 実行許可の答えを届けるときの依頼。`agent` は確認を出したエージェント（子エージェントのこともある）。
+/// 実行許可の答えを届けるときの依頼。`agent` は確認を出したエージェント（子エージェントのこともある）。`by_master` は、
+/// 人の代わりにチャンネルマスターが答えたか。
 pub(crate) fn answered_permission(
     header: &str,
     agent: &str,
     summary: &str,
     outcome: PermissionOutcome<'_>,
+    by_master: bool,
 ) -> String {
+    let who = if by_master {
+        "The channel master, answering for the user,"
+    } else {
+        "The user"
+    };
     let minutes = GRANT_TTL.as_secs() / 60;
     let body = match outcome {
         PermissionOutcome::Allow => format!(
-            "The user allowed the operation that was waiting for permission. It has not run yet. Call the same tool again with exactly the same arguments to run it; the permission is for that exact call only, once, and lasts {minutes} minutes. Then continue the work that was waiting for it."
+            "{who} allowed the operation that was waiting for permission. It has not run yet. Call the same tool again with exactly the same arguments to run it; the permission is for that exact call only, once, and lasts {minutes} minutes. Then continue the work that was waiting for it."
         ),
-        PermissionOutcome::AllowLaunch => "The user allowed starting this MCP server. tanacode-ex starts it with this request, so you do not need to call anything to start it: if it is listed as connected, continue the work that was waiting for it.".to_owned(),
+        PermissionOutcome::AllowLaunch => format!("{who} allowed starting this MCP server. tanacode-ex starts it with this request, so you do not need to call anything to start it: if it is listed as connected, continue the work that was waiting for it."),
         PermissionOutcome::AllowForSession => "The user allowed the operation that was waiting for permission, and will not be asked again in this session for the same kind of operation. It has not run yet. Call the same tool again with exactly the same arguments to run it, then continue the work that was waiting for it.".to_owned(),
         PermissionOutcome::Deny(Some(reason)) => format!(
-            "The user did not allow the operation, so it did not run. Their reason: {reason}\nDo not look for another way to do the same thing. Continue without it, or tell the user what you cannot do without it."
+            "{who} did not allow the operation, so it did not run. Their reason: {reason}\nDo not look for another way to do the same thing. Continue without it, or tell the user what you cannot do without it."
         ),
-        PermissionOutcome::Deny(None) => "The user did not allow the operation, so it did not run. Do not look for another way to do the same thing. Continue without it, or tell the user what you cannot do without it.".to_owned(),
+        PermissionOutcome::Deny(None) => format!("{who} did not allow the operation, so it did not run. Do not look for another way to do the same thing. Continue without it, or tell the user what you cannot do without it."),
+        PermissionOutcome::Withdrawn(reason) => format!("The request was closed without an answer from the channel master. The operation did not run. Reason: {reason}\nIf the work still needs it, call the same tool again; the channel master is asked again. Do not look for another way to do the same thing."),
     };
     format!(
         "[{header}]\nThe permission request from {agent}:\n{summary}\n\n{body} If it was your sub-agent that asked, give it the task again so that it can make the same call."
@@ -104,6 +132,7 @@ mod tests {
             "Claude · sonnet",
             "cargo test",
             PermissionOutcome::Allow,
+            false,
         );
         assert!(allowed.starts_with("[許可の返事]"));
         assert!(allowed.contains("cargo test") && allowed.contains("exactly the same arguments"));
@@ -113,8 +142,19 @@ mod tests {
             "Claude · sonnet",
             "rm -rf build",
             PermissionOutcome::Deny(Some("消さないで")),
+            false,
         );
         assert!(denied.contains("did not run") && denied.contains("消さないで"));
         assert!(denied.contains("Do not look for another way"));
+        // マスターが答えたときは、人が答えたとは書かない。
+        for outcome in [
+            PermissionOutcome::Allow,
+            PermissionOutcome::AllowLaunch,
+            PermissionOutcome::Deny(Some("main は触らない")),
+        ] {
+            let text = answered_permission("許可の返事", "Codex", "git push -f", outcome, true);
+            assert!(text.contains("The channel master, answering for the user,"));
+            assert!(!text.contains("The user "), "{text}");
+        }
     }
 }

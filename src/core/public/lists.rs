@@ -144,7 +144,7 @@ impl AwaitText {
         if !agent.waits_for_human() {
             return None;
         }
-        if let Some(pending) = &agent.pending_permission {
+        if let Some(pending) = (agent.pending_permission.as_ref()).filter(|held| !held.to_master) {
             return Some(match &pending.description {
                 Some(description) => Self::Text(description.clone()),
                 None => Self::Permission(pending.detail.clone()),

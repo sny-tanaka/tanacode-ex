@@ -27,6 +27,7 @@ struct Sample {
 
 fn permission_card(agent: &str, answered: Option<crate::card::CardAnswer>) -> crate::card::Card {
     crate::card::Card {
+        to_master: false,
         agent: agent.to_owned(),
         label: "Claude Code · example-model".to_owned(),
         origin: None,
@@ -254,6 +255,7 @@ fn waits(app: &mut TanacodeApp) {
         },
         answer,
         master_note: None,
+        late: None,
         skill_call: None,
     };
     app.core.agents[2].busy = true;
@@ -885,6 +887,7 @@ fn posts_more(app: &mut TanacodeApp, dir: &std::path::Path, files: &[String]) {
         closed: false,
         delivered: Some(delivered),
         reason: None,
+        by_master: false,
     };
     let card = |kind: CardKind, answered: Option<CardAnswer>| Card {
         kind,

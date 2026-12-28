@@ -47,6 +47,7 @@ fn work(app: &mut TanacodeApp, agent: usize, post: &str) {
 fn ask(app: &mut TanacodeApp, agent: usize, parent: Option<String>) -> String {
     let key = app.core.agents[agent].key.clone();
     let card = crate::card::Card {
+        to_master: false,
         agent: key.clone(),
         label: "a".to_owned(),
         origin: None,
@@ -453,6 +454,7 @@ fn awaits(app: &mut TanacodeApp, [first, second]: &[String; 2]) -> [String; 3] {
         post.unwrap().created_at = now - ago;
     }
     app.core.agents[0].pending_permission = Some(Arc::new(crate::core::PendingPermission {
+        to_master: false,
         number: 1,
         agent: "master".to_owned(),
         description: None,
@@ -507,6 +509,7 @@ fn 確認待ちに答えたあとも_並びの続きへ進む() {
             closed: false,
             delivered: None,
             reason: None,
+            by_master: false,
         });
     };
     next_await(&mut harness);

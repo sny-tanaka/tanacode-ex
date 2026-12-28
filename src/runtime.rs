@@ -23158,8 +23158,9 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
             for event in rx {
                 match event {
                     UiEvent::Permission(request) => {
-                        let _ = request.answer.send(PermissionAnswer::Pending);
+                        // 答えると呼び出しが進むので、カードを先に渡す。
                         cards.send((request.master_note, request.detail)).unwrap();
+                        let _ = request.answer.send(PermissionAnswer::Pending);
                     }
                     UiEvent::AskMaster(_) => panic!("マスターに聞いた"),
                     _ => {}
@@ -23195,9 +23196,9 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
             let value: Value = serde_json::from_str(&done.content).unwrap();
             assert_eq!(value["result"], 5);
         }
-        assert!(shown.try_recv().is_err(), "許可した後は聞き直さない");
         drop(env);
         ui.join().unwrap();
+        assert!(shown.try_recv().is_err(), "許可した後は聞き直さない");
     }
 
     #[tokio::test]

@@ -2917,6 +2917,11 @@ impl<'a> StreamState<'a> {
                 continue;
             }
             let mut content = block_text(&block["content"]);
+            if let Some(approvals) = &self.approvals
+                && !self.cli_calls.contains_key(id)
+            {
+                approvals.saved(id, &content, self.builtin_calls.contains(id));
+            }
             if let Some(name) = self.cli_calls.remove(id) {
                 super::show_builtin_finished(tx, id, &content, is_error);
                 self.warn_unapproved(id, is_error, ("cli_mcp_unapproved", &name), tx);

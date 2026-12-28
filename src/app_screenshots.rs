@@ -3021,6 +3021,39 @@ fn screenshots() {
     });
 }
 
+/// 設定画面の権限: エージェントが確認なしに書けるフォルダ（足した 1 つと、登録できない入力のエラー）。
+#[test]
+#[ignore]
+fn screenshots_settings_output_folders() {
+    shoot_acting(
+        "08g-settings-output-folders",
+        |app, _| {
+            app.settings_page = Some(SettingsPage::Permissions);
+            app.core.settings.output_folders = vec![".claude/design-briefs".to_owned()];
+            app.output_folder_input = ".claude/agents".to_owned();
+            app.output_folder_error = Some(
+                app.core
+                    .l
+                    .t("output_folders_invalid")
+                    .replace("{input}", ".claude/agents"),
+            );
+            app.update_public();
+        },
+        |h| {
+            h.get_all_by(|node| {
+                node.value()
+                    .is_some_and(|value| &*value == ".claude/agents")
+            })
+            .next()
+            .expect("足す欄")
+            .scroll_to_me();
+            for _ in 0..3 {
+                h.step();
+            }
+        },
+    );
+}
+
 /// 設定の窓の権限: 内蔵ブラウザでエージェントに許す先（既定の先・足した 2 つ・書き方の違う入力のエラー）。
 #[test]
 #[ignore]

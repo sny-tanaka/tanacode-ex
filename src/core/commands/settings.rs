@@ -277,6 +277,9 @@ pub(crate) enum SettingChange {
     ClaudePath(String),
     AllowBrowserHost(String),
     ForbidBrowserHost(String),
+    /// 確認なしに書いてよい、`.claude/` の下のフォルダを足す・外す。
+    AddOutputFolder(String),
+    RemoveOutputFolder(String),
     AddCredentialLink(CredentialLink),
     /// サイトの 1Password のアイテムを外す。
     RemoveCredentialLink {
@@ -926,6 +929,18 @@ impl Core {
                 let mut hosts = self.settings.browser_hosts.clone();
                 hosts.retain(|kept| *kept != host);
                 let _ = self.set_browser_hosts(&hosts);
+                return Ok(());
+            }
+            SettingChange::AddOutputFolder(folder) => {
+                let mut folders = self.settings.output_folders.clone();
+                folders.push(folder);
+                self.set_output_folders(&folders);
+                return Ok(());
+            }
+            SettingChange::RemoveOutputFolder(folder) => {
+                let mut folders = self.settings.output_folders.clone();
+                folders.retain(|kept| *kept != folder);
+                self.set_output_folders(&folders);
                 return Ok(());
             }
             SettingChange::AddCredentialLink(link) => {

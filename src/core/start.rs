@@ -317,11 +317,14 @@ impl Core {
         // 受け持たれていないファイルを知らせてもらうか（おすすめを止めた・出し終えたら知らせない）。
         self.refresh_lsp_unserved(index);
         let agent = &mut self.agents[index];
-        agent
-            .permissions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .set_standing(&self.settings.always_allow);
+        {
+            let mut permissions = agent
+                .permissions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            permissions.set_standing(&self.settings.always_allow);
+            permissions.set_output_folders(&self.settings.output_folders);
+        }
         // 設定の画面で「渡さない」にした MCP のツールは、渡さず、探しても出さず、呼べない。
         agent.mcp.set_tools_off(&self.settings.mcp_tools_off);
         let env = AgentEnv {

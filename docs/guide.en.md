@@ -197,6 +197,17 @@ You are asked about **actions that cannot be undone**, such as force pushing, de
 
 For tools you turn off, agents don't get the instructions either. Tools for channels, other agents and memos are always available.
 
+### Folders agents can write to without asking
+
+Everything under `.claude/` may be read as settings or instructions, so each write there is judged. If you keep design documents or research notes in a folder such as `.claude/design-briefs`, add it to "Folders agents may write to without asking" under Permissions in Settings, and agents can write there without a judgment. The list starts out empty.
+
+- You can register folders under `.claude/`, as a path relative to the working folder. Settings folders such as `agents` and `skills` can't be registered.
+- Even inside a registered folder, files whose names are read as settings or instructions, such as `settings.json`, `agents`, `skills`, `commands`, `workflows`, `hooks` and `CLAUDE.md`, are still judged.
+- Deleting, moving, copying whole folders and writes that leave the folder through a symbolic link are also still judged. The setting does not apply to added folders.
+- In Claude Code's auto mode, Claude Code itself may stop a command that writes there.
+
+Only you can change the list. Agents and files in a repository can't. It is not shown in the settings on your phone.
+
 ### Sites the built-in browser opens without asking
 
 Agents can open and use the sites you list under Permissions in Settings without asking. For other sites an AI decides, and sites it allows open without asking you. Sites with a 1Password item, sites you opened in the same tab and sites already allowed skip that check too.

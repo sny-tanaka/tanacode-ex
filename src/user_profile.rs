@@ -453,8 +453,13 @@ impl TanacodeApp {
             draft = public.user_name().to_owned();
             ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         }
+        if input.focused {
+            self.unsaved_name = None;
+        }
         // 使えない名前は、欄の下に理由を出したまま残す（毎フレームのトーストにしない）。
         if !input.focused
+            // 保存できなかった名前は、もう一度欄に入って離れるまで頼み直さない。
+            && self.unsaved_name.as_ref() != Some(&draft)
             && draft != public.user_name()
             // 結果が届くまでは前の名前が見えているので、重ねて頼まない。
             && !self.saves.waits(SaveForm::ProfilePage)

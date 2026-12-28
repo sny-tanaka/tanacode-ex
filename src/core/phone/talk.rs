@@ -13,6 +13,7 @@ use crate::{
     remote_app::{PhonePlace, TalkDeed, TalkRequest},
 };
 use serde_json::{Value, json};
+use std::path::PathBuf;
 
 /// 入力の候補の数。
 const SUGGESTIONS: usize = 8;
@@ -142,15 +143,17 @@ impl Core {
                 }
             }
             TalkDeed::RemoveFolder { folder } => {
-                let agent = &mut self.agents[index];
-                let before = agent.added_folders.len();
-                agent
-                    .added_folders
-                    .retain(|added| added.display().to_string() != *folder);
-                if agent.added_folders.len() != before {
-                    self.save_agent(index);
+                let removed = |added: &PathBuf| added.display().to_string() == *folder;
+                if !self.agents[index].added_folders.iter().any(removed) {
+                    return done();
                 }
-                done()
+                let saved = self.change_agent_or_tell(index, |agent| {
+                    agent.added_folders.retain(|added| !removed(added));
+                });
+                match saved {
+                    Ok(()) => done(),
+                    Err(_) => self.unsaved(),
+                }
             }
             TalkDeed::Export { options } => {
                 let mut entries =

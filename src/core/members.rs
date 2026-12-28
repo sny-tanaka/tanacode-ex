@@ -1,6 +1,6 @@
 //! エージェントとチャンネルの増減（作成、アーカイブ、復元）と、マスターの交代。
 
-use super::{Agent, ArchivedAgent, Core, Effect, Shown};
+use super::{Agent, ArchivedAgent, Core, Effect, Failure, Shown};
 use crate::{
     avatar_id::Avatar,
     channel::{self, Channel},
@@ -1051,8 +1051,7 @@ impl Core {
                 self.add_member(index, Some(source), None);
             }
         }
-        self.settings.workspace = Some(workspace);
-        let _ = self.save_settings();
+        let _ = self.change_settings(|settings| settings.workspace = Some(workspace));
         index
     }
 
@@ -1164,6 +1163,16 @@ impl Core {
         self.change_agent(index, |agent| agent.name = plain_name(name))
     }
 
+    /// `change_agent` と同じ。書けなければ、失敗を知らせます。
+    pub(in crate::core) fn change_agent_or_tell(
+        &mut self,
+        index: usize,
+        change: impl FnOnce(&mut Agent),
+    ) -> Result<(), Failure> {
+        self.change_agent(index, change)
+            .map_err(|error| self.fail("agent_save_failed", error))
+    }
+
     /// エージェントの設定を `change` で変え、1 回で書きます。書けなければ設定を元に戻し、失敗を知らせずに返します。
     /// 接続が替わったときの片付けは、書けてから行います（書けなかったのに動いている CLI を閉じないため）。
     pub(in crate::core) fn change_agent(
@@ -1211,6 +1220,8 @@ struct AgentConfig {
     persona: Option<String>,
     persona_prompt: String,
     connection: Option<(String, String)>,
+    workspace: Option<PathBuf>,
+    added_folders: Vec<PathBuf>,
     provider_session: Option<runtime::ProviderSession>,
     builtins: crate::provider::Builtins,
     context_size: Option<usize>,
@@ -1225,6 +1236,8 @@ impl AgentConfig {
             persona: agent.persona.clone(),
             persona_prompt: agent.persona_prompt.clone(),
             connection: agent.connection.clone(),
+            workspace: agent.workspace.clone(),
+            added_folders: agent.added_folders.clone(),
             provider_session: agent.provider_session.clone(),
             builtins: agent.builtins,
             context_size: agent.context_size,
@@ -1238,6 +1251,8 @@ impl AgentConfig {
         agent.persona = self.persona;
         agent.persona_prompt = self.persona_prompt;
         agent.connection = self.connection;
+        agent.workspace = self.workspace;
+        agent.added_folders = self.added_folders;
         agent.provider_session = self.provider_session;
         agent.builtins = self.builtins;
         agent.context_size = self.context_size;

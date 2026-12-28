@@ -39,8 +39,10 @@ impl Core {
             OfferReply::Never => Action::Never,
             OfferReply::DisableAll => Action::DisableAll,
         };
-        self.answer_lsp_recommendation(index, offer, action);
-        done()
+        match self.answer_lsp_recommendation(index, offer, action) {
+            Ok(()) => done(),
+            Err(_) => self.unsaved(),
+        }
     }
 
     pub(super) fn answer_command_from_phone(
@@ -165,14 +167,16 @@ impl Core {
     }
 
     pub(super) fn set_builtin_from_phone(&mut self, index: usize, id: &str, on: bool) -> Value {
-        let agent = &mut self.agents[index];
+        let mut builtins = self.agents[index].builtins;
         match id {
-            "web_search" => agent.builtins.web_search = on,
-            "image_generation" => agent.builtins.image_generation = on,
+            "web_search" => builtins.web_search = on,
+            "image_generation" => builtins.image_generation = on,
             _ => return json!({ "state": "gone" }),
         }
-        self.save_agent(index);
-        done()
+        match self.change_agent_or_tell(index, |agent| agent.builtins = builtins) {
+            Ok(()) => done(),
+            Err(_) => self.unsaved(),
+        }
     }
 
     /// MCP サーバーを止める・つなぎ直す、そのツールを AI に提供する・常に許可する。
@@ -203,10 +207,13 @@ impl Core {
                     return gone;
                 }
                 let id = permission::mcp_tool_id(name, tool);
-                if matches!(act, ServerAct::Offer { .. }) {
-                    self.set_mcp_tool_offered(&id, *on);
+                let saved = if matches!(act, ServerAct::Offer { .. }) {
+                    self.set_mcp_tool_offered(&id, *on)
                 } else {
-                    self.set_always_allow(&id, *on);
+                    self.set_always_allow(&id, *on)
+                };
+                if saved.is_err() {
+                    return self.unsaved();
                 }
             }
         }

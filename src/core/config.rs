@@ -1,6 +1,6 @@
 //! 設定のツール（チャンネルマスターが、アプリの設定を確認・変更する）と、接続とモデルの一覧。
 
-use super::{Core, Effect, Failure, Shown, later_failure};
+use super::{Core, Effect, Failure, Shown};
 use crate::core::SettingsEffect;
 use crate::{
     ProviderKind,
@@ -8,10 +8,11 @@ use crate::{
     persona,
     provider::{self, Connection},
     runtime::UiEvent,
-    settings::{self, ConnectionProfile},
+    settings::{self, ConnectionProfile, Settings},
     store,
     tools::ToolResult,
 };
+use std::path::PathBuf;
 
 /// エージェントの `restart_app` の結果（エージェントに返す文は `text`）。
 #[derive(Debug, PartialEq, Eq)]
@@ -58,6 +59,14 @@ fn upsert_connection(
             connections.push(profile);
             None
         }
+    }
+}
+
+/// 次に起動したときに続きから始められるよう、既定のモデルと、選んでいる作業フォルダを設定に入れます。
+fn note_selection(settings: &mut Settings, model: &str, workspace: Option<Option<PathBuf>>) {
+    settings.model = Some(model.to_owned()).filter(|model| !model.is_empty());
+    if let Some(workspace) = workspace {
+        settings.workspace = workspace;
     }
 }
 
@@ -194,14 +203,16 @@ impl Core {
                     .template(&id)
                     .map(|template| template.name.clone())
                     .unwrap_or_default();
-                self.effects
-                    .push(Effect::Settings(SettingsEffect::TemplateDeleted(
-                        id.clone(),
-                    )));
                 written = self.delete_template(&id);
-                format!(
-                    "エージェント定義 {name} を削除しました。この定義から作成したエージェントはそのまま残ります。"
-                )
+                if written.is_ok() {
+                    self.effects
+                        .push(Effect::Settings(SettingsEffect::TemplateDeleted(id)));
+                    format!(
+                        "エージェント定義 {name} を削除しました。この定義から作成したエージェントはそのまま残ります。"
+                    )
+                } else {
+                    format!("エージェント定義 {name} を削除できませんでした。")
+                }
             }
             Change::AddConnection(profile) => {
                 let id = profile.id.clone();
@@ -250,39 +261,61 @@ impl Core {
                     .map(|profile| profile.name.clone())
                     .unwrap_or_default();
                 written = self.drop_connection(&id, shown);
-                format!(
-                    "接続 {name} を削除しました。この接続を使っていたエージェントは既定の接続に戻りました。"
-                )
+                match &written {
+                    Ok(()) => format!(
+                        "接続 {name} を削除しました。この接続を使っていたエージェントは既定の接続に戻りました。"
+                    ),
+                    Err(_) => format!("接続 {name} を削除できませんでした。"),
+                }
             }
             Change::AppSettings(change) => {
-                if let Some((id, model)) = change.default {
-                    let switched = self.settings.provider.as_deref() != Some(id.as_str());
-                    self.settings.provider = Some(id);
-                    self.model = model;
-                    written = self.persist(shown);
+                let switched = change
+                    .default
+                    .as_ref()
+                    .is_some_and(|(id, _)| self.settings.provider.as_deref() != Some(id.as_str()));
+                let relabel = change.language.is_some();
+                let resized = change.context_window.is_some();
+                let (provider, model) = change.default.unzip();
+                let edit = |settings: &mut Settings| {
+                    if let Some(id) = provider {
+                        settings.provider = Some(id);
+                    }
+                    if let Some(effort) = change.effort {
+                        settings.effort = effort;
+                    }
+                    if let Some(percent) = change.auto_compact {
+                        settings.auto_compact = percent;
+                    }
+                    if let Some(window) = change.context_window {
+                        settings.context_window = window;
+                    }
+                    if let Some(on) = change.notifications {
+                        settings.notifications = on;
+                    }
+                    if let Some(language) = change.language {
+                        settings.language = language;
+                    }
+                };
+                // 1 回で書き、頼まれた変更の一部だけが残らないようにする。
+                written = match model {
+                    Some(model) => self.change_defaults(model, shown, edit),
+                    None => self.change_settings(edit),
+                };
+                if written.is_ok() {
                     if switched {
                         self.refresh_models();
                     }
+                    if resized {
+                        self.effects
+                            .push(Effect::Settings(SettingsEffect::ContextWindowChanged));
+                    }
+                    if relabel {
+                        self.apply_language();
+                    }
+                    "アプリの設定を変更しました。".to_owned()
+                } else {
+                    "アプリの設定を変更できませんでした。".to_owned()
                 }
-                if let Some(effort) = change.effort {
-                    self.settings.effort = effort;
-                }
-                if let Some(percent) = change.auto_compact {
-                    self.settings.auto_compact = percent;
-                }
-                if let Some(window) = change.context_window {
-                    self.settings.context_window = window;
-                    self.effects
-                        .push(Effect::Settings(SettingsEffect::ContextWindowChanged));
-                }
-                if let Some(on) = change.notifications {
-                    self.settings.notifications = on;
-                }
-                written = later_failure(written, self.save_settings());
-                if let Some(language) = change.language {
-                    written = later_failure(written, self.set_language(language));
-                }
-                "アプリの設定を変更しました。".to_owned()
             }
             Change::ConfigureAgent {
                 key,
@@ -293,7 +326,7 @@ impl Core {
                 let Some(target) = self.agent_index(&key) else {
                     return "そのエージェントが見つかりませんでした。".to_owned();
                 };
-                let saved = self.change_agent(target, |agent| {
+                written = self.change_agent_or_tell(target, |agent| {
                     if let Some(connection) = connection {
                         agent.connection = connection;
                     }
@@ -304,7 +337,6 @@ impl Core {
                         agent.builtins = provider::Builtins::from_off(&off);
                     }
                 });
-                written = saved.map_err(|error| self.fail("agent_save_failed", error));
                 let name = &self.agents[target].name;
                 match &written {
                     Ok(()) => {
@@ -396,35 +428,25 @@ impl Core {
         profile: ConnectionProfile,
         may_default: bool,
     ) -> rusqlite::Result<()> {
-        let mut next = self.settings.clone();
-        upsert_connection(&mut next.connections, profile.clone());
-        if may_default {
-            next.provider.get_or_insert_with(|| profile.id.clone());
-        }
-        if let Some(db) = self.db.as_mut() {
-            db.save_settings(&next)?;
-        }
-        self.put_connection(profile);
-        self.settings.provider = next.provider;
-        Ok(())
-    }
-
-    /// 接続を設定に入れます（同じ ID があれば置き換える。保存は呼ぶ側）。設定の画面とエージェントのツールのどちらの変更も
-    /// ここを通し、前のサーバーから読んだ物と、動かしているサーバーを今の設定に合わせます。
-    fn put_connection(&mut self, profile: ConnectionProfile) {
+        let id = profile.id.clone();
         // 別のサーバーになったら、前のサーバーから読んだ一覧は使わない。
-        let moved = self
-            .connection_profile(&profile.id)
-            .is_some_and(|existing| {
-                existing.base_url != profile.base_url
-                    || existing.server.command != profile.server.command
-            });
+        let moved = self.connection_profile(&id).is_some_and(|existing| {
+            existing.base_url != profile.base_url
+                || existing.server.command != profile.server.command
+        });
+        let mut before = None;
+        self.edit_settings(|settings| {
+            before = upsert_connection(&mut settings.connections, profile);
+            if may_default {
+                settings.provider.get_or_insert_with(|| id.clone());
+            }
+        })?;
         if moved {
-            self.models_by_connection.remove(&profile.id);
-            self.models_known.remove(&profile.id);
+            self.models_by_connection.remove(&id);
+            self.models_known.remove(&id);
         }
-        let before = upsert_connection(&mut self.settings.connections, profile);
         provider::server_settings_changed(before.as_ref(), &self.settings.connections);
+        Ok(())
     }
 
     pub(crate) fn load_models(&mut self, id: &str, start_server: bool) {
@@ -499,36 +521,93 @@ impl Core {
 
     /// 前回の続きから始められるよう、選んでいるものを設定に残します。
     pub(crate) fn persist(&mut self, shown: &Shown) -> Result<(), Failure> {
-        self.settings.model = Some(self.model.clone()).filter(|model| !model.is_empty());
-        // 初めての案内の間は、まだエージェントがいない。
-        let selected = shown
-            .selected
-            .as_ref()
-            .and_then(|key| self.agent_index(key));
-        if let Some(index) = selected {
-            self.settings.workspace = self.agents[index].workspace.clone();
-        }
+        let workspace = self.selected_workspace(shown);
+        note_selection(&mut self.settings, &self.model, workspace);
         self.save_settings()
+    }
+
+    /// 画面で選んでいるエージェントの作業フォルダ。初めての案内の間は、まだエージェントがいない。
+    fn selected_workspace(&self, shown: &Shown) -> Option<Option<PathBuf>> {
+        let index = self.agent_index(shown.selected.as_ref()?)?;
+        Some(self.agents[index].workspace.clone())
+    }
+
+    /// 既定のモデルを `model` に、ほかの設定を `change` で変えて保存し、選んでいるものも残します。書けなければ何も
+    /// 変えず、失敗を知らせます。
+    pub(in crate::core) fn change_defaults(
+        &mut self,
+        model: String,
+        shown: &Shown,
+        change: impl FnOnce(&mut Settings),
+    ) -> Result<(), Failure> {
+        self.edit_defaults(model, shown, change)
+            .map_err(|error| self.fail("settings_save_failed", error))
+    }
+
+    /// `change_defaults` と同じ。失敗を知らせずに返します。
+    fn edit_defaults(
+        &mut self,
+        model: String,
+        shown: &Shown,
+        change: impl FnOnce(&mut Settings),
+    ) -> rusqlite::Result<()> {
+        let workspace = self.selected_workspace(shown);
+        self.edit_settings(|settings| {
+            change(settings);
+            note_selection(settings, &model, workspace);
+        })?;
+        self.model = model;
+        Ok(())
     }
 
     /// 画面の言葉を変えます。
     pub(crate) fn set_language(&mut self, language: String) -> Result<(), Failure> {
-        self.settings.language = language;
-        let written = self.save_settings();
+        self.change_settings(|settings| settings.language = language)?;
+        self.apply_language();
+        Ok(())
+    }
+
+    /// 設定の言葉を、画面に反映します。
+    fn apply_language(&mut self) {
         let is_ja = settings::resolve_japanese(&self.settings.language, &os_locales());
         self.l = L10n::load(is_ja);
         crate::locale::set_japanese(is_ja);
         // 訳すのは画面が日本語のときだけ（訳す先は日本語）。
         self.translations.lock().set_enabled(is_ja);
         self.effects.push(Effect::LanguageChanged);
-        written
     }
 
-    /// 接続を消し（`remove_connection`）、読んだモデルの一覧も捨てて、設定に残します。
+    /// 接続を削除します（キーチェーンのキーと、読んだモデルの一覧も）。その接続を選んでいたエージェントは既定に戻ります。
+    /// 既定の接続だったら、残った最初の接続を既定にします。書けなければ何も変えず、失敗を知らせます。
     pub(crate) fn drop_connection(&mut self, id: &str, shown: &Shown) -> Result<(), Failure> {
-        let Some((was_default, written)) = self.remove_connection(id) else {
+        let Some(profile) = self.connection_profile(id).cloned() else {
             return Ok(());
         };
+        let was_default = self.settings.provider.as_deref() == Some(id);
+        let model = if was_default {
+            String::new()
+        } else {
+            self.model.clone()
+        };
+        self.edit_defaults(model, shown, |settings| {
+            settings.connections.retain(|profile| profile.id != id);
+            if was_default {
+                let first = settings.connections.first();
+                settings.provider = first.map(|profile| profile.id.clone());
+            }
+        })
+        .map_err(|error| self.fail("connection_delete_failed", error))?;
+        provider::server_settings_changed(Some(&profile), &self.settings.connections);
+        if profile.kind.accepts_key() {
+            let _ = provider::remove_key(id);
+        }
+        for index in 0..self.agents.len() {
+            let chosen = self.agents[index].connection.as_ref();
+            if chosen.is_some_and(|(connection, _)| connection == id) {
+                // 書けなくても、無い接続を選んだエージェントは既定の接続で動く。失敗は知らせてある。
+                let _ = self.set_agent_connection(index, None);
+            }
+        }
         self.models_by_connection.remove(id);
         self.models_known.remove(id);
         if was_default {
@@ -538,19 +617,21 @@ impl Core {
             .push(Effect::Settings(SettingsEffect::ConnectionRemoved(
                 id.to_owned(),
             )));
-        later_failure(written, self.persist(shown))
+        Ok(())
     }
 
     /// ツールの「常に許可」を切り替え、保存して、動いているエージェントにもすぐ効かせます。
-    pub(crate) fn set_always_allow(&mut self, tool: &str, on: bool) {
-        let changed = if on {
-            self.settings.always_allow.insert(tool.to_owned())
-        } else {
-            self.settings.always_allow.remove(tool)
-        };
-        if !changed {
-            return;
+    pub(crate) fn set_always_allow(&mut self, tool: &str, on: bool) -> Result<(), Failure> {
+        if self.settings.always_allow.contains(tool) == on {
+            return Ok(());
         }
+        self.change_settings(|settings| {
+            if on {
+                settings.always_allow.insert(tool.to_owned());
+            } else {
+                settings.always_allow.remove(tool);
+            }
+        })?;
         for agent in &self.agents {
             agent
                 .permissions
@@ -558,22 +639,28 @@ impl Core {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .set_standing(&self.settings.always_allow);
         }
-        let _ = self.save_settings();
+        Ok(())
     }
 
     /// MCP のツールを、モデルに渡すかを切り替え、保存して、どのエージェントにも次のモデルへの依頼から効かせます。
-    pub(crate) fn set_mcp_tool_offered(&mut self, tool: &str, offered: bool) {
-        let changed = if offered {
-            self.settings.mcp_tools_off.remove(tool)
-        } else {
-            self.settings.mcp_tools_off.insert(tool.to_owned())
-        };
-        if !changed {
-            return;
+    pub(crate) fn set_mcp_tool_offered(
+        &mut self,
+        tool: &str,
+        offered: bool,
+    ) -> Result<(), Failure> {
+        if self.settings.mcp_tools_off.contains(tool) != offered {
+            return Ok(());
         }
+        self.change_settings(|settings| {
+            if offered {
+                settings.mcp_tools_off.remove(tool);
+            } else {
+                settings.mcp_tools_off.insert(tool.to_owned());
+            }
+        })?;
         for agent in &self.agents {
             agent.mcp.set_tools_off(&self.settings.mcp_tools_off);
         }
-        let _ = self.save_settings();
+        Ok(())
     }
 }

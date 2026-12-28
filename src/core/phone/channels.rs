@@ -36,8 +36,10 @@ impl Core {
                 )
             }),
             ChannelDeed::HearsAll { channel, on } => self.with_channel(channel, |core, index| {
-                core.set_master_hears_all(index, *on);
-                json!({ "state": "done" })
+                match core.set_master_hears_all(index, *on) {
+                    Ok(()) => json!({ "state": "done" }),
+                    Err(_) => core.unsaved(),
+                }
             }),
             ChannelDeed::Archive { channel } => self.with_channel(channel, |core, index| {
                 core.archive_channel_from_phone(index, shown)
@@ -151,6 +153,7 @@ impl Core {
         };
         match self.apply_channel_edit(index, name, workspace, folders, shown) {
             Ok(()) => json!({ "state": "done" }),
+            Err("channel_save_failed") => self.unsaved(),
             Err(problem) => self.refused(problem_field(problem), problem),
         }
     }

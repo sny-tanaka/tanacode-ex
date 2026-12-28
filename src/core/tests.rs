@@ -329,7 +329,8 @@ fn 書けなかった操作は_返事と画面への依頼の両方で失敗を�
     let delete = SettingsCommand::DeleteTemplate { id: "t".to_owned() };
     let failure = core.run(Command::Settings(delete), &mut shown).unwrap_err();
     assert_eq!(core.take_effects(), [Effect::Failure(failure)]);
-    assert!(core.templates.is_empty());
+    // 削除できなかった物は、一覧に残す。
+    assert_eq!(core.templates.len(), 1);
 }
 
 #[test]
@@ -1305,7 +1306,7 @@ fn 使えない作業フォルダがあれば_何も変えずに断る() {
     assert_eq!(core.channels[0].folders, folders);
     // 1 つ目を、2 つ目以降と同じフォルダに替えたら、重なる方を外す。
     std::fs::create_dir(&gone).unwrap();
-    core.set_channel_folder(0, gone, &shown);
+    core.set_channel_folder(0, gone, &shown).unwrap();
     assert!(core.channels[0].folders.is_empty());
 }
 
@@ -1347,7 +1348,8 @@ fn アーカイブしたら_2_つ目以降の_worktree_も片付け_戻したら
     crate::worktree::tests::init_repo(front);
     let (mut core, _) = core_with_agent(dir.path());
     let (index, main) = invite_with_worktree(&mut core, back.path());
-    core.set_channel_folders(0, vec![front.to_owned()]);
+    core.channels[0].folders = vec![front.to_owned()];
+    core.channel_folders_changed(0);
     finish_prepares(&mut core);
     let key = core.agents[index].key.clone();
     let place = core.agents[index].work_folders[0].path.clone();

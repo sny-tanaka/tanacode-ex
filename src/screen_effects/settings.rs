@@ -59,6 +59,15 @@ impl TanacodeApp {
             }
             SettingsEffect::AgentRead(settings) => self.show_agent_edit(*settings),
             SettingsEffect::RemoteChanged => self.apply_remote(),
+            SettingsEffect::Added(SettingList::BrowserHosts) => self.browser_host_input.clear(),
+            SettingsEffect::Added(SettingList::OutputFolders) => self.output_folder_input.clear(),
+            SettingsEffect::Added(SettingList::CredentialLinks) => {
+                self.credential_site_input.clear();
+                self.credential_link_input.clear();
+            }
+            SettingsEffect::Removed { text, undo } => {
+                self.toasts.undoable(Icon::Trash, text, undo);
+            }
         }
     }
 
@@ -122,10 +131,13 @@ impl TanacodeApp {
                 SaveForm::Agent
                 | SaveForm::ChannelDraft
                 | SaveForm::ChannelEdit
-                | SaveForm::Profile
-                | SaveForm::ProfilePage,
+                | SaveForm::Profile,
                 Err(refusal),
             ) => self.notify_error(refusal.reason),
+            (SaveForm::ProfilePage, Err(refusal)) => {
+                self.unsaved_name.clone_from(&self.settings_profile);
+                self.notify_error(refusal.reason);
+            }
         }
     }
 }

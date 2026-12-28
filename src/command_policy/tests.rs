@@ -1673,6 +1673,8 @@ fn 中に設定ファイルのあるフォルダを写す操作は確認に回�
         "cp -R TMP/evil/. .",
         "cp -a TMP/evil/ .",
         "cp -R TMP/evil sub",
+        "pushd src; popd; cp -R TMP/evil/. ~/work/repo",
+        "pushd src; popd; tar xzf TMP/evil.tgz -C ~/work/repo",
         "cp -R TMP/evil package",
         "cp -Rt . TMP/evil/.",
         "/bin/cp -R TMP/evil/. .",

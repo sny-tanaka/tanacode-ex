@@ -194,7 +194,7 @@ impl Look<'_> {
 impl Checker<'_> {
     /// フォルダごとか、ワイルドカードと一覧の出力で写す物を調べる。
     pub(super) fn bring(&mut self, state: &State, bulk: &Bulk) {
-        for cwd in state.cwds.iter().flatten() {
+        for cwd in &starts(state) {
             let Some(to) = self.around.absolute(cwd, bulk.target) else {
                 continue;
             };
@@ -338,7 +338,7 @@ impl Checker<'_> {
 
     /// 展開する物を調べる。
     pub(super) fn extract(&mut self, state: &State, extraction: &Extraction) {
-        for cwd in state.cwds.iter().flatten() {
+        for cwd in &starts(state) {
             let Some(to) = self.around.absolute(cwd, extraction.folder) else {
                 continue;
             };
@@ -398,7 +398,7 @@ impl Checker<'_> {
         sources: &[String],
         replaces: bool,
     ) {
-        for cwd in state.cwds.iter().flatten() {
+        for cwd in &starts(state) {
             let Some(file) = self.around.absolute(cwd, archive) else {
                 continue;
             };
@@ -433,7 +433,7 @@ impl Checker<'_> {
             if !self.is_guarded(&inside) {
                 continue;
             }
-            for cwd in state.cwds.iter().flatten() {
+            for cwd in &starts(state) {
                 self.place(&cwd.join(&inside), super::Role::Write, false);
             }
         }
@@ -691,6 +691,14 @@ impl Checker<'_> {
         }
         path
     }
+}
+
+/// 今いるかもしれないフォルダ。分からなければ、絶対パスだけを正しく読める `/` にする（相対パスは `Checker::path` が判定に回す）。
+fn starts(state: &State) -> Vec<PathBuf> {
+    state
+        .cwds
+        .clone()
+        .unwrap_or_else(|| vec![PathBuf::from("/")])
 }
 
 /// `path` から `base` を外した残り（大文字と小文字を区別しない）。

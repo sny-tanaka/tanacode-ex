@@ -5,6 +5,10 @@ use super::{Core, Effect};
 use crate::{db::Db, l10n::L10n, worktree};
 use std::{
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -96,6 +100,8 @@ pub(crate) enum CleanupOutcome {
     /// 古いアーカイブを消す前の片付けで、消す直前に確かめ直したら、ほかのものがその worktree を使っていたので
     /// 片付けずに残した。
     InUse,
+    /// 古いアーカイブを消す前の片付けで、順番を待つ間にアプリを閉じ始めたので、何もせずに残した。
+    Postponed,
 }
 
 /// 古いアーカイブを消す前の片付けで、worktree を消す直前に確かめ直すための材料（`Db::workspace_in_use` に渡す）。
@@ -348,7 +354,26 @@ impl Core {
     /// 片付けを始めたら真を返します（片付ける物が無い・用意している・もう片付けているときは偽）。
     /// `in_use` があれば（古いアーカイブを消す前の片付け）、worktree を消す直前に、ほかのものが使っていないかを
     /// 確かめ直し、使っていれば片付けずに残します（`CleanupOutcome::InUse`）。
+    /// 同じリポジトリの git を同時に動かすと失敗することがあるので、続けて呼んでも 1 つずつ順に片付けます
+    /// （`worktree_turn`）。順番を待つ間も `cleaning_worktrees` に入れておき、復元と二重の削除を防ぎます。
     pub(crate) fn cleanup_worktree(&mut self, key: &str, in_use: Option<InUseCheck>) -> bool {
+        self.start_cleanup(key, in_use, None)
+    }
+
+    /// 古いアーカイブを消す前の片付けを始めます（`cleanup_worktree` と同じ）。順番を待つ間にアプリを閉じ始めたら、
+    /// 片付けずに次の回へ回します（`CleanupOutcome::Postponed`）。待つ数が多いと閉じる前の待ち時間の上限を過ぎ、
+    /// git が途中で止まって半端なフォルダが残るためです。
+    pub(super) fn cleanup_before_prune(&mut self, key: &str, in_use: Option<InUseCheck>) -> bool {
+        let quitting = self.quit.postpone_prune.clone();
+        self.start_cleanup(key, in_use, Some(quitting))
+    }
+
+    fn start_cleanup(
+        &mut self,
+        key: &str,
+        in_use: Option<InUseCheck>,
+        quitting: Option<Arc<AtomicBool>>,
+    ) -> bool {
         let Some(path) = self.archived_worktree(key) else {
             return false;
         };
@@ -367,7 +392,15 @@ impl Core {
         let servers = (!self.workspace_shared(&path, None))
             .then(|| self.lsp.clone())
             .filter(|manager| manager.serves(&path));
+        let turn = self.worktree_turn.clone();
         self.rt.spawn(async move {
+            // 失敗しても途中で落ちても、この変数が無くなると次の片付けへ順番が回る。
+            let _turn = turn.lock().await;
+            if quitting.is_some_and(|quitting| quitting.load(Ordering::Relaxed)) {
+                let _ = tx.send((key, CleanupOutcome::Postponed));
+                crate::wake::wake();
+                return;
+            }
             if let Some(check) = in_use {
                 let path = path.clone();
                 // データベースを読むのは、実行器を塞がないよう別の糸で。開けない・読めないときは使っている側に倒す。
@@ -613,6 +646,11 @@ impl Core {
                 // 片付けずに残した。消す待ちは「片付いた」として決め直す（決め直しでは、使われている worktree は
                 // 片付けるものに入らないので、そのまま消せる）。
                 self.prune_worktree_done(key, true);
+                return;
+            }
+            CleanupOutcome::Postponed => {
+                // worktree が残っているので、アーカイブも残す（次の回にまた試す）。
+                self.prune_worktree_done(key, false);
                 return;
             }
         };

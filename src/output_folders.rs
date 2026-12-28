@@ -44,8 +44,14 @@ const MAX_CHARS: usize = 200;
 
 /// 設定や指示として読み込まれうる名前か。
 fn is_reserved(name: &str) -> bool {
-    let name = name.to_lowercase();
-    RESERVED.contains(&name.as_str())
+    // macOS のファイルシステムが同じ名前とみなす字（`ſkills`・合字の `workﬂows` など）をそろえ、見えない字は断る。
+    let name = name.to_uppercase().to_lowercase();
+    let hidden = |c: char| {
+        matches!(c, '\u{ad}' | '\u{34f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}')
+            || matches!(c, '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
+    };
+    name.contains(hidden)
+        || RESERVED.contains(&name.as_str())
         || (name.contains("settings") && name.ends_with(".json"))
         || crate::delegation::sensitive_path(Path::new(&name)).is_some()
 }
@@ -204,6 +210,9 @@ mod tests {
             ".claude/design-briefs/workflows/a.js",
             ".claude/design-briefs/hooks/a.sh",
             ".claude/design-briefs/hooks",
+            ".claude/design-briefs/ſkills/a.md",
+            ".claude/design-briefs/work\u{fb02}ows/a.js",
+            ".claude/design-briefs/ski\u{200d}lls/a.md",
             ".claude/design-briefs/rules/a.md",
             ".claude/design-briefs/CLAUDE.md",
             ".claude/design-briefs/x/AGENTS.md",

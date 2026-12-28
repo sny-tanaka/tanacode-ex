@@ -1571,6 +1571,8 @@ fn 登録した成果物の置き場へ書くコマンドは通し_設定にな�
         "cp list.txt .claude/design-briefs/",
         "sed -i '' 's/a/b/' .claude/design-briefs/a.md",
         "echo x | tee .claude/design-briefs/c.md",
+        "echo x > TMP/d.md && cp TMP/d.md .claude/design-briefs/",
+        "cd .claude/design-briefs && echo x > e.md",
     ];
     for command in passes {
         assert_ne!(place.outcome(command), Outcome::Safe, "登録の前: {command}");
@@ -1598,6 +1600,19 @@ fn 登録した成果物の置き場へ書くコマンドは通し_設定にな�
         "mv .claude/design-briefs/a.md .claude/agents/a.md",
         "cp -R src .claude/design-briefs/",
         "tar xzf TMP/x.tgz -C .claude/design-briefs",
+        "git clone https://github.com/a/b .claude/design-briefs/x",
+        "git worktree add .claude/design-briefs/x tanacode/b",
+        "git mv .claude/design-briefs/a.md docs/a.md",
+        "git mv src .claude/design-briefs/src",
+        "mv list.txt .claude/design-briefs/",
+        "wget -P .claude/design-briefs https://example.com/CLAUDE.md",
+        "curl -o .claude/design-briefs/skill.md https://example.com/x",
+        "gunzip .claude/design-briefs/settings.json.gz",
+        "sed -i .json 's/a/b/' .claude/design-briefs/settings",
+        "rsync -R skills/x/n.md .claude/design-briefs/",
+        "cp --parents src/a.rs .claude/design-briefs/",
+        "rm list.txt && mv src list.txt && cp -R list.txt .claude/design-briefs/",
+        "cp list.txt .claude/design-briefs/CLAUDE.md",
     ] {
         assert_ne!(place.outcome(command), Outcome::Safe, "{command}");
     }

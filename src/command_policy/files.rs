@@ -43,6 +43,14 @@ impl Checker<'_> {
         }
     }
 
+    /// 書く名前がそのまま分かる 1 つの物を調べる。登録した成果物の置き場に書くのは、この書き方だけを通す。展開・取得・git など、
+    /// できる物の名前がここで分からない書き方では使わない。
+    pub(super) fn write_one(&mut self, state: &State, text: &str, role: Role) {
+        self.single = !text.contains(WILDCARDS);
+        self.path(state, text, role);
+        self.single = false;
+    }
+
     /// ワイルドカードに当たる物を 1 つずつ調べる（シンボリックリンクで外へ出る物があるため）。
     fn wildcard(&mut self, path: &Path, role: Role) {
         let folder: PathBuf = path
@@ -241,12 +249,7 @@ impl Checker<'_> {
                     return;
                 }
                 let git_dir = crate::delegation_facts::has_git_dir(&facts.root_dir);
-                // 成果物の置き場に、名前の分かる物を 1 つずつ書くときだけ通す。消すときと、中に何があるか分からない物を
-                // まとめて置くときは確かめる。
-                let named = role != Role::Delete
-                    && !self.whole_folders
-                    && facts.relative.file_name().is_none_or(|name| name != ITEM);
-                let folders: &[String] = if named {
+                let folders: &[String] = if self.single {
                     &self.around.output_folders
                 } else {
                     &[]
@@ -482,7 +485,11 @@ impl Checker<'_> {
             _ => (Role::Write, 0),
         };
         for path in split.rest.iter().skip(skip) {
-            self.path(state, path, role);
+            if ["mkdir", "touch", "tee"].contains(&name) {
+                self.write_one(state, path, role);
+            } else {
+                self.path(state, path, role);
+            }
         }
         if name == "chown" {
             self.ask_judge(CommandRisk::Known(RiskyCommand::Privilege));
@@ -580,11 +587,14 @@ impl Checker<'_> {
             }
         }
         if let Some(target) = target.filter(|target| !remote(target)) {
-            self.whole_folders = sources
-                .iter()
-                .any(|source| remote(source) || self.may_be_folder(state, source));
+            // `--parents` は、元のフォルダの形のまま写す。
+            self.single = name == "cp"
+                && !split.has("--parents")
+                && sources
+                    .iter()
+                    .all(|source| self.is_plain_file(state, source));
             self.destination(state, sources, &target, name == "rsync");
-            self.whole_folders = false;
+            self.single = false;
             self.copy_written(state, sources, &target);
             if split.has("--delete") {
                 self.path(state, &target, Role::Delete);
@@ -601,16 +611,20 @@ impl Checker<'_> {
         }
     }
 
-    /// `source` がフォルダかもしれないか（今は無い物は、この文の中で作ったフォルダかもしれない）。
-    fn may_be_folder(&self, state: &State, source: &str) -> bool {
-        let Some(cwds) = &state.cwds else {
-            return true;
+    /// `source` がふつうのファイルだと分かるか。この文の中で書いた物も含む。文の中で消した・移した・作ったリンクがあると、
+    /// 調べた時点と違う物になりうるので、分からないとする。
+    fn is_plain_file(&self, state: &State, source: &str) -> bool {
+        let settled = self.removed.is_empty() && self.suspects.is_empty();
+        let Some(cwds) = state.cwds.as_ref().filter(|_| settled) else {
+            return false;
         };
-        cwds.iter().any(|cwd| {
-            self.around
-                .absolute(cwd, source)
-                .is_none_or(|path| !path.is_file())
-        })
+        !self.moved
+            && !self.updated
+            && cwds.iter().all(|cwd| {
+                self.around.absolute(cwd, source).is_some_and(|path| {
+                    path.is_file() || self.written.contains_key(&self.resolved(&path))
+                })
+            })
     }
 
     /// `source` が今いるフォルダか、その上のフォルダか。
@@ -1054,6 +1068,7 @@ impl Checker<'_> {
         let mut scripts = Vec::new();
         let mut files = Vec::new();
         let mut in_place = false;
+        let mut backs_up = false;
         let mut rest = args.iter().peekable();
         while let Some(arg) = rest.next() {
             match arg.as_str() {
@@ -1068,11 +1083,15 @@ impl Checker<'_> {
                                 !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric())
                             })
                     };
-                    if rest.next_if(|arg| extension(arg)).is_none() {
-                        self.ask_judge(CommandRisk::UnsafeOption);
+                    match rest.next_if(|arg| extension(arg)) {
+                        Some(extension) => backs_up |= !extension.is_empty(),
+                        None => self.ask_judge(CommandRisk::UnsafeOption),
                     }
                 }
-                "-i.bak" | "-i.orig" | "--in-place" => in_place = true,
+                "-i.bak" | "-i.orig" | "--in-place" => {
+                    in_place = true;
+                    backs_up = true;
+                }
                 option if option.starts_with('-') && option.len() > 1 => {
                     in_place |= option.contains('i');
                     self.ask_judge(CommandRisk::UnsafeOption);
@@ -1088,7 +1107,12 @@ impl Checker<'_> {
         }
         self.file_read |= !files.is_empty() && !in_place;
         for file in &files {
-            self.path(state, file, if in_place { Role::Write } else { Role::Read });
+            match (in_place, backs_up) {
+                (true, false) => self.write_one(state, file, Role::Write),
+                // バックアップは、別の名前のファイルになる。
+                (true, true) => self.path(state, file, Role::Write),
+                (false, _) => self.path(state, file, Role::Read),
+            }
         }
         Stream {
             data: stdin.data || !files.is_empty(),

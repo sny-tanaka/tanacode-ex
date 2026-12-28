@@ -407,8 +407,8 @@ struct Checker<'a> {
     moved: bool,
     /// 今いるフォルダを移した。
     cwd_lost: bool,
-    /// 今のコマンドは、フォルダを中身ごと写すか移すかもしれない。
-    whole_folders: bool,
+    /// 今調べているパスは、書く名前がそのまま分かる 1 つのファイルかフォルダ（登録した成果物の置き場に書いてよい書き方）。
+    single: bool,
     /// 空白を含む名前を作った。一覧の出力を分けて渡すと別の名前になる。
     spaced: bool,
     /// `read` の前に `IFS` を空でない値にした。
@@ -454,7 +454,7 @@ impl<'a> Checker<'a> {
             removed: BTreeSet::new(),
             moved: false,
             cwd_lost: false,
-            whole_folders: false,
+            single: false,
             spaced: false,
             splits_input: false,
             updated: false,
@@ -855,7 +855,7 @@ impl<'a> Checker<'a> {
             }
             Redirect::Write(word) => {
                 for path in self.word(state, word).into_iter().flatten() {
-                    self.path(state, &path, Role::Write);
+                    self.write_one(state, &path, Role::Write);
                 }
                 input
             }

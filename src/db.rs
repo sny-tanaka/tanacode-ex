@@ -1593,7 +1593,10 @@ impl Db {
     /// 文字列で探します。元のファイル名を持つ物は `~` までで探します（uuid で 1 つに決まる。元の名前は JSON の書き方や
     /// ディスクの正規化で DB と形が変わることがある）。投稿済みの添付は起動のたびに探すので、投稿と予約を先に見ます。
     pub(crate) fn stored_name_used(&self, name: &str) -> rusqlite::Result<bool> {
-        let name = name.find('~').map_or(name, |separator| &name[..=separator]);
+        let name = name
+            .split_inclusive(crate::post_file::SEPARATOR)
+            .next()
+            .unwrap_or(name);
         self.conn
             .prepare_cached(
                 "SELECT 1 FROM posts WHERE instr(images, ?1)

@@ -812,9 +812,9 @@ hashlink 0.12.3
   Source: https://crates.io/crates/hashlink/0.12.3
   Texts: 8173d5c29b f1fa5f9e9d
 
-htmd 0.8.0
+htmd 0.8.1
   License: Apache-2.0
-  Source: https://crates.io/crates/htmd/0.8.0
+  Source: https://crates.io/crates/htmd/0.8.1
   Texts: c71d239df9
 
 html5ever 0.40.1

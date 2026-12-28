@@ -150,6 +150,16 @@ fn 画面が止まっていても_スマホで読み_投稿し_確認に答え�
         let command = serde_json::json!({ "command": "./run.sh publish" });
         tool_call("run_command", command)
     }
+    /// スマホからの回答が届いたか。
+    static ANSWERED: AtomicBool = AtomicBool::new(false);
+    // 作業が終わると、手の空いたマスター（このエージェント自身）にも同じ確認を聞く。その前に人が回答する場面なので、
+    // 回答が届くまで作業を終えない。
+    fn wait_for_answer(_: &serde_json::Value) -> serde_json::Value {
+        until("スマホからの回答", || {
+            ANSWERED.load(Ordering::SeqCst)
+        });
+        text_reply("確認を待ちます")
+    }
     let dir = tempfile::tempdir().unwrap();
     // `ran` に 1 行書くだけで、どの環境でも何も送らない。
     let script = dir.path().join("run.sh");
@@ -159,7 +169,7 @@ fn 画面が止まっていても_スマホで読み_投稿し_確認に答え�
         dir.path(),
         vec![
             publish,
-            |_| text_reply("確認を待ちます"),
+            wait_for_answer,
             publish,
             |request| post_reply(request, "終わりました"),
             |_| text_reply("以上です"),
@@ -210,6 +220,7 @@ fn 画面が止まっていても_スマホで読み_投稿し_確認に答え�
     let reply = serde_json::json!({ "kind": "post_permission", "agent": thread.key(),
         "post": card.id, "card": id.unwrap(), "reply": "allow" });
     assert_eq!(on_post(&link, &reply)["state"], "done");
+    ANSWERED.store(true, Ordering::SeqCst);
     until("許した後の作業", || {
         shown_on_phone(&link, &thread).contains("終わりました")
     });

@@ -6,7 +6,8 @@
 //!   （`command_policy`）、公開ページの取得です。
 //! - 判定（`AskMaster`）: 危うさの種類（`Risk`）を付けて AI に回します。チャンネルのメンバー（とその子）は
 //!   チャンネルマスターが、ほかのエージェントは判定役（`judge`）が答えます。
-//! - 人に聞く（`AskHuman`）: 取り消せない操作です。一覧は `irreversible` が持ちます。
+//! - 取り消せない操作（`AskHuman`）: チャンネルのメンバー（とその子）はチャンネルマスターに、ほかのエージェントは
+//!   人に聞きます。一覧は `irreversible` が持ちます。
 //!
 //! 作業フォルダの外: 新しく作る物は判定に、書き換えと設定のファイルは人に回します。読む物はツールの準備が確かめずに通し、
 //! 機微な場所とネットワークの場所だけを `PermissionDetail::ReadOutside` として回します（どこが機微かは
@@ -27,7 +28,8 @@ pub(crate) enum Route {
     Safe(SafeKind),
     /// 2 段目（チャンネルのメンバーならマスターのエージェント）に、中身と危うさの種類を渡して判断させる。
     AskMaster(Risk),
-    /// 取り消せない操作。人が打った文ではっきり頼んだ物のほかは人に聞く。
+    /// 取り消せない操作。人が打った文ではっきり頼んだ物のほかは、チャンネルのメンバーならチャンネルマスターに、
+    /// ほかのエージェントなら人に聞く。
     AskHuman(Irreversible),
 }
 
@@ -67,6 +69,9 @@ pub(crate) enum Risk {
     SensitivePath(SensitivePath),
     /// 明らかに安全とは言えないコマンド。
     Command(CommandRisk),
+    /// 取り消せない操作（`Route::AskHuman`）。表は付けません。人が依頼の文で頼んでいない物を、`runtime` がこの種類で
+    /// チャンネルマスターに聞きます。
+    Irreversible(Irreversible),
 }
 
 /// 判定できなかった確認をどうするか。後ろほど重い。
@@ -81,8 +86,17 @@ pub(crate) enum Unjudged {
 }
 
 impl Risk {
+    /// 取り消せない操作か、そうかもしれない操作か（マスターへの依頼の文で、答え方の決まりを厳しくする）。
+    pub(crate) fn irreversible(self) -> bool {
+        matches!(
+            self,
+            Self::Irreversible(_) | Self::Command(CommandRisk::ScriptArgument)
+        )
+    }
+
     pub(crate) fn unjudged(self, detail: &PermissionDetail) -> Unjudged {
         match self {
+            Self::Irreversible(_) => Unjudged::AskHuman,
             Self::Command(risk) => risk.unjudged(),
             Self::SensitivePath(path) => path.unjudged(),
             // 新しく作る物と、秘密の無い場所を読む物。

@@ -2,6 +2,7 @@
 
 use super::{
     AgentAttached, Asked, ChatItem, Core, Effect, Shown, elicitation_id, first_line, last_reply,
+    late_asks::LatePlace,
 };
 use crate::{
     ProviderKind, channel,
@@ -222,7 +223,16 @@ impl Core {
                 let Some(request) = self.post_permission_card(index, request, shown) else {
                     return false;
                 };
-                self.agents[index].offer_permission(request, &self.l);
+                // 会話のカードがマスターの答える物かは、`late` があるかで決まる。
+                let late = request.late.clone();
+                let call = request.skill_call.clone();
+                let agent = &mut self.agents[index];
+                if agent.offer_permission(request, &self.l)
+                    && let (Some(card), Some(late)) = (&agent.pending_permission, late)
+                {
+                    let place = LatePlace::Chat(card.number);
+                    self.ask_master_later(index, place, *late, call);
+                }
                 return false;
             }
             UiEvent::UsageLimit(hit) => {

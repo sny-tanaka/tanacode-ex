@@ -4734,6 +4734,7 @@ mod tests {
         assert_eq!(user_version(&db.conn).unwrap(), SCHEMA_VERSION);
         assert_eq!(db.load_channels().unwrap()[0].posts, channel.posts);
         let card = Card {
+            to_master: false,
             agent: "s-1".to_owned(),
             label: "Ollama".to_owned(),
             origin: Some(root.clone()),
@@ -4767,6 +4768,7 @@ mod tests {
             closed: false,
             delivered: None,
             reason: None,
+            by_master: false,
         });
         db.save_channel(&channel).unwrap();
         assert_eq!(db.load_channels().unwrap()[0].posts, channel.posts);
@@ -4879,6 +4881,7 @@ mod tests {
         let path = path_in(dir.path());
         let mut channel = channel_with_id("c-1", "s-1");
         let card = Card {
+            to_master: false,
             agent: "s-2".to_owned(),
             label: "alice".to_owned(),
             origin: None,

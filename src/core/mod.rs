@@ -23,6 +23,7 @@ mod exports;
 pub(crate) mod flow;
 mod folders;
 mod imports;
+mod late_asks;
 mod loaded;
 mod local;
 mod mcp_wakes;
@@ -59,8 +60,8 @@ mod worktrees;
 pub(crate) use agent::{
     Agent, Answered, ArchivedAgent, Asked, CardPost, CardRef, ChatItem, ChatItems, LOADED_AT,
     MentionNotice, NoticeTarget, PendingElicitation, PendingPermission, PendingQuestion, QueueEnd,
-    SecretCard, Stall, ToolRow, ToolState, TurnKind, WaitingSkill, WorkflowView, chat_item, entry,
-    folder_name, master_note_text, remote_note, short_tokens, started_in_thread, with_master_note,
+    SecretCard, Stall, ToolRow, ToolState, TurnKind, WaitingSkill, WorkflowView, card_description,
+    chat_item, entry, folder_name, master_note_text, remote_note, short_tokens, started_in_thread,
 };
 pub(crate) use agent_tools::AgentAttached;
 #[cfg(test)]
@@ -362,6 +363,10 @@ pub(crate) struct Core {
     /// エージェントが自分で予約した起こしの、予約したときのきっかけの投稿（予約の ID ごと）。
     /// 起きた作業のカードを、そのスレッドに出すのに使います。保存はしません。
     pub wakeup_origins: HashMap<String, Origin>,
+    /// チャンネルマスターの答えを待っている確認のカード（保存しない）。
+    pub late_cards: Vec<late_asks::LateCard>,
+    /// 前に閉じたときマスターの答えを待っていたカードを、取り下げたか。
+    pub late_withdrawn: bool,
     /// `wakeup_origins` を最後に合わせたときの、予約を書き換えた回数。
     wakeup_revision: u64,
     /// 利用枠からの再開の予約（ID）の、並べる元の時刻と止まった順（`arrange_usage_resumes`）。保存しません。
@@ -660,6 +665,8 @@ impl Core {
             schedule_cache: (u64::MAX, Arc::default()),
             schedule_post_cache: (u64::MAX, Vec::new()),
             wakeup_origins: HashMap::new(),
+            late_cards: Vec::new(),
+            late_withdrawn: false,
             wakeup_revision: u64::MAX,
             usage_resume_bases: HashMap::new(),
             usage_resume_seq: 0,

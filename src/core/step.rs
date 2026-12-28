@@ -112,6 +112,7 @@ impl Core {
         // 手が空いたエージェントに、引き取りを待っているスマホ・claude.ai からの依頼があれば、答えの配達・受け箱より先に
         // 引き取る（CLI はもうそのターンを進めていて、そのツールの呼び出しは引き取るまで待っている）。
         self.adopt_waiting_remote(shown);
+        self.step_late_cards(shown);
         self.deliver_answers(shown);
         self.sync_browser_asks(shown);
         if std::mem::take(&mut self.resume_inbox) {
@@ -130,6 +131,8 @@ impl Core {
         for index in 0..self.agents.len() {
             files_changed |= self.apply_agent_events(index, shown, false);
         }
+        // マスターのターンが終わっていれば、待っていたカードをすぐ聞く。
+        self.step_late_cards(shown);
         // 出来事（ログイン・キーのカード、ターンの終わり）を受けたあとで、待っていたエージェントを起こす
         // （受け箱から始めた依頼のほうが先。動いていれば、次のターンの終わりに起こす）。
         self.sync_mcp_waits(shown);

@@ -99,7 +99,7 @@ impl Filter {
 pub(crate) fn waiting_card(post: &crate::channel::Post) -> Option<&str> {
     post.card
         .as_ref()
-        .filter(|card| card.waiting())
+        .filter(|card| card.waits_for_human())
         .map(|card| card.agent.as_str())
 }
 
@@ -427,6 +427,7 @@ mod tests {
 
     fn card(agent: &str) -> crate::card::Card {
         crate::card::Card {
+            to_master: false,
             agent: agent.to_owned(),
             label: String::new(),
             origin: None,
@@ -588,6 +589,7 @@ mod tests {
                                     closed: false,
                                     delivered: None,
                                     reason: None,
+                                    by_master: false,
                                 });
                         }
                     }

@@ -269,6 +269,8 @@ pub(crate) struct PendingPermission {
     pub(crate) card: Option<CardRef>,
     /// このカードを出したスキルの呼び出し（スキルの本文の中のコマンドの確認）。許されたら、その呼び出しに結ぶ。
     pub(crate) skill_call: Option<crate::permission::SkillCall>,
+    /// チャンネルマスターが答える確認か（人の対応待ちに数えない）。
+    pub(crate) to_master: bool,
 }
 
 /// カードで出た人の答え。画面がまとめて、エージェントへ新しい依頼として届けます。
@@ -1077,9 +1079,12 @@ impl Agent {
             answer,
             route: _,
             master_note,
+            // 会話のカードをマスターに聞くのは `Core` が決める。
+            late,
             skill_call,
         } = request;
-        let description = with_master_note(description, master_note.as_ref(), l);
+        let to_master = late.is_some();
+        let description = card_description(description, master_note.as_ref(), to_master, l);
         if let Some(pending) = &self.pending_permission {
             // 同じカード（中身も、出した呼び出しも同じ）なら待つ。中身が同じでも出した呼び出しが違えば、答えを入れる先が
             // 違うので別のカード（ほかのカードの答えを待つ）。
@@ -1100,6 +1105,7 @@ impl Agent {
             origin: self.origin_post.clone(),
             card: None,
             skill_call,
+            to_master,
         }));
         self.news += 1;
         let _ = answer.send(PermissionAnswer::Pending);
@@ -1708,17 +1714,21 @@ pub(crate) fn master_note_text(note: &crate::master_ask::MasterNote, l: &L10n) -
     }
 }
 
-/// 確認の説明に、マスターがどうしたかの 1 行を添えます（先頭に置く）。
-pub(crate) fn with_master_note(
+/// 確認のカードの説明。先頭に、だれが答えるかの 1 行を添えます。チャンネルマスターが答える確認（`to_master`）なら
+/// そのこと、人が答えるなら人に聞くわけ `note`。
+pub(crate) fn card_description(
     description: Option<String>,
     note: Option<&crate::master_ask::MasterNote>,
+    to_master: bool,
     l: &L10n,
 ) -> Option<String> {
-    match (note.map(|note| master_note_text(note, l)), description) {
-        (Some(note), Some(description)) => Some(format!("{note}\n{description}")),
-        (Some(note), None) => Some(note),
-        (None, description) => description,
-    }
+    let line = if to_master {
+        Some(l.t("card_to_master"))
+    } else {
+        note.map(|note| master_note_text(note, l))
+    };
+    let lines: Vec<String> = line.into_iter().chain(description).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// トークンの数を短く（`68k`、`1.2M`）。
@@ -1778,7 +1788,12 @@ impl Agent {
 
     /// 許可か質問の答えを待っている（ブラウザでの操作待ちは除く。一覧の印では分けるため）。
     pub(crate) fn waits_for_reply(&self) -> bool {
-        self.pending_permission.is_some() || self.waits_for_question()
+        self.waits_for_permission() || self.waits_for_question()
+    }
+
+    /// 人の答えを待っている許可のカードがあるか（チャンネルマスターが答える確認は除く）。
+    pub(crate) fn waits_for_permission(&self) -> bool {
+        (self.pending_permission.as_ref()).is_some_and(|pending| !pending.to_master)
     }
 
     /// 人の答えを待っている質問か、ブラウザでの操作の頼みがあるか（許可のカードは除く）。
@@ -1793,7 +1808,7 @@ impl Agent {
             && self.secret_cards.is_empty()
             && self.pending_question.is_none()
             && self.pending_elicitation.is_none()
-            && self.pending_permission.is_none()
+            && !self.waits_for_permission()
     }
 
     /// 人の答えを待っている物が、MCP のキーのカードだけか（ログイン・質問・許可は待っていない）。
@@ -1802,7 +1817,7 @@ impl Agent {
             && self.login_cards.is_empty()
             && self.pending_question.is_none()
             && self.pending_elicitation.is_none()
-            && self.pending_permission.is_none()
+            && !self.waits_for_permission()
     }
 
     pub(crate) fn waits_for_question(&self) -> bool {

@@ -504,18 +504,15 @@ impl Core {
             .position(|channel| !channel.archived && &channel.master == key)
     }
 
-    /// メンバーの確認をチャンネルマスターに任せる材料。チャンネルのメンバーには、いつも渡します（マスターが
-    /// いつも答える）。チャンネルに属さない・アーカイブしたチャンネル・マスター自身のときは `None`（人）。
-    /// マスターがいなくなっていても渡し、聞いたときに「マスターがいない」として人に出す（その理由をカードに添える）。
+    /// 確認をチャンネルマスターに任せる材料。チャンネルのエージェントには、マスター自身も含めていつも渡します（マスターが
+    /// いつも答える）。チャンネルに属さない・アーカイブしたチャンネルのときは `None`（人）。
+    /// マスターがいなくなっていても渡し、聞いたときに「マスターがいない」として断ります（質問は人に出す）。
     pub(crate) fn master_answers_for(&self, index: usize) -> Option<runtime::MasterAnswers> {
         let agent = &self.agents[index];
         let channel = self
             .channels
             .iter()
             .find(|channel| channel.id == agent.channel && !channel.archived)?;
-        if channel.master == agent.key {
-            return None;
-        }
         let desk = self
             .agents
             .iter()
@@ -545,7 +542,7 @@ impl Core {
     pub(crate) fn master_prompt(&self, index: usize) -> Option<String> {
         let channel = &self.channels[self.mastered_channel(index)?];
         let mut text = format!(
-            "\nYou are the channel master of #{}. You manage who is in the channel and know who is free: check with list_members, create an agent with create_agent only when no current member can take the work, and archive agents that are no longer needed with archive_agent. Any agent can mention any other agent directly, so work between members does not need to go through you. You also look after tanacode-ex's own settings when the user asks: agent definitions, the presets agents are created from, called templates in the tools (list_templates, create_template, update_template, delete_template), connections (list_connections, add_connection, update_connection, remove_connection), app-wide settings (get_app_settings, update_app_settings) and the connection and model of agents in your channel (configure_agent). Each change is shown to the user on a permission card first. Never ask for or accept API keys, tokens or passwords: after add_connection, the user types the key or logs in to the CLI in the settings window.\n",
+            "\nYou are the channel master of #{}. You manage who is in the channel and know who is free: check with list_members, create an agent with create_agent only when no current member can take the work, and archive agents that are no longer needed with archive_agent. Any agent can mention any other agent directly, so work between members does not need to go through you. You also look after tanacode-ex's own settings when the user asks: agent definitions, the presets agents are created from, called templates in the tools (list_templates, create_template, update_template, delete_template), connections (list_connections, add_connection, update_connection, remove_connection), app-wide settings (get_app_settings, update_app_settings) and the connection and model of agents in your channel (configure_agent). Each change goes through a permission check when you call the tool. Never ask for or accept API keys, tokens or passwords: after add_connection, the user types the key or logs in to the CLI in the settings window.\n",
             channel.name
         );
         let templates: String = self

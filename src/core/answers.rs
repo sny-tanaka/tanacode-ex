@@ -95,7 +95,7 @@ impl Core {
             // 「今後は聞かない」は決まりとして覚え、この呼び出しにも 1 回の許しを結ぶ（始め直したら、そのスキルが始まる）。
             let call = waiting.invoked.skill_call();
             match answer {
-                PermissionAnswer::Allow => {
+                PermissionAnswer::Allow | PermissionAnswer::ByMaster { allowed: true, .. } => {
                     engine.grant_for_skill(&call, pending.detail.clone());
                 }
                 PermissionAnswer::AllowForSession => {
@@ -105,16 +105,18 @@ impl Core {
                 _ => engine.drop_skill_call(&call),
             }
         }
-        let allowed = matches!(
-            answer,
-            PermissionAnswer::Allow | PermissionAnswer::AllowForSession
-        );
+        let allowed = answer.allows();
         let text = if allowed {
             self.l.t("card_sent")
         } else {
             let declined = self.l.t("skill_declined").replace("{name}", name);
             match answer {
-                PermissionAnswer::Deny(Some(reason)) => format!("{declined} {reason}"),
+                PermissionAnswer::Deny(Some(reason))
+                | PermissionAnswer::ByMaster { reason, .. } => format!("{declined} {reason}"),
+                PermissionAnswer::Withdrawn { reason } => {
+                    let text = self.l.t("permission_withdrawn");
+                    format!("{} ({reason})", text.replace("{detail}", name))
+                }
                 _ => declined,
             }
         };
@@ -181,10 +183,16 @@ impl Core {
         let work = self.answered_work(index, &answered);
         let reason = match &answered {
             Answered::Question { answers, .. } => DeliveryReason::Answered(answers.clone(), work),
-            Answered::Permission(
-                _,
-                PermissionAnswer::Allow | PermissionAnswer::AllowForSession,
-            ) => DeliveryReason::Allowed(work),
+            // マスターが断ったか取り下げても、人の依頼は続いている（元の作業を引き継ぐ）。
+            Answered::Permission(_, answer)
+                if answer.allows()
+                    || matches!(
+                        answer,
+                        PermissionAnswer::ByMaster { .. } | PermissionAnswer::Withdrawn { .. }
+                    ) =>
+            {
+                DeliveryReason::Allowed(work)
+            }
             Answered::Permission(..) => DeliveryReason::Mention,
         };
         let mut grant = None;
@@ -202,8 +210,11 @@ impl Core {
             Answered::Permission(pending, answer) => {
                 let card = pending.card.clone();
                 // 1 回だけの許可を残す答え。どの許可の知らせかを、型で持たせる。
-                if matches!(answer, PermissionAnswer::Allow) && !pending.detail.needs_another_look()
-                {
+                // マスターが許した MCP の起動は `McpHub::answered_by_master` が覚える（人の許しにしない）。
+                let once = matches!(answer, PermissionAnswer::Allow)
+                    || (matches!(answer, PermissionAnswer::ByMaster { allowed: true, .. })
+                        && !matches!(pending.detail, PermissionDetail::McpServer { .. }));
+                if once && !pending.detail.needs_another_look() {
                     grant = Some(pending.detail.clone());
                 }
                 (card, self.permission_answer(index, &pending, answer))
@@ -261,7 +272,26 @@ impl Core {
         // 頼んだエージェント（モデル）に渡す文なので、秘密らしい値は伏せる。
         let plain = truncate_chars(&permission_plain(&pending.detail.redacted()), 800);
         // MCP の起動は、答えを受けた次の依頼（この答えを届ける依頼）の頭で起こす。断ったら、次から起こさない。
+        let by_master = matches!(answer, PermissionAnswer::ByMaster { .. });
         let launch = match &pending.detail {
+            // マスターの答えは、このエージェントの起動にだけ効かせる（人の答えとしては覚えない）。
+            PermissionDetail::McpServer { fingerprint, .. } if by_master => {
+                if let Some(fingerprint) = fingerprint {
+                    self.agents[index]
+                        .mcp
+                        .answered_by_master(fingerprint, answer.allows());
+                }
+                true
+            }
+            // 取り下げただけなら、許しも断りも覚えない（次につなぐときにまた聞く）。
+            PermissionDetail::McpServer { fingerprint, .. }
+                if matches!(answer, PermissionAnswer::Withdrawn { .. }) =>
+            {
+                if let Some(fingerprint) = fingerprint {
+                    self.agents[index].mcp.withdraw_card(fingerprint);
+                }
+                true
+            }
             PermissionDetail::McpServer { fingerprint, .. } => {
                 let allowed = matches!(answer, PermissionAnswer::Allow);
                 if let Some(fingerprint) = fingerprint {
@@ -308,8 +338,22 @@ impl Core {
                     }
                     crate::ask::PermissionOutcome::AllowForSession
                 }
+                PermissionAnswer::ByMaster { allowed: true, .. } => {
+                    if launch {
+                        crate::ask::PermissionOutcome::AllowLaunch
+                    } else {
+                        engine.grant_answered(pending.skill_call.as_ref(), pending.detail.clone());
+                        crate::ask::PermissionOutcome::Allow
+                    }
+                }
+                PermissionAnswer::ByMaster { reason, .. } => {
+                    crate::ask::PermissionOutcome::Deny(Some(reason))
+                }
                 PermissionAnswer::Deny(reason) => {
                     crate::ask::PermissionOutcome::Deny(reason.as_deref())
+                }
+                PermissionAnswer::Withdrawn { reason } => {
+                    crate::ask::PermissionOutcome::Withdrawn(reason)
                 }
                 // カードの答えには来ない。来ても許さない。
                 PermissionAnswer::Pending | PermissionAnswer::Busy => {
@@ -318,14 +362,21 @@ impl Core {
             }
         };
         let key = match &answer {
+            PermissionAnswer::ByMaster { allowed: true, .. } => "permission_allowed_by_master",
+            PermissionAnswer::ByMaster { .. } => "permission_denied_by_master",
+            PermissionAnswer::Withdrawn { .. } => "permission_withdrawn",
             PermissionAnswer::Allow | PermissionAnswer::AllowForSession => "permission_allowed",
             _ => "permission_denied",
         };
         let mut text = self.l.t(key).replace("{detail}", &summary);
-        if let PermissionAnswer::Deny(Some(reason)) = &answer {
+        if let PermissionAnswer::Deny(Some(reason))
+        | PermissionAnswer::ByMaster { reason, .. }
+        | PermissionAnswer::Withdrawn { reason } = &answer
+        {
             text.push_str(&format!(" ({reason})"));
         }
-        let prompt = crate::ask::answered_permission(&header, &pending.agent, &plain, outcome);
+        let prompt =
+            crate::ask::answered_permission(&header, &pending.agent, &plain, outcome, by_master);
         (header, text, prompt, pending.origin.clone())
     }
 
@@ -463,7 +514,8 @@ impl Core {
     }
 
     /// 人が答えたカードを出した作業の ID。質問への回答は、その作業に足します。断った確認は、前の依頼の取り消しかも
-    /// しれないので記録し、作業は続けません（空を返す）。
+    /// しれないので記録し、作業は続けません（空を返す）。マスターが答えた確認は、断っても人の取り消しではないので、
+    /// 作業を続けます。
     pub(crate) fn answered_work(&mut self, index: usize, answered: &Answered) -> String {
         let agent = &self.agents[index];
         let (origin, card, in_chat) = match answered {
@@ -486,7 +538,10 @@ impl Core {
             }
             Answered::Permission(
                 _,
-                PermissionAnswer::Allow | PermissionAnswer::AllowForSession,
+                PermissionAnswer::Allow
+                | PermissionAnswer::AllowForSession
+                | PermissionAnswer::ByMaster { .. }
+                | PermissionAnswer::Withdrawn { .. },
             ) => work,
             Answered::Permission(pending, answer) => {
                 let action = permission_plain(&pending.detail.redacted());
@@ -555,8 +610,15 @@ impl Core {
         let delivered = agent.is_some() || matches!(reply, CardReply::Dismiss);
         let reason = match &reply {
             CardReply::Permission(PermissionAnswer::Deny(reason)) => reason.clone(),
+            CardReply::Permission(
+                PermissionAnswer::ByMaster { reason, .. } | PermissionAnswer::Withdrawn { reason },
+            ) => Some(reason.clone()),
             _ => None,
         };
+        let by_master = matches!(
+            reply,
+            CardReply::Permission(PermissionAnswer::ByMaster { .. })
+        );
         card.answered = Some(crate::card::CardAnswer {
             at,
             text,
@@ -565,6 +627,7 @@ impl Core {
             closed: false,
             delivered: Some(delivered),
             reason,
+            by_master,
         });
         let card = card.clone();
         self.save_channel(index);
@@ -598,6 +661,7 @@ impl Core {
                     origin,
                     card: card_ref,
                     skill_call,
+                    to_master: card.to_master,
                 }),
                 answer,
             ),
@@ -628,6 +692,11 @@ pub(crate) enum CardReply {
 pub(crate) fn declines(reply: &CardReply) -> bool {
     matches!(
         reply,
-        CardReply::Dismiss | CardReply::Permission(PermissionAnswer::Deny(_))
+        CardReply::Dismiss
+            | CardReply::Permission(
+                PermissionAnswer::Deny(_)
+                    | PermissionAnswer::ByMaster { allowed: false, .. }
+                    | PermissionAnswer::Withdrawn { .. }
+            )
     )
 }

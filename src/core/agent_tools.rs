@@ -1178,7 +1178,7 @@ impl Core {
         crate::peers::cap(text)
     }
 
-    /// メンバーの確認への答えの依頼を、そのチャンネルのマスターに新しい依頼として届けます。マスターが作業中なら
+    /// 確認への答えの依頼を、そのチャンネルのマスターに新しい依頼として届けます（マスター自身の操作の確認も届ける）。マスターが作業中なら
     /// 届けずに `Busy` を返します（並べない。`master_ask::MasterLine::deliver` の前提）。
     pub(crate) fn deliver_master_ask(
         &mut self,
@@ -1199,7 +1199,6 @@ impl Core {
                     .iter()
                     .position(|agent| agent.key == channel.master && !agent.archived)
             })
-            .filter(|&master| master != index)
             // 届ける前に（中止・アーカイブで）片付けられた確認は、届けない。
             .filter(|_| desk.is_waiting(id))
             .ok_or(Unavailable::NoMaster)?;
@@ -1211,11 +1210,11 @@ impl Core {
             return Err(Unavailable::Busy);
         }
         // 受け箱を止めている間（アップデートの区切り・利用枠の再開などを待つ間）は、手の空いたマスターにも届けない（受け箱に
-        // 積むと、人に回したあとで古い確認が届く）。人に回して、カードで答えてもらう。
+        // 積むと、聞く側があきらめたあとで古い確認が届く）。確認は、あとで `core/late_asks.rs` が届け直す。
         if self.inbox_held(master) {
             return Err(Unavailable::Stopped);
         }
-        // 会話を読めないマスターにも届けない（受け箱に残すと、人に回したあとで古い確認が届く）。
+        // 会話を読めないマスターにも届けない（受け箱に残すと、聞く側があきらめたあとで古い確認が届く）。
         if self.unread_stall(master, shown.now).is_some() {
             return Err(Unavailable::Stopped);
         }

@@ -464,7 +464,7 @@ impl Core {
                                     || self.start_mcp_connect(current))
                             {
                                 // つなぎが起動の確認のカードで止まっているなら、「つないでいます」でなく、答えるよう知らせる。
-                                let key = if self.agents[current].pending_permission.is_some() {
+                                let key = if self.agents[current].waits_for_permission() {
                                     "mcp_prompt_answer_card"
                                 } else {
                                     "mcp_prompt_connecting"

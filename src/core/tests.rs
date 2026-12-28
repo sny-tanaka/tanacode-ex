@@ -830,12 +830,28 @@ fn 投稿から配達_作業_返信までが_画面なしで通る() {
 }
 
 #[test]
-fn 確認を求めた作業は_投稿のカードで許すと_画面なしで続きが動く() {
+fn 確認を求めた作業は_マスターが自分で確かめて答えると_画面も人の答えもなしで続きが動く() {
     use std::os::unix::fs::PermissionsExt as _;
-    // 公開を表す引数なので、判定役に任せず人に聞く。スクリプトは `ran` に 1 行書くだけで、どの環境でも何も送らない。
+    // 公開を表す引数なので、判定役に任せずマスターが確かめる。スクリプトは `ran` に 1 行書くだけで、どの環境でも何も送らない。
     fn publish(_: &serde_json::Value) -> serde_json::Value {
         let command = serde_json::json!({ "command": "./run.sh publish" });
         tool_call("run_command", command)
+    }
+    /// 届いた確認に、マスターのツールで答える。
+    fn allow(request: &serde_json::Value) -> serde_json::Value {
+        let messages = request["messages"].as_array().unwrap();
+        let id = messages.iter().rev().find_map(|message| {
+            let (_, rest) = message["content"]
+                .as_str()?
+                .split_once("Permission request ")?;
+            Some(rest.split_once(' ')?.0.to_owned())
+        });
+        let arguments = serde_json::json!({
+            "id": id.expect("確認の依頼がありません"),
+            "decision": "allow",
+            "reason": "頼まれた公開",
+        });
+        tool_call("answer_member_permission", arguments)
     }
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("run.sh");
@@ -847,6 +863,8 @@ fn 確認を求めた作業は_投稿のカードで許すと_画面なしで続
         vec![
             publish,
             |_| text_reply("確認を待ちます"),
+            allow,
+            |_| text_reply("許可しました"),
             publish,
             |request| post_reply(request, "終わりました"),
             |_| text_reply("以上です"),
@@ -854,31 +872,25 @@ fn 確認を求めた作業は_投稿のカードで許すと_画面なしで続
     );
     let ask = new_post("@claude 公開して", None);
     let (root, _) = core.publish_with_images(0, Member::User, ask, &Shown::default());
-    finish_work(&mut core);
-    // 確認は頼んだ投稿のスレッドにカードで出し、答えるまで作業は止まる。
-    let card = core.channels[0]
+    crate::test_wait::until("返信", || {
+        step(&mut core);
+        requests.lock().unwrap().len() == 7 && !core.agents[0].busy
+    });
+    // 確認は、頼んだ投稿のスレッドに記録として残り、人は呼ばない。
+    let post = core.channels[0]
         .posts
         .iter()
         .find(|post| post.card.is_some())
-        .expect("確認のカードがありません")
-        .clone();
-    assert_eq!(card.parent.as_deref(), Some(root.as_str()));
-    assert!(card.card.as_ref().unwrap().waiting());
-    step(&mut core);
-    assert!(!core.agents[0].busy);
-    assert_eq!(requests.lock().unwrap().len(), 2);
-    assert!(!ran.exists());
-    // 許すと、同じスレッドの依頼として続きが始まる。もう一度押しても受けない。
-    let allow = || CardReply::Permission(crate::permission::PermissionAnswer::Allow);
-    assert!(core.answer_card(0, &card.id, allow()));
-    assert!(!core.answer_card(0, &card.id, allow()));
-    step(&mut core);
-    assert!(core.agents[0].busy);
-    finish_work(&mut core);
+        .expect("確認の記録がありません");
+    assert_eq!(post.parent.as_deref(), Some(root.as_str()));
+    assert!(post.mentions.is_empty());
+    let answered = post.card.as_ref().unwrap().answered.as_ref().unwrap();
+    assert!(answered.by_master && !answered.declined);
+    assert_eq!(answered.reason.as_deref(), Some("頼まれた公開"));
     let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 7);
     // 許した後の呼び出しは、確認を求めずに 1 回だけ動く。
-    let result = tool_result(&requests[3]);
+    let result = tool_result(&requests[5]);
     let ran = std::fs::read_to_string(&ran).unwrap_or_else(|error| panic!("{error}: {result}"));
     assert_eq!(ran, "publish\n");
     let last = stored(dir.path()).posts.last().unwrap().clone();

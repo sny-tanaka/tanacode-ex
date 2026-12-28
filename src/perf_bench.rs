@@ -594,6 +594,7 @@ fn perf_bench_idle() {
     );
     harness.state_mut().core.agents[waiting].pending_permission =
         Some(std::sync::Arc::new(crate::core::PendingPermission {
+            to_master: false,
             number: 1,
             agent: "x".to_owned(),
             description: None,

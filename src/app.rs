@@ -23797,6 +23797,7 @@ mod tests {
                 arguments: Default::default(),
             },
             UiEvent::Permission(PermissionRequest {
+                late: None,
                 master_note: None,
                 route: crate::delegation::Route::AskMaster(
                     crate::delegation::Risk::OutsideWorktree,
@@ -24136,6 +24137,7 @@ mod tests {
         };
         let master = app.core.channels[0].master.clone();
         app.core.channels[0].posts[5].card = Some(Card {
+            to_master: false,
             agent: master.clone(),
             label: String::new(),
             origin: None,
@@ -24679,6 +24681,7 @@ mod tests {
         let mut app = empty_app(true, dir.path());
         app.select_agent(0);
         app.core.agents[0].pending_permission = Some(Arc::new(PendingPermission {
+            to_master: false,
             number: 1,
             agent: "x".to_owned(),
             description: None,
@@ -26651,6 +26654,7 @@ mod tests {
         assert_eq!(harness.state().agent_state(0), Activity::Browser);
         // 許可を待っている間にブラウザの頼みも来ていたら、確認待ちを先に出す。
         harness.state_mut().core.agents[0].pending_permission = Some(Arc::new(PendingPermission {
+            to_master: false,
             number: 1,
             agent: "x".to_owned(),
             description: None,
@@ -27361,6 +27365,7 @@ mod tests {
         let master = app.core.channels[0].master.clone();
         let member = app.core.agents[1].key.clone();
         let card = Card {
+            to_master: false,
             agent: member.clone(),
             label: app.core.agents[1].name.clone(),
             origin: None,
@@ -27615,6 +27620,7 @@ mod tests {
                 ),
                 skill_call: None,
                 master_note: None,
+                late: None,
                 answer: oneshot::channel().0,
             })
         };
@@ -27748,6 +27754,7 @@ mod tests {
         app.select_agent(1);
         let (answer, _answered) = oneshot::channel();
         let request = PermissionRequest {
+            late: None,
             master_note: None,
             skill_call: None,
             agent: "a".to_owned(),
@@ -28223,6 +28230,7 @@ mod tests {
             let post = app.core.channels[0].post(Member::User, String::new(), None, vec![]);
             let found = app.core.channels[0].posts.iter_mut().find(|p| p.id == post);
             found.unwrap().card = Some(crate::card::Card {
+                to_master: false,
                 agent,
                 label: "Claude Code".to_owned(),
                 origin: None,
@@ -28292,6 +28300,7 @@ mod tests {
             let request = || {
                 let (answer, _answered) = oneshot::channel();
                 PermissionRequest {
+                    late: None,
                     master_note: None,
                     route: crate::delegation::Route::AskMaster(
                         crate::delegation::Risk::OutsideWorktree,
@@ -28358,6 +28367,7 @@ mod tests {
         let request = || {
             let (answer, _answered) = oneshot::channel();
             PermissionRequest {
+                late: None,
                 master_note: None,
                 route: crate::delegation::Route::AskMaster(
                     crate::delegation::Risk::OutsideWorktree,
@@ -28437,6 +28447,7 @@ mod tests {
                     PermissionAnswer::Deny(None)
                 };
                 let pending = PendingPermission {
+                    to_master: false,
                     number: 1,
                     agent: "agent".to_owned(),
                     description: None,
@@ -28481,6 +28492,8 @@ mod tests {
             app.invite_new_agent(0, None, None);
             app.core.agents[index].origin_post = Some((channel.clone(), root.clone()));
         }
+        // マスターは作業中のままにして、待っている確認に答えさせない。
+        app.core.agents[0].busy = true;
         // 依頼の頭のつなぎを 1 回動かし、聞かずに起動を試したか（起こせないサーバーなので、失敗が残る）を返す。
         let starts = |app: &mut TanacodeApp, index: usize| {
             let (folder, connection, model) = app.core.launch_connection(index).unwrap();
@@ -28497,9 +28510,11 @@ mod tests {
             if !matches!(state(app), mcp::ServerState::Denied) {
                 app.core.agents[index].mcp.retry("s");
             }
-            let (env, _) =
+            let (mut env, _) =
                 app.core
                     .launch_env(index, folder.clone(), (&connection, model), None, "");
+            let answers = env.master_answers.as_mut().unwrap();
+            answers.timeout = std::time::Duration::from_millis(20);
             let task = app
                 .core
                 .rt
@@ -28527,6 +28542,7 @@ mod tests {
             .expect("起動のカード");
         let answer = |app: &mut TanacodeApp, index: usize, answer: PermissionAnswer| {
             let pending = PendingPermission {
+                to_master: false,
                 number: 1,
                 agent: "agent".to_owned(),
                 description: None,
@@ -28559,6 +28575,331 @@ mod tests {
         for index in 1..=3 {
             assert!(starts(&mut app, index), "{index}");
         }
+        // マスターの答えは、確認を出したエージェントにだけ効く。
+        let dir = workspace();
+        std::fs::copy(
+            app.core.channels[0]
+                .workspace
+                .as_ref()
+                .unwrap()
+                .join(".mcp.json"),
+            dir.path().join(".mcp.json"),
+        )
+        .unwrap();
+        for index in 1..=3 {
+            app.core.agents[index].workspace = Some(dir.path().to_path_buf());
+            assert!(!starts(&mut app, index), "{index}");
+        }
+        let by_master = |allowed| PermissionAnswer::ByMaster {
+            allowed,
+            reason: "x".to_owned(),
+        };
+        answer(&mut app, 1, by_master(true));
+        assert!(starts(&mut app, 1));
+        assert!(!starts(&mut app, 2));
+        answer(&mut app, 2, by_master(false));
+        assert!(!starts(&mut app, 2));
+        assert!(starts(&mut app, 1));
+        assert!(!starts(&mut app, 3));
+    }
+
+    /// メンバーの取り消せない操作の確認を、手の空いたマスターが答えるカードにする。チャンネルの投稿から頼まれた作業なら
+    /// スレッドに、そうでなければ会話にカードが出る。
+    fn late_permission(app: &mut TanacodeApp, command: &str) {
+        late_permission_of(app, 1, command);
+    }
+
+    /// `late_permission` を、エージェント `index` の確認として出す。
+    fn late_permission_of(app: &mut TanacodeApp, index: usize, command: &str) {
+        let detail = PermissionDetail::Command {
+            command: command.to_owned(),
+            timeout_secs: 60,
+            background: false,
+        };
+        let kind = crate::irreversible::Irreversible::RewriteRemote;
+        let answers = app.core.master_answers_for(index).unwrap();
+        let material = crate::master_ask::AskMaterial {
+            denied_by_user: false,
+            member: answers.member,
+            from_master: index == 0,
+            task: "整理".to_owned(),
+            task_from: Default::default(),
+            user_words: Default::default(),
+            channel: answers.channel,
+            purpose: None,
+            subject: crate::master_ask::Subject::Permission {
+                detail: detail.clone(),
+                risk: crate::delegation::Risk::Irreversible(kind),
+                origin: Default::default(),
+            },
+        };
+        let (answer, _wait) = oneshot::channel();
+        app.core.agents[index]
+            .tx
+            .send(UiEvent::Permission(PermissionRequest {
+                late: Some(Box::new(crate::master_ask::LateAsk {
+                    material,
+                    work: Default::default(),
+                    added: Default::default(),
+                })),
+                master_note: None,
+                route: crate::delegation::Route::AskHuman(kind),
+                agent: "Claude".to_owned(),
+                description: None,
+                detail,
+                skill_call: None,
+                answer,
+            }))
+            .unwrap();
+        app.handle_events(1.0);
+    }
+
+    /// マスターに届いた、いちばん新しい確認の ID。
+    fn asked_id(app: &TanacodeApp) -> Option<String> {
+        app.core.agents[0].items.iter().rev().find_map(|item| {
+            let ChatItem::Mention { text, .. } = item else {
+                return None;
+            };
+            let id = text.strip_prefix("Permission request ")?;
+            Some(id.split(' ').next()?.to_owned())
+        })
+    }
+
+    /// マスターが確認 `id` に答える。
+    fn master_says(app: &TanacodeApp, id: &str, decision: &str) -> crate::tools::ToolResult {
+        app.core.agents[0]
+            .desk
+            .answer(&serde_json::json!({"id": id, "decision": decision, "reason": "古いブランチ"}))
+    }
+
+    #[test]
+    fn 待っている確認には_手の空いたマスターが答え_人に知らせずにメンバーに届く() {
+        for allowed in [true, false] {
+            let dir = workspace();
+            let mut app = empty_app(true, dir.path());
+            let root = channel_request(&mut app, "整理して");
+            app.core.agents[0].busy = true;
+            late_permission(&mut app, "git push --force");
+            let card = app.core.channels[0].replies(&root).last().unwrap().clone();
+            // 記録としてスレッドに出すだけで、人を呼ばず、対応待ちにも数えない。
+            let shown = card.card.as_ref().unwrap();
+            assert!(shown.waiting() && shown.to_master && !shown.waits_for_human());
+            assert_eq!(crate::inbox::waiting_card(&card), None);
+            assert!(
+                card.mentions.is_empty() && !card.text.contains('@'),
+                "{}",
+                card.text
+            );
+            assert_eq!(
+                app.core.channels[0].unread_mentions(channel::ReadPlace::Thread(&root)),
+                0
+            );
+            // 同じ確認を繰り返しても、カードは増えない。
+            late_permission(&mut app, "git push --force");
+            assert_eq!(app.core.late_cards.len(), 1);
+            // 作業中のマスターには聞かず、手が空いたらすぐ聞く。
+            assert_eq!(asked_id(&app), None);
+            app.core.agents[0].tx.send(UiEvent::Finished).unwrap();
+            app.handle_events(2.0);
+            let id = asked_id(&app).expect("マスターに聞く");
+            assert!(app.core.agents[0].busy);
+            assert!(!master_says(&app, &id, if allowed { "allow" } else { "deny" }).is_error);
+            app.handle_events(3.0);
+            // カードは、マスターが答えた記録になる。
+            let post = app.core.channels[0].find(&card.id).unwrap();
+            let answered = post.card.as_ref().unwrap().answered.clone().unwrap();
+            assert!(answered.by_master);
+            assert_eq!(answered.declined, !allowed);
+            assert_eq!(answered.reason.as_deref(), Some("古いブランチ"));
+            assert!(answered.text.starts_with(if allowed {
+                "チャンネルマスターが許可しました"
+            } else {
+                "チャンネルマスターが許可しませんでした"
+            }));
+            // メンバーには、人ではなくマスターの答えとして、元の作業の続きで届く。
+            let agent = &app.core.agents[1];
+            let delivery = agent.inbox.front().expect("答えが受け箱の先頭に入る");
+            assert!(
+                delivery
+                    .prompt
+                    .contains("The channel master, answering for the user")
+            );
+            assert!(delivery.prompt.contains("古いブランチ") != allowed);
+            assert!(matches!(delivery.reason, store::DeliveryReason::Allowed(_)));
+            let granted = agent
+                .permissions
+                .lock()
+                .unwrap()
+                .has_grant(&PermissionDetail::Command {
+                    command: "git push --force".to_owned(),
+                    timeout_secs: 60,
+                    background: false,
+                });
+            assert_eq!(granted, allowed);
+            assert!(app.core.late_cards.is_empty());
+        }
+    }
+
+    #[test]
+    fn 会話に出したカードにもマスターが答え_人が先に答えたらマスターの答えは使わない() {
+        for human_first in [false, true] {
+            let dir = workspace();
+            let mut app = empty_app(true, dir.path());
+            app.invite_new_agent(0, None, None);
+            app.core.agents[1].busy = true;
+            late_permission(&mut app, "git push --force");
+            // 手の空いたマスターには、カードを出した回に聞く。
+            let id = asked_id(&app).expect("マスターに聞く");
+            assert!(app.core.agents[1].pending_permission.is_some());
+            // 人の対応待ちには数えない。
+            assert!(!app.core.agents[1].waits_for_human());
+            assert_eq!(app.core.awaiting_agents().count(), 0);
+            if human_first {
+                app.core.agents[1].answer_shown_permission(PermissionAnswer::Deny(None));
+                app.handle_events(2.0);
+                assert!(master_says(&app, &id, "allow").is_error);
+            } else {
+                assert!(!master_says(&app, &id, "allow").is_error);
+                app.handle_events(2.0);
+            }
+            app.handle_events(3.0);
+            let agent = &app.core.agents[1];
+            assert!(agent.pending_permission.is_none());
+            let prompt = &agent.inbox.front().unwrap().prompt;
+            assert_eq!(
+                prompt.contains("The channel master"),
+                !human_first,
+                "{prompt}"
+            );
+            assert!(app.core.late_cards.is_empty());
+        }
+    }
+
+    /// 取り下げられた確認が、エージェント `index` に「呼び直せば、またマスターに聞く」と伝わったか。
+    fn withdrawn(app: &TanacodeApp, index: usize) -> bool {
+        let agent = &app.core.agents[index];
+        let told = agent.inbox.iter().any(|delivery| {
+            delivery
+                .prompt
+                .contains("closed without an answer from the channel master")
+                && delivery.grant.is_none()
+        });
+        told && agent.pending_permission.is_none() && app.core.late_cards.is_empty()
+    }
+
+    #[test]
+    fn マスターが答えない確認は_3_回まで聞き直し_人に回さずに理由を添えて取り下げる() {
+        // 答えずに終えるか、読めない答えを返す。
+        for malformed in [false, true] {
+            let dir = workspace();
+            let mut app = empty_app(true, dir.path());
+            app.invite_new_agent(0, None, None);
+            app.core.agents[1].busy = true;
+            late_permission(&mut app, "git push --force");
+            let mut asked = vec![asked_id(&app).unwrap()];
+            for _ in 0..5 {
+                if malformed {
+                    master_says(&app, asked.last().unwrap(), "ask_human");
+                }
+                app.core.agents[0].tx.send(UiEvent::Finished).unwrap();
+                app.handle_events(2.0);
+                app.handle_events(2.0);
+                asked.push(asked_id(&app).unwrap());
+            }
+            asked.dedup();
+            assert_eq!(asked.len(), 3);
+            assert!(!app.core.agents[0].busy);
+            assert!(withdrawn(&app, 1));
+        }
+        // 人がマスターを止めたら、聞き直さずに取り下げる。
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        app.invite_new_agent(0, None, None);
+        app.core.agents[1].busy = true;
+        late_permission(&mut app, "git push --force");
+        let id = asked_id(&app).unwrap();
+        app.core.agents[0].tx.send(UiEvent::Cancelled).unwrap();
+        app.handle_events(2.0);
+        app.handle_events(3.0);
+        assert_eq!(asked_id(&app), Some(id));
+        assert!(withdrawn(&app, 1));
+        // マスターがいなければ、聞けないまま待たせずに取り下げる。
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        app.invite_new_agent(0, None, None);
+        app.core.agents[1].busy = true;
+        app.core.agents[0].archived = true;
+        late_permission(&mut app, "git push --force");
+        app.handle_events(2.0);
+        assert!(withdrawn(&app, 1));
+    }
+
+    #[test]
+    fn マスター自身の確認は_作業のあとでマスターが自分で確かめる() {
+        let dir = workspace();
+        let mut app = empty_app(true, dir.path());
+        app.core.agents[0].busy = true;
+        late_permission_of(&mut app, 0, "git push --force");
+        assert!(!app.core.agents[0].waits_for_human());
+        // 作業の間は聞かない。
+        assert_eq!(asked_id(&app), None);
+        app.core.agents[0].tx.send(UiEvent::Finished).unwrap();
+        app.handle_events(2.0);
+        let id = asked_id(&app).expect("自分に聞く");
+        assert!(!master_says(&app, &id, "allow").is_error);
+        app.handle_events(3.0);
+        app.handle_events(3.0);
+        let agent = &app.core.agents[0];
+        assert!(agent.pending_permission.is_none() && app.core.late_cards.is_empty());
+        let delivery = agent.inbox.front().expect("答えが受け箱に入る");
+        assert!(delivery.prompt.contains("allowed the operation"));
+        assert!(delivery.grant.is_some());
+    }
+
+    #[test]
+    fn 開き直したら_マスターの答えを待っていた確認を取り下げ_人のカードは残す() {
+        let dir = workspace();
+        let data = tempfile::tempdir().unwrap();
+        let mut app = open_store(dir.path(), data.path());
+        let root = channel_request(&mut app, "整理して");
+        app.core.agents[0].busy = true;
+        late_permission(&mut app, "git push --force");
+        let posted = app.core.channels[0].replies(&root).last().unwrap().clone();
+        assert!(posted.card.as_ref().unwrap().to_master);
+        // 以前のバージョンが人に出したカード。
+        let agent = app.core.agents[1].key.clone();
+        let mut old = posted.card.clone().unwrap();
+        old.to_master = false;
+        let old = app.core.channels[0].post_card(
+            Member::Agent(agent.clone()),
+            "確認".to_owned(),
+            Some(root),
+            vec![Member::User],
+            old,
+        );
+        app.core.save_channel(0);
+        drop(app);
+        let mut app = open_store(dir.path(), data.path());
+        let card = |app: &TanacodeApp, id: &str| {
+            let post = app.core.channels[0].find(id).unwrap();
+            post.card.clone().unwrap()
+        };
+        let waiting = card(&app, &posted.id);
+        assert!(waiting.waiting() && waiting.to_master);
+        // 開き直すと、エージェントの並びは変わることがある。
+        let index = app.core.agent_index(&agent).unwrap();
+        app.core.agents[index].busy = true;
+        app.handle_events(1.0);
+        app.handle_events(1.0);
+        let answered = card(&app, &posted.id).answered.expect("取り下げた");
+        assert!(answered.declined && !answered.by_master);
+        assert!(
+            answered.text.contains("取り下げました"),
+            "{}",
+            answered.text
+        );
+        assert!(withdrawn(&app, index));
+        assert!(card(&app, &old).waits_for_human());
     }
 
     #[test]
@@ -28571,6 +28912,7 @@ mod tests {
         app.core.agents[1]
             .tx
             .send(UiEvent::Permission(PermissionRequest {
+                late: None,
                 master_note: None,
                 route: crate::delegation::Route::AskMaster(
                     crate::delegation::Risk::OutsideWorktree,
@@ -28610,6 +28952,7 @@ mod tests {
             .tx
             .send(UiEvent::Permission(PermissionRequest {
                 master_note: None,
+                late: None,
                 route: crate::delegation::Route::AskMaster(
                     crate::delegation::Risk::OutsideWorktree,
                 ),
@@ -28796,6 +29139,7 @@ mod tests {
         app.core.agents[0]
             .tx
             .send(UiEvent::Permission(PermissionRequest {
+                late: None,
                 master_note: None,
                 route: crate::delegation::Route::AskMaster(
                     crate::delegation::Risk::OutsideWorktree,
@@ -28903,6 +29247,7 @@ mod tests {
             app.core.agents[index]
                 .tx
                 .send(UiEvent::Permission(PermissionRequest {
+                    late: None,
                     master_note: None,
                     route: crate::delegation::Route::AskMaster(
                         crate::delegation::Risk::OutsideWorktree,
@@ -28969,6 +29314,7 @@ mod tests {
         app.agent()
             .tx
             .send(UiEvent::Permission(PermissionRequest {
+                late: None,
                 master_note: None,
                 route: crate::delegation::Route::AskMaster(
                     crate::delegation::Risk::OutsideWorktree,
@@ -29195,6 +29541,7 @@ mod tests {
                 ),
                 skill_call: None,
                 master_note: None,
+                late: None,
                 answer,
             }))
             .unwrap();
@@ -29274,6 +29621,7 @@ mod tests {
                     ),
                     skill_call: None,
                     master_note: None,
+                    late: None,
                     answer,
                 }))
                 .unwrap();
@@ -29376,6 +29724,7 @@ mod tests {
         app.core.agents[index]
             .tx
             .send(UiEvent::Permission(PermissionRequest {
+                late: None,
                 master_note: None,
                 route: crate::delegation::Route::AskMaster(
                     crate::delegation::Risk::OutsideWorktree,
@@ -31940,6 +32289,7 @@ mod tests {
     ) {
         app.agent_mut().answered.push(Answered::Permission(
             Arc::new(PendingPermission {
+                to_master: false,
                 number: 1,
                 agent: "agent".to_owned(),
                 description: None,
@@ -32018,6 +32368,7 @@ mod tests {
                 0,
                 Answered::Permission(
                     Arc::new(PendingPermission {
+                        to_master: false,
                         number: 1,
                         agent: "agent".to_owned(),
                         description: None,
@@ -32073,6 +32424,7 @@ mod tests {
         let mut app = empty_app(true, dir.path());
         // ほかの確認のカードが答えを待っている。
         app.agent_mut().pending_permission = Some(Arc::new(PendingPermission {
+            to_master: false,
             number: 1,
             agent: "agent".to_owned(),
             description: None,
@@ -32390,6 +32742,7 @@ mod tests {
         // モデルの `use_skill` の前処理のカード: 許しはその呼び出しに結び、モデルの呼び出しには入れない。
         app.agent_mut().answered.push(Answered::Permission(
             Arc::new(PendingPermission {
+                to_master: false,
                 number: 1,
                 agent: "agent".to_owned(),
                 description: None,
@@ -32410,6 +32763,7 @@ mod tests {
         app.agent_mut().finish_run(2.0);
         app.agent_mut().answered.push(Answered::Permission(
             Arc::new(PendingPermission {
+                to_master: false,
                 number: 1,
                 agent: "agent".to_owned(),
                 description: None,
@@ -32762,6 +33116,7 @@ mod tests {
         // 開いたときのつなぎが、起動の確認のカードを出して待っている。
         app.agent_mut().mcp_connecting = true;
         app.agent_mut().pending_permission = Some(Arc::new(PendingPermission {
+            to_master: false,
             number: 1,
             agent: "agent".to_owned(),
             description: None,
@@ -32882,6 +33237,7 @@ mod tests {
             route: crate::delegation::Route::AskMaster(crate::delegation::Risk::OutsideWorktree),
             skill_call: None,
             master_note: None,
+            late: None,
             answer: oneshot::channel().0,
         })
     }
@@ -37021,6 +37377,7 @@ mod tests {
         };
         // チャンネルマスターの記録（メンションの記録は無い）を出したあと、前の名前を別のエージェントが名乗る
         let card = crate::card::Card {
+            to_master: false,
             agent: coder.clone(),
             label: "coder".to_owned(),
             origin: None,
@@ -37627,6 +37984,7 @@ mod tests {
         app.invite_new_agent(0, None, None);
         app.core.agents[1].origin_post = None;
         app.core.agents[1].pending_permission = Some(Arc::new(PendingPermission {
+            to_master: false,
             number: 1,
             agent: "Ollama · sub-model".to_owned(),
             description: Some("テストを動かします".to_owned()),
@@ -50568,6 +50926,7 @@ mod tests {
                 |post| post.id == "p-5",
                 |post| {
                     post.card = Some(crate::card::Card {
+                        to_master: false,
                         agent: "x".to_owned(),
                         label: String::new(),
                         origin: None,
@@ -50580,6 +50939,7 @@ mod tests {
                             closed: false,
                             delivered: None,
                             reason: None,
+                            by_master: false,
                         }),
                     });
                     true
@@ -55149,8 +55509,8 @@ mod tests {
     }
 
     #[test]
-    fn マスターに確認を任せる材料はメンバーにいつも渡り_マスターとアーカイブしたチャンネルには渡さない()
-     {
+    fn マスターに確認を任せる材料はマスターも含めていつも渡り_アーカイブしたチャンネルには渡さない()
+    {
         let dir = workspace();
         let mut app = ollama_app(dir.path());
         app.invite_new_agent(0, None, None);
@@ -55159,15 +55519,16 @@ mod tests {
         assert_eq!(answers.member, app.core.agents[1].name);
         assert_eq!(answers.channel, app.core.channels[0].name);
         assert_eq!(answers.timeout, crate::master_ask::ASK_TIMEOUT);
-        // マスター自身には渡さない（マスターにマスターを聞かない）。
-        assert!(app.core.master_answers_for(0).is_none());
+        // マスター自身にも、自分の受付が渡る（自分の操作も、人ではなくマスターが確かめる）。
+        let own = app.core.master_answers_for(0).expect("マスターにも渡る");
+        assert!(own.desk.same_as(&app.core.agents[0].desk));
         // アーカイブしたチャンネルのメンバーにも渡さない。
         app.core.channels[0].archived = true;
         assert!(app.core.master_answers_for(1).is_none());
     }
 
     #[test]
-    fn チャンネルマスターを交代すると役目が移り_前のマスターの待ちは交代を理由に人に出す() {
+    fn チャンネルマスターを交代すると役目が移り_前のマスターの待ちは交代を理由に片付く() {
         use crate::master_ask::Fallback;
         let dir = workspace();
         let mut app = ollama_app(dir.path());
@@ -55206,9 +55567,11 @@ mod tests {
         assert_eq!(app.core.mastered_channel(0), None);
         assert!(app.core.master_prompt(1).is_some());
         assert!(app.core.master_prompt(0).is_none());
-        assert!(app.core.master_answers_for(1).is_none());
-        assert!(app.core.master_answers_for(0).is_some());
-        // 前のマスターの受付で待っていた確認は、交代を理由に人に出る。
+        for index in [0, 1] {
+            let answers = app.core.master_answers_for(index).unwrap();
+            assert!(answers.desk.same_as(&app.core.agents[1].desk));
+        }
+        // 前のマスターの受付で待っていた確認は、交代を理由に片付く（次のマスターに聞き直す）。
         assert_eq!(waiting.try_recv(), Ok(Err(Fallback::MasterReplaced)));
         assert!(!old_desk.is_waiting("q1"));
         // 前のマスターに操作が出て、戻せる。前のマスターはふつうのメンバーなので、アーカイブもできる。
@@ -57024,11 +57387,6 @@ mod tests {
         // 並べない（Busy なら届いていない）。
         assert!(app.core.agents[0].inbox.is_empty());
         app.core.agents[0].busy = false;
-        // マスター自身からの依頼は届けない。
-        assert_eq!(
-            app.deliver_master_ask(0, &desk, "q1", "x".to_owned(), 0.0),
-            Err(Unavailable::NoMaster)
-        );
         // 聞く側が待っている受付が今のマスターのものでなければ（マスターが交代したか、作り直された）届けず、
         // 「交代した」を理由にする。
         let stale = crate::master_ask::MasterDesk::default();
@@ -57174,6 +57532,7 @@ mod tests {
                 0,
                 Answered::Permission(
                     Arc::new(PendingPermission {
+                        to_master: false,
                         number: 1,
                         agent: "agent".to_owned(),
                         description: None,
@@ -57476,6 +57835,7 @@ mod tests {
                     ),
                     skill_call: None,
                     master_note: Some(note),
+                    late: None,
                     answer,
                 },
                 &l,
@@ -59667,6 +60027,7 @@ mod tests {
     fn 上を見ているとき_人がその場で送った物だけが_会話を一番下へ動かす() {
         type Act = fn(&mut TanacodeApp);
         let command = || PendingPermission {
+            to_master: false,
             number: 1,
             agent: "x".to_owned(),
             description: None,
@@ -59981,6 +60342,7 @@ mod tests {
             }
             app.core.channels[index].post(master, "asked".to_owned(), parent, vec![]);
             app.core.channels[index].posts.last_mut().unwrap().card = Some(crate::card::Card {
+                to_master: false,
                 agent: String::new(),
                 label: "Claude Code".to_owned(),
                 origin: None,
@@ -60001,6 +60363,7 @@ mod tests {
                     closed: false,
                     delivered: None,
                     reason: None,
+                    by_master: false,
                 }),
             });
             if in_thread {
@@ -60036,6 +60399,7 @@ mod tests {
             let mut app = empty_app(false, dir.path());
             app.select_agent(0);
             app.agent_mut().pending_permission = Some(Arc::new(PendingPermission {
+                to_master: false,
                 number: 1,
                 agent: "x".to_owned(),
                 description: None,

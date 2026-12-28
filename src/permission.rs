@@ -359,10 +359,25 @@ pub(crate) enum PermissionAnswer {
     AllowForSession,
     /// 断る。理由があればモデルに伝える。
     Deny(Option<String>),
+    /// 手の空いたチャンネルマスターが、待っていた確認に答えた。許しは今回だけ。
+    ByMaster { allowed: bool, reason: String },
+    /// チャンネルマスターの答えを得られなかったので、理由を添えて確認を取り下げた（必要なら、エージェントが呼び直す）。
+    Withdrawn { reason: String },
     /// カードを出した（同じ確認がすでに出ていた場合も）。答えはあとで届く。
     Pending,
     /// ほかの確認がまだ答えを待っているので、出さなかった。
     Busy,
+}
+
+impl PermissionAnswer {
+    /// 許した答えか。
+    pub(crate) fn allows(&self) -> bool {
+        match self {
+            Self::Allow | Self::AllowForSession => true,
+            Self::ByMaster { allowed, .. } => *allowed,
+            Self::Deny(_) | Self::Withdrawn { .. } | Self::Pending | Self::Busy => false,
+        }
+    }
 }
 
 /// 画面へ送る確認。画面は `answer` にすぐ返事をします（利用者の答えは待たない）。
@@ -380,6 +395,8 @@ pub(crate) struct PermissionRequest {
     pub route: crate::delegation::Route,
     /// チャンネルマスターに任せていて、マスターが人に回した（か、答えを使えなかった）ときの 1 行。カードに添えます。
     pub master_note: Option<crate::master_ask::MasterNote>,
+    /// チャンネルのエージェントの確認なら、手が空いたマスターに聞くための材料。あれば、人には知らせません。
+    pub late: Option<Box<crate::master_ask::LateAsk>>,
     /// このカードを出したスキルの呼び出し（スキルの本文の中のコマンドの確認のとき）。許されたら、1 回だけの許しを
     /// その呼び出しに結ぶ（モデルの `run_command` には効かせない）。
     pub skill_call: Option<SkillCall>,

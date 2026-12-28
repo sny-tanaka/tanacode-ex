@@ -19,6 +19,9 @@ pub(crate) struct Card {
     /// 頼んだとき応えていた投稿の ID（届ける文に返す場所を添えるのに使う）。
     pub origin: Option<String>,
     pub kind: CardKind,
+    /// チャンネルマスターが答える確認か（人には知らせず、人の対応待ちにも数えない）。真のときだけ保存します（以前の
+    /// バージョンのカードは人の回答を待つ）。
+    pub to_master: bool,
     /// 答えた時刻と答えの中身。まだなら `None`。
     pub answered: Option<CardAnswer>,
 }
@@ -275,8 +278,10 @@ pub(crate) struct CardAnswer {
     /// 答えが依頼したエージェントに届いたか。答えたときにエージェントが既にいなければ `Some(false)`（実行されていない）。
     /// 以前のバージョンの記録には無く、`None` として読みます。
     pub delivered: Option<bool>,
-    /// 実行許可を拒否したときに人が書いた理由。
+    /// 実行許可を拒否したときに人が書いた理由。チャンネルマスターが答えたときは、許した理由も入ります。
     pub reason: Option<String>,
+    /// 人の代わりにチャンネルマスターが答えたか。真のときだけ保存します（以前のバージョンの記録は人の回答）。
+    pub by_master: bool,
 }
 
 /// 前の版の計画の承認の、実行許可の中身の種類。
@@ -287,6 +292,10 @@ const CLOSED_KEY: &str = "closed";
 /// `CardAnswer::delivered`・`reason` の保存のキー。
 const DELIVERED_KEY: &str = "delivered";
 const REASON_KEY: &str = "reason";
+/// `Card::to_master` の保存のキー。
+const TO_MASTER_KEY: &str = "to_master";
+/// `CardAnswer::by_master` の保存のキー。
+const BY_MASTER_KEY: &str = "by_master";
 
 impl Card {
     /// まだ答えを待っているか。知らない種類・記録・前の版の計画は、答えるものではないので待っていない扱いにします。
@@ -296,6 +305,11 @@ impl Card {
                 self.kind,
                 CardKind::Unknown(_) | CardKind::MasterLog { .. } | CardKind::PastPlan { .. }
             )
+    }
+
+    /// 人の答えを待っているか（チャンネルマスターが答える確認は除く）。
+    pub(crate) fn waits_for_human(&self) -> bool {
+        self.waiting() && !self.to_master
     }
 
     /// 前の版の計画のカードで、まだ答えを待っていたものを、アプリが閉じた記録にします（`note` は閉じたわけの文）。
@@ -312,6 +326,7 @@ impl Card {
             closed: true,
             delivered: None,
             reason: None,
+            by_master: false,
         });
         true
     }
@@ -344,7 +359,7 @@ pub(crate) fn to_value(card: &Card) -> Value {
         }),
         CardKind::PastPlan { raw, .. } | CardKind::Unknown(raw) => raw.clone(),
     };
-    json!({
+    let mut value = json!({
         "agent": card.agent,
         "label": card.label,
         "origin": card.origin,
@@ -369,9 +384,16 @@ pub(crate) fn to_value(card: &Card) -> Value {
             if let Some(reason) = &answer.reason {
                 value[REASON_KEY] = json!(reason);
             }
+            if answer.by_master {
+                value[BY_MASTER_KEY] = json!(true);
+            }
             value
         }),
-    })
+    });
+    if card.to_master {
+        value[TO_MASTER_KEY] = json!(true);
+    }
+    value
 }
 
 /// 前の版のプランモードの計画の承認（`"permission"` で中身の種類が `"plan"`）なら、その本文。
@@ -450,6 +472,10 @@ pub(crate) fn from_value(value: &Value) -> Option<Card> {
                 .unwrap_or(false),
             delivered: answer.get(DELIVERED_KEY).and_then(Value::as_bool),
             reason: text(answer, REASON_KEY),
+            by_master: answer
+                .get(BY_MASTER_KEY)
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
     });
     Some(Card {
@@ -457,6 +483,10 @@ pub(crate) fn from_value(value: &Value) -> Option<Card> {
         label: text(value, "label").unwrap_or_default(),
         origin: text(value, "origin"),
         kind,
+        to_master: value
+            .get(TO_MASTER_KEY)
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         answered,
     })
 }
@@ -780,6 +810,7 @@ mod tests {
 
     fn card(kind: CardKind) -> Card {
         Card {
+            to_master: false,
             agent: "a1".to_owned(),
             label: "Ollama · qwen".to_owned(),
             origin: Some("p1".to_owned()),
@@ -954,6 +985,7 @@ mod tests {
                 closed: false,
                 delivered: None,
                 reason: None,
+                by_master: false,
             });
             assert_eq!(from_value(&to_value(&card)).as_ref(), Some(&card));
             card.answered = Some(CardAnswer {
@@ -964,6 +996,7 @@ mod tests {
                 closed: false,
                 delivered: Some(false),
                 reason: Some("まだ早い".to_owned()),
+                by_master: true,
             });
             assert_eq!(from_value(&to_value(&card)), Some(card));
         }
@@ -1003,6 +1036,7 @@ mod tests {
             closed: false,
             delivered: None,
             reason: None,
+            by_master: false,
         });
         assert_eq!(from_value(&to_value(&card)), Some(card.clone()));
         // 人が答えたカードは、閉じた印の鍵を書かない（前の版と同じ形）。
@@ -1110,6 +1144,7 @@ mod tests {
             reason: reason.map(str::to_owned),
         };
         Card {
+            to_master: false,
             agent: "a1".to_owned(),
             label: "alice".to_owned(),
             origin: None,

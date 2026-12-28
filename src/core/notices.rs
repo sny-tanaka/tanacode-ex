@@ -176,7 +176,11 @@ impl Core {
                 .iter()
                 .filter(|channel| !channel.archived)
                 .filter_map(|channel| channel.find(id))
-                .any(|post| post.card.as_ref().is_some_and(|card| card.waiting())),
+                .any(|post| {
+                    post.card
+                        .as_ref()
+                        .is_some_and(|card| card.waits_for_human())
+                }),
             Waiting::Elicitation { agent: key, id } => agent(key)
                 .and_then(|agent| agent.pending_elicitation.as_ref())
                 .is_some_and(|pending| elicitation_id(pending) == *id),

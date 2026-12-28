@@ -329,7 +329,8 @@ fn 書けなかった操作は_返事と画面への依頼の両方で失敗を�
     let delete = SettingsCommand::DeleteTemplate { id: "t".to_owned() };
     let failure = core.run(Command::Settings(delete), &mut shown).unwrap_err();
     assert_eq!(core.take_effects(), [Effect::Failure(failure)]);
-    assert!(core.templates.is_empty());
+    // 削除できなかった物は、一覧に残す。
+    assert_eq!(core.templates.len(), 1);
 }
 
 #[test]

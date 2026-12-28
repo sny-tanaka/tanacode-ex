@@ -153,7 +153,7 @@ impl Core {
             }
             ListsCommand::SaveAsTemplate { agent } => {
                 if let Some(index) = self.open_agent_index(&agent) {
-                    self.save_as_template(index);
+                    self.save_as_template(index)?;
                 }
             }
             ListsCommand::ShowArchive(kind) => {

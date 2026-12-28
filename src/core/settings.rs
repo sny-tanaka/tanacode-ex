@@ -25,24 +25,25 @@ impl Core {
         self.templates.iter().find(|template| template.id == id)
     }
 
-    /// エージェント定義を一覧に入れ（同じ ID なら置き換え）、書きます。書けなくても、開いている間は一覧に残します。
+    /// エージェント定義を保存します。書けなければ一覧を変えず、失敗を知らせます。
     pub(crate) fn save_template(&mut self, template: StoredTemplate) -> Result<(), Failure> {
-        let mut written = Ok(());
-        if let Some(db) = self.db.as_mut()
-            && let Err(error) = db.save_template(&template)
-        {
-            written = Err(self.save_failed(error));
-        }
-        self.put_template(template);
-        written
+        self.write_template(template)
+            .map_err(|error| self.fail("definition_save_failed", error))
     }
 
-    /// エージェント定義を一覧に入れます（同じ ID なら置き換え。保存は呼ぶ側）。
-    pub(in crate::core) fn put_template(&mut self, template: StoredTemplate) {
+    /// エージェント定義を書き、書けたら一覧に入れます（同じ ID なら置き換え）。失敗は知らせずに返します。
+    pub(in crate::core) fn write_template(
+        &mut self,
+        template: StoredTemplate,
+    ) -> rusqlite::Result<()> {
+        if let Some(db) = self.db.as_mut() {
+            db.save_template(&template)?;
+        }
         match self.templates.iter().position(|t| t.id == template.id) {
             Some(position) => self.templates[position] = template,
             None => self.templates.push(template),
         }
+        Ok(())
     }
 
     /// エージェント定義を削除します。作成したエージェントはそのまま残ります。

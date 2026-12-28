@@ -48,7 +48,7 @@ pub(crate) fn os_locales() -> Vec<String> {
 }
 
 /// 接続を一覧に入れます（同じ ID があれば置き換え、置き換える前の物を返す）。
-pub(in crate::core) fn upsert_connection(
+fn upsert_connection(
     connections: &mut Vec<ConnectionProfile>,
     profile: ConnectionProfile,
 ) -> Option<ConnectionProfile> {
@@ -172,16 +172,22 @@ impl Core {
             Change::CreateTemplate(template) => {
                 let name = template.name.clone();
                 written = self.save_template(template);
-                format!(
-                    "エージェント定義 {name} を作成しました。チャンネルでは create_agent の template で使えます。"
-                )
+                match &written {
+                    Ok(()) => format!(
+                        "エージェント定義 {name} を作成しました。チャンネルでは create_agent の template で使えます。"
+                    ),
+                    Err(_) => format!("エージェント定義 {name} を作成できませんでした。"),
+                }
             }
             Change::UpdateTemplate(template) => {
                 let name = template.name.clone();
                 written = self.save_template(template);
-                format!(
-                    "エージェント定義 {name} を変更しました。既に作成したエージェントは変わりません。"
-                )
+                match &written {
+                    Ok(()) => format!(
+                        "エージェント定義 {name} を変更しました。既に作成したエージェントは変わりません。"
+                    ),
+                    Err(_) => format!("エージェント定義 {name} を変更できませんでした。"),
+                }
             }
             Change::DeleteTemplate { id } => {
                 let name = self
@@ -201,27 +207,27 @@ impl Core {
                 let id = profile.id.clone();
                 let name = profile.name.clone();
                 let kind = profile.kind;
-                self.settings.connections.push(profile.clone());
-                if self.default_connection().is_none() || self.settings.provider.is_none() {
-                    self.settings.provider = Some(id.clone());
-                }
-                written = self.save_settings();
-                self.refresh_models_for(&id);
-                // 利用者がキーを入れるかログインできるよう、設定画面でその接続を開いておく。
-                self.effects
-                    .push(Effect::Settings(SettingsEffect::ConnectionAdded(
-                        id.clone(),
-                    )));
-                let next = if kind.uses_cli() {
-                    "ユーザーが、開いた設定ウインドウ（接続）のログインボタンで CLI にログインします。ログインが完了するまで、この接続は使えません。"
-                } else if kind.accepts_key() {
-                    "ユーザーが、開いた設定ウインドウ（接続）で API キーを入力します（キーはキーチェーンに保存されます）。キーが入力されるまで、この接続は使えません。"
+                written = self.save_connection_profile(profile, true);
+                if written.is_ok() {
+                    self.refresh_models_for(&id);
+                    // ユーザーがキーを入力するかログインできるよう、設定画面でその接続を開いておく。
+                    self.effects
+                        .push(Effect::Settings(SettingsEffect::ConnectionAdded(
+                            id.clone(),
+                        )));
+                    let next = if kind.uses_cli() {
+                        "ユーザーが、開いた設定ウインドウ（接続）のログインボタンで CLI にログインします。ログインが完了するまで、この接続は使えません。"
+                    } else if kind.accepts_key() {
+                        "ユーザーが、開いた設定ウインドウ（接続）で API キーを入力します（キーはキーチェーンに保存されます）。キーが入力されるまで、この接続は使えません。"
+                    } else {
+                        "このまま使えます。"
+                    };
+                    format!(
+                        "接続 {name}（id={id}）を追加しました。{next}キーを尋ねたり受け取ったりしないでください。準備ができたかどうかは list_connections で確認できます。"
+                    )
                 } else {
-                    "このまま使えます。"
-                };
-                format!(
-                    "接続 {name}（id={id}）を追加しました。{next}キーを尋ねたり受け取ったりしないでください。準備ができたかどうかは list_connections で確認できます。"
-                )
+                    format!("接続 {name} を追加できませんでした。")
+                }
             }
             Change::UpdateConnection(mut profile) => {
                 let id = profile.id.clone();
@@ -229,11 +235,14 @@ impl Core {
                 if let Some(existing) = self.connection_profile(&id) {
                     // 起動コマンドは人が設定の画面でだけ変える（頼みを確かめている間に人が変えた物も、戻さない）。
                     profile.server = existing.server.clone();
-                    self.put_connection(profile);
+                    written = self.save_connection_profile(profile, false);
                 }
-                written = self.save_settings();
-                self.refresh_models_for(&id);
-                format!("接続 {name} を変更しました。")
+                if written.is_ok() {
+                    self.refresh_models_for(&id);
+                    format!("接続 {name} を変更しました。")
+                } else {
+                    format!("接続 {name} を変更できませんでした。")
+                }
             }
             Change::RemoveConnection { id } => {
                 let name = self
@@ -284,21 +293,25 @@ impl Core {
                 let Some(target) = self.agent_index(&key) else {
                     return "そのエージェントが見つかりませんでした。".to_owned();
                 };
-                if let Some(connection) = connection {
-                    written = self.set_agent_connection(target, connection);
+                let saved = self.change_agent(target, |agent| {
+                    if let Some(connection) = connection {
+                        agent.connection = connection;
+                    }
+                    if let Some(size) = context_size {
+                        agent.context_size = size;
+                    }
+                    if let Some(off) = builtins_off {
+                        agent.builtins = provider::Builtins::from_off(&off);
+                    }
+                });
+                written = saved.map_err(|error| self.fail("agent_save_failed", error));
+                let name = &self.agents[target].name;
+                match &written {
+                    Ok(()) => {
+                        format!("@{name} の設定を変更しました。次の依頼から適用されます。")
+                    }
+                    Err(_) => format!("@{name} の設定を変更できませんでした。"),
                 }
-                if let Some(size) = context_size {
-                    self.agents[target].context_size = size;
-                }
-                if let Some(off) = builtins_off {
-                    self.agents[target].builtins = provider::Builtins::from_off(&off);
-                }
-                let saved = self.try_store_agent(target).map(|_| ());
-                written = later_failure(written, saved);
-                format!(
-                    "@{} の設定を変更しました。次の依頼から適用されます。",
-                    self.agents[target].name
-                )
             }
         };
         if let Err(reason) = written {
@@ -366,9 +379,39 @@ impl Core {
         self.any_busy() || self.agents.iter().any(|agent| agent.live.in_foreign_turn())
     }
 
+    /// エージェントのツールで追加か変更した接続を保存します。書けなければ何も変えず、失敗を知らせます。
+    fn save_connection_profile(
+        &mut self,
+        profile: ConnectionProfile,
+        may_default: bool,
+    ) -> Result<(), Failure> {
+        self.write_connection(profile, may_default)
+            .map_err(|error| self.fail("connection_save_failed", error))
+    }
+
+    /// 接続を設定に書き、書けたら反映します。先に反映すると、保存していない接続がアプリを終了するまで使われます。
+    /// `may_default` なら、既定の接続がまだ無いときにこの接続を既定にします。失敗は知らせずに返します。
+    pub(in crate::core) fn write_connection(
+        &mut self,
+        profile: ConnectionProfile,
+        may_default: bool,
+    ) -> rusqlite::Result<()> {
+        let mut next = self.settings.clone();
+        upsert_connection(&mut next.connections, profile.clone());
+        if may_default {
+            next.provider.get_or_insert_with(|| profile.id.clone());
+        }
+        if let Some(db) = self.db.as_mut() {
+            db.save_settings(&next)?;
+        }
+        self.put_connection(profile);
+        self.settings.provider = next.provider;
+        Ok(())
+    }
+
     /// 接続を設定に入れます（同じ ID があれば置き換える。保存は呼ぶ側）。設定の画面とエージェントのツールのどちらの変更も
     /// ここを通し、前のサーバーから読んだ物と、動かしているサーバーを今の設定に合わせます。
-    pub(crate) fn put_connection(&mut self, profile: ConnectionProfile) {
+    fn put_connection(&mut self, profile: ConnectionProfile) {
         // 別のサーバーになったら、前のサーバーから読んだ一覧は使わない。
         let moved = self
             .connection_profile(&profile.id)

@@ -7,7 +7,7 @@ use crate::{
     channel::Member,
     core::{
         ChannelDraft, ChatItem, Core, Effect, Failure, InviteChoice, PendingCommand,
-        RecommendAction, SecretCard, Shown, agent_settings, config::upsert_connection,
+        RecommendAction, SecretCard, Shown, agent_settings,
     },
     import::ImportDialog,
     mcp,
@@ -356,9 +356,7 @@ impl Core {
                 agent,
                 name,
             } => {
-                let result = self.agent_to_change(&agent, &name).map(|index| {
-                    self.rename_agent(index, &name);
-                });
+                let result = self.save_agent_name(&agent, &name);
                 self.reply(SettingsEffect::Saved { ticket, result });
                 Ok(())
             }
@@ -704,9 +702,7 @@ impl Core {
             });
             return Ok(());
         }
-        if let Some(db) = self.db.as_mut()
-            && let Err(error) = db.save_template(&template)
-        {
+        if let Err(error) = self.write_template(template) {
             let refusal = self.write_refusal("definition_save_failed", error);
             self.reply(SettingsEffect::Saved {
                 ticket,
@@ -714,7 +710,6 @@ impl Core {
             });
             return Ok(());
         }
-        self.put_template(template);
         if !new {
             self.succeed(self.l.t("saved"));
         }
@@ -743,10 +738,23 @@ impl Core {
         Ok(index)
     }
 
+    /// 編集のダイアログの入力を保存します。書けなければ何も変えず、理由を返します。
     fn save_agent_edit(&mut self, agent: &str, edited: &StoredTemplate) -> Result<(), SaveRefusal> {
         let index = self.agent_to_change(agent, &edited.name)?;
-        self.apply_agent_edit(index, edited);
-        Ok(())
+        // このダイアログにアイコンの欄は無い。開いた後に変えたアイコンを戻さないよう、今の物を使う。
+        let edited = StoredTemplate {
+            icon: self.agents[index].icon.as_ref().map(Avatar::id),
+            ..edited.clone()
+        };
+        self.apply_agent_edit(index, &edited)
+            .map_err(|error| self.write_refusal("agent_save_failed", error))
+    }
+
+    /// エージェントの名前だけを変えて保存します。書けなければ変えず、理由を返します。
+    fn save_agent_name(&mut self, agent: &str, name: &str) -> Result<(), SaveRefusal> {
+        let index = self.agent_to_change(agent, name)?;
+        self.write_agent_name(index, name)
+            .map_err(|error| self.write_refusal("agent_save_failed", error))
     }
 
     fn add_from_template(&mut self, channel: &str, template: &str) {
@@ -844,13 +852,7 @@ impl Core {
                 Default::default()
             },
         };
-        // 書けてから反映する。先に反映すると、ダイアログを閉じた後も保存していない接続が使われる。
-        let mut next = self.settings.clone();
-        upsert_connection(&mut next.connections, profile.clone());
-        next.provider.get_or_insert_with(|| id.clone());
-        if let Some(db) = self.db.as_mut()
-            && let Err(error) = db.save_settings(&next)
-        {
+        if let Err(error) = self.write_connection(profile, true) {
             // 戻せなくても、知らせるのは設定を書けなかった理由。
             let _ = match previous_key {
                 Some(Ok(Some(previous))) => provider::save_key(&id, &previous),
@@ -861,8 +863,6 @@ impl Core {
             };
             return Err(self.write_refusal("connection_save_failed", error));
         }
-        self.put_connection(profile);
-        self.settings.provider = next.provider;
         self.refresh_models_for(&id);
         self.apply_remote_control(&id);
         Ok(())

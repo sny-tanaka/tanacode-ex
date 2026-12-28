@@ -57252,6 +57252,7 @@ mod tests {
                 MasterNote::Fallback(Fallback::Unanswered),
                 "master_note_unanswered",
             ),
+            (MasterNote::TooLong, "judge_note_too_long"),
         ] {
             let mut agent = Agent::new(1, "alice".to_owned(), None);
             let (answer, _wait) = tokio::sync::oneshot::channel();

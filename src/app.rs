@@ -41283,7 +41283,13 @@ mod tests {
             image(4),
             image(5),
             format!("scheduled-{ID}~\"見積\".pdf"),
+            // ディスクの名前だけ、濁点が分かれた形（NFD）。
+            "scheduled-16fd2706-8baf-433b-82eb-8c7fada847da~カ\u{3099}イド.pdf".to_owned(),
+            // 元の名前にも `~` があり、その前の部分の形も DB と違う。
+            "scheduled-886313e1-3b8a-4372-9b90-0c9aee199e5d~カ\u{3099}イド~1.pdf".to_owned(),
         ];
+        // DB にある名前。濁点は 1 文字にまとまった形（NFC）。
+        let saved = |name: &str| name.replace("カ\u{3099}", "\u{30ac}");
         let orphans = [
             image(6),
             "scheduled-7c9e6679-7425-40de-944b-e07fc1f90ae7~資料.pdf".to_owned(),
@@ -41321,7 +41327,7 @@ mod tests {
             (
                 "missed",
                 "archived",
-                names(&[image(2), kept[5].clone()]),
+                names(&[image(2), kept[5].clone(), saved(&kept[6]), saved(&kept[7])]),
                 "missed",
             ),
         ] {

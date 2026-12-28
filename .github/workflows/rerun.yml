@@ -1,0 +1,136 @@
+# GitHub の macOS のランナーに空きがなく始まらないまま終わった ci と release を、自動でやり直す。
+# - 対象は、手動で起動した ci.yml と release.yml だけ。リリース PR の自動の check（作者の Mac を待つ）と fork からの
+#   プルリクエストは対象にならない（workflow_dispatch で起動できるのは、書き込みの権限を持つ人だけ）。
+# - やり直すのは、GitHub の macOS のランナーを確保できず、手順が 1 つも動かなかったジョブがあり、ほかに失敗や中止が無いとき
+#   だけ。テストやビルドの失敗、人が中止した実行、作者の Mac を待つ実行はやり直さない。
+#   GitHub が残す文（NOT_ACQUIRED）で見分ける。文が変わったら、やり直さずに終わる。
+# - release は、publish と homebrew が一度も始まっていない実行だけをやり直す。公開済みのバージョンでは build と publish も
+#   止まる。この 2 つの job の名前を変えるときは、下の judge も変える。
+# - 上限は、最初の起動を含めて 13 回（MAX_ATTEMPTS）。人がやり直した回も数える。空きが無い 1 回は 15〜21 分で終わるので、
+#   3〜4 時間ほど続ける。新しく起動した実行は、1 回目から数える。
+# - あとから同じブランチで同じワークフローを起動していたら、古い実行はやり直さない。
+# - GITHUB_TOKEN で起こした出来事は新しい実行を起こさないことがあるので、やり直した実行の終わりは、この job の中で待つ。
+# - workflow_run は develop にあるこのファイルで動き、ワークフローを操作できる権限（actions: write）を持つ。
+#   だから、コードも成果物も取り出さず、外から来る文字列は環境変数で受ける。
+# - リポジトリが public のときだけ動く（理由は ci.yml）。
+name: rerun
+run-name: rerun ${{ github.event.workflow_run.name }} ${{ github.event.workflow_run.id }}
+
+on:
+  workflow_run:
+    workflows: [ci, release]
+    types: [completed]
+
+permissions: {}
+
+# 同じ実行を同時に 2 つの job で扱わない。
+concurrency:
+  group: rerun-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    # ワークフローの名前は fork でも付けられるので、ファイルの場所とリポジトリも見る。
+    # ランナーを確保できなかった実行の結果は failure。人が中止した実行は cancelled になる。
+    if: >-
+      github.event.repository.visibility == 'public' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.path == '.github/workflows/ci.yml' ||
+      github.event.workflow_run.path == '.github/workflows/release.yml')
+    runs-on: ubuntu-latest
+    # GitHub のランナーの上限は 6 時間。ここで切れても、やり直した実行は止まらない。
+    timeout-minutes: 350
+    permissions:
+      actions: write
+      # ジョブに残る文（annotations）を読む。
+      checks: read
+    steps:
+      - name: 始まらなかった実行をやり直し、終わるまで待つ
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW: ${{ github.event.workflow_run.path }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          MAX_ATTEMPTS: 13
+          NOT_ACQUIRED: The job was not acquired by Runner of type hosted
+        run: |
+          run="repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          finish() {
+            echo "::notice::$1（$url）"
+            exit 0
+          }
+          stop() {
+            echo "::error::$1（$url）"
+            exit 1
+          }
+          # 一時的に読み込めないことがあるので、少し待って 5 回まで読み直す。
+          read_api() {
+            local count reply
+            for ((count = 1; count <= 5; count++)); do
+              # gh はエラーのときも返事の中身を出すので、成功した回の分だけを渡す。
+              if reply="$(gh api -X GET "$@")"; then
+                printf '%s\n' "$reply"
+                return 0
+              fi
+              sleep 15
+            done
+            return 1
+          }
+          # 今の回（ATTEMPT）で始まらなかったジョブの ID を出す。やり直さないときは、理由を出す。
+          # filter=all には前の回のジョブも入る。publish が前の回で始まっていないかも見る。
+          # shellcheck disable=SC2016
+          judge='
+            (env.ATTEMPT | tonumber) as $attempt
+            | [.jobs[] | select(.run_attempt == $attempt)] as $now
+            | [$now[] | select(.conclusion == "cancelled" and (.runner_id // 0) == 0 and (.steps | length) == 0
+                and (.labels | length) > 0 and all(.labels[]; startswith("macos-")))] as $waiting
+            | [.jobs[] | select(.name == "publish" or .name == "homebrew")] as $publishing
+            | if .total_count > (.jobs | length) then "ジョブが多く、すべてを確かめられません"
+              elif ($waiting | length) != 1 then "GitHub の macOS のランナーを待ったまま終わったジョブがありません"
+              elif any($now[]; .id != $waiting[0].id and .conclusion != "success" and .conclusion != "skipped")
+                then "ほかにも失敗か中止のジョブがあります"
+              elif env.WORKFLOW == ".github/workflows/release.yml"
+                and (($publishing | length) == 0 or any($publishing[]; .conclusion != "skipped"))
+                then "公開が始まったことのある実行です"
+              else $waiting[0].id end'
+
+          while :; do
+            state="$(read_api "$run" --jq '"\(.run_attempt) \(.status) \(.conclusion)"')" \
+              || stop '実行の状態を読み込めませんでした。続きは手動でやり直してください'
+            read -r attempt status conclusion <<< "$state"
+            if [ "$status" != completed ]; then
+              sleep 60
+              continue
+            fi
+            [ "$conclusion" = failure ] || finish "${attempt} 回目の結果は $conclusion です。やり直しません"
+
+            job="$(ATTEMPT="$attempt" read_api "$run/jobs?filter=all&per_page=100" --jq "$judge")" \
+              || stop 'ジョブを読み込めませんでした。続きは手動でやり直してください'
+            [[ "$job" =~ ^[0-9]+$ ]] || finish "やり直しません: $job"
+            messages="$(read_api "repos/$GITHUB_REPOSITORY/check-runs/$job/annotations" --jq '.[].message')" \
+              || stop 'ジョブに残った文を読み込めませんでした。続きは手動でやり直してください'
+            [[ "$messages" == *"$NOT_ACQUIRED"* ]] || finish 'やり直しません: ランナーを確保できなかったという文がありません'
+
+            newest="$(read_api "repos/$GITHUB_REPOSITORY/actions/workflows/${WORKFLOW##*/}/runs" \
+              -f event=workflow_dispatch -f branch="$BRANCH" -F per_page=1 --jq '.workflow_runs[0].id')" \
+              || stop '新しい実行があるかを確かめられませんでした。続きは手動でやり直してください'
+            [ "$newest" = "$RUN_ID" ] || finish 'やり直しません: 同じブランチで、あとから起動した実行があります'
+            [ "$attempt" -lt "$MAX_ATTEMPTS" ] \
+              || stop "${attempt} 回続けても GitHub の macOS のランナーに空きがありませんでした。時間を置いて、新しく起動してください"
+
+            echo "${attempt} 回目はランナーを確保できませんでした。やり直します"
+            # 成功したジョブはそのまま残る。返事がエラーでも受け付けられていることがあるので、もう一度は送らず、回が進んだかを見る。
+            gh api -X POST "$run/rerun-failed-jobs" > /dev/null || echo '::warning::やり直しの返事がエラーでした。進んだかを確かめます'
+            for ((count = 0; count < 20; count++)); do
+              sleep 15
+              next="$(gh api "$run" --jq .run_attempt)" || continue
+              if [ "$next" -gt "$attempt" ]; then
+                continue 2
+              fi
+            done
+            stop 'やり直しが始まりませんでした。手動でやり直してください'
+          done

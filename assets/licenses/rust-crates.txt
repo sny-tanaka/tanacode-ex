@@ -972,9 +972,9 @@ kurbo 0.13.1
   Source: https://crates.io/crates/kurbo/0.13.1
   Texts: c71d239df9 23c23145f6 de2685a46c
 
-libc 0.2.191
+libc 0.2.192
   License: MIT OR Apache-2.0
-  Source: https://crates.io/crates/libc/0.2.191
+  Source: https://crates.io/crates/libc/0.2.192
   Texts: 62c7a1e35f 123a331b5d
 
 libloading 0.8.9

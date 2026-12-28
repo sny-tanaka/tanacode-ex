@@ -107,6 +107,13 @@ impl TanacodeApp {
                 }
             }
             (SaveForm::Agent, Ok(())) => self.agent_edit = None,
+            (SaveForm::Agent, Err(refusal)) if !refusal.gone => match &mut self.agent_edit {
+                Some(editing) => {
+                    editing.error = Some(refusal.reason);
+                    self.reveal_save_error = true;
+                }
+                None => self.notify_error(refusal.reason),
+            },
             (SaveForm::ChannelDraft, Ok(())) => self.channel_draft = None,
             (SaveForm::ChannelEdit, Ok(())) => self.channel_edit = None,
             (SaveForm::Profile, Ok(())) => self.profile = None,

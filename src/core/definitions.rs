@@ -1,6 +1,6 @@
 //! エージェント定義と、ファイルの定義の取り込み。
 
-use super::{Agent, Core, Invited};
+use super::{Agent, Core, Failure, Invited};
 use crate::{
     ProviderKind,
     avatar_id::Avatar,
@@ -232,8 +232,8 @@ impl Core {
     }
 
     /// エージェントの今の設定（名前・人格・アイコン・接続とモデル・ツール）を、新しいテンプレとして残します。
-    /// 同じ名前のテンプレがあれば、それを書き換えます。
-    pub(crate) fn save_as_template(&mut self, index: usize) {
+    /// 同じ名前のテンプレがあれば、それを書き換えます。保存したことは、書けてから知らせます。
+    pub(crate) fn save_as_template(&mut self, index: usize) -> Result<(), Failure> {
         let agent = &self.agents[index];
         let now = store::now_secs();
         // 番号の付いた名前（reviewer-2）は、もとの名前のテンプレにする。
@@ -258,8 +258,9 @@ impl Core {
             updated_at: now,
         };
         let text = self.l.t("template_saved").replace("{name}", &template.name);
+        self.save_template(template)?;
         self.succeed(text);
-        let _ = self.save_template(template);
+        Ok(())
     }
 
     /// 「エージェントを追加」で選んだもとから、チャンネルにエージェントを 1 人作ります。作れたら、その位置を返します。

@@ -20,6 +20,12 @@ impl Core {
 
     /// `store_agent` と同じ。書くのを後にしたときは `Ok(false)`、書き込みに失敗したときは知らせた内容を返します。
     pub(crate) fn try_store_agent(&mut self, index: usize) -> Result<bool, Failure> {
+        self.write_agent(index)
+            .map_err(|error| self.save_failed(error))
+    }
+
+    /// `try_store_agent` と同じ。書き込みに失敗しても知らせずに返します。
+    pub(in crate::core) fn write_agent(&mut self, index: usize) -> rusqlite::Result<bool> {
         if self.db.is_none() {
             return Ok(true);
         }
@@ -52,10 +58,8 @@ impl Core {
         {
             return Ok(true);
         }
-        if let Some(db) = self.db.as_mut()
-            && let Err(error) = db.save_agent(&stored)
-        {
-            return Err(self.save_failed(error));
+        if let Some(db) = self.db.as_mut() {
+            db.save_agent(&stored)?;
         }
         // 見出しだけの会話に足した行は DB に書いたので、手元からは外す（次に読むと DB から来る）。
         if let Some(header) = header {

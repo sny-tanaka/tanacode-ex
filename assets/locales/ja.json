@@ -117,6 +117,7 @@
   "save_failed": "会話を保存できませんでした",
   "connection_save_failed": "接続を保存できませんでした",
   "definition_save_failed": "エージェント定義を保存できませんでした",
+  "agent_save_failed": "エージェントの設定を保存できませんでした",
   "conversation_load_failed": "会話を読み込めませんでした",
   "post_read_failed": "投稿を読み込めませんでした",
   "posts_unreadable": "データベースを読み込めませんでした。しばらくしてからもう一度開いてください",

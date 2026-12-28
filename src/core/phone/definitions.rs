@@ -10,7 +10,7 @@
 use crate::{
     ProviderKind,
     avatar_id::{self, Avatar},
-    channel::{self, Member},
+    channel,
     core::{Core, PersonaImport, agent_settings, template_avatar},
     provider,
     remote_app::{DefinitionDeed, DefinitionDraft, DefinitionRequest},
@@ -312,8 +312,13 @@ impl Core {
         if self.save_template(after).is_ok() {
             json!({ "state": "saved" })
         } else {
-            json!({ "state": "refused", "field": "", "reason": self.l.t("remote_app_def_save_failed") })
+            self.unsaved()
         }
+    }
+
+    /// 書き込みに失敗して保存しなかったことを伝える返事。スマホは入力を残して理由を出します。
+    fn unsaved(&self) -> Value {
+        json!({ "state": "refused", "field": "", "reason": self.l.t("remote_app_def_save_failed") })
     }
 
     /// チャンネルのエージェントの設定を、届いた値に変えます。名前は同じチャンネルのメンバーと重ならないこと。
@@ -338,12 +343,13 @@ impl Core {
         if draft.version.as_ref() != Some(&version) {
             return json!({ "state": "conflict", "version": version });
         }
-        if after.icon != before.icon {
-            let member = Member::Agent(draft.id.clone());
-            self.set_avatar(&member, after.icon.as_deref().and_then(Avatar::from_id));
+        match self.apply_agent_edit(index, &after) {
+            Ok(()) => json!({ "state": "saved" }),
+            Err(error) => {
+                self.fail("agent_save_failed", error);
+                self.unsaved()
+            }
         }
-        self.apply_agent_edit(index, &after);
-        json!({ "state": "saved" })
     }
 
     /// 届いた値を確かめて、定義にします。`check_name` は、使えない名前の理由を返します。

@@ -728,12 +728,12 @@ impl Core {
         index: usize,
         offer: LspOffer,
         action: RecommendAction,
-    ) {
+    ) -> Result<(), super::Failure> {
         match action {
             RecommendAction::Install => {
                 let Some(target) = self.plugin_target(index) else {
                     self.refuse(self.l.t("channel_folder_choose"));
-                    return;
+                    return Ok(());
                 };
                 self.agents[index].lsp_recommendation.installing = true;
                 // 文書の「Yes, install: Claude Code installs the plugin for your user account」（`Action::args`）。
@@ -749,19 +749,20 @@ impl Core {
                 self.agents[index].lsp_recommendation.offer = None;
             }
             RecommendAction::Never => {
+                self.change_settings(|settings| {
+                    settings.lsp_recommendation_never.insert(offer.id);
+                })?;
                 self.agents[index].lsp_recommendation.offer = None;
-                self.settings.lsp_recommendation_never.insert(offer.id);
-                let _ = self.save_settings();
             }
             RecommendAction::DisableAll => {
+                self.change_settings(|settings| settings.lsp_recommendation_off = true)?;
                 self.agents[index].lsp_recommendation.offer = None;
-                self.settings.lsp_recommendation_off = true;
-                let _ = self.save_settings();
                 for index in 0..self.agents.len() {
                     self.refresh_lsp_unserved(index);
                 }
             }
         }
+        Ok(())
     }
 
     /// 読めなかった物のうち、まだ知らせていない物を「知らせた」にします（`/reload-plugins` が会話に出した物を、

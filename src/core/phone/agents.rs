@@ -21,10 +21,7 @@ impl Core {
                 AgentDeed::Master => self.make_master_from_phone(index),
                 AgentDeed::SaveDefinition => match self.save_as_template(index) {
                     Ok(()) => json!({ "state": "done" }),
-                    Err(_) => json!({
-                        "state": "refused",
-                        "reason": self.l.t("remote_app_def_save_failed"),
-                    }),
+                    Err(_) => self.unsaved(),
                 },
             },
         };

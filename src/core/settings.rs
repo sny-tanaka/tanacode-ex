@@ -4,19 +4,44 @@ use super::{Core, Effect, Failure};
 use crate::{
     avatar_id::Avatar,
     channel::Member,
+    settings::Settings,
     stamp::{self, Look, Stamp},
     status::UserStatus,
     store::StoredTemplate,
 };
 
 impl Core {
-    /// 設定を書きます。
+    /// 今の設定を書きます。人が変えた設定は、ここではなく `change_settings` で書けてから反映します。
     pub(crate) fn save_settings(&mut self) -> Result<(), Failure> {
         if let Some(db) = self.db.as_mut()
             && let Err(error) = db.save_settings(&self.settings)
         {
-            return Err(self.save_failed(error));
+            return Err(self.fail("settings_save_failed", error));
         }
+        Ok(())
+    }
+
+    /// 設定を `change` で変えて保存します。書けなければ何も変えず、失敗を知らせます。動いている物への反映は、
+    /// これが成功してから行います。
+    pub(in crate::core) fn change_settings(
+        &mut self,
+        change: impl FnOnce(&mut Settings),
+    ) -> Result<(), Failure> {
+        self.edit_settings(change)
+            .map_err(|error| self.fail("settings_save_failed", error))
+    }
+
+    /// `change_settings` と同じ。失敗を知らせずに返します。
+    pub(in crate::core) fn edit_settings(
+        &mut self,
+        change: impl FnOnce(&mut Settings),
+    ) -> rusqlite::Result<()> {
+        let mut next = Settings::clone(&self.settings);
+        change(&mut next);
+        if let Some(db) = self.db.as_mut() {
+            db.save_settings(&next)?;
+        }
+        *self.settings = next;
         Ok(())
     }
 
@@ -46,16 +71,15 @@ impl Core {
         Ok(())
     }
 
-    /// エージェント定義を削除します。作成したエージェントはそのまま残ります。
+    /// エージェント定義を削除します。作成したエージェントはそのまま残ります。書けなければ削除せず、失敗を知らせます。
     pub(in crate::core) fn delete_template(&mut self, id: &str) -> Result<(), Failure> {
-        let mut written = Ok(());
         if let Some(db) = self.db.as_mut()
             && let Err(error) = db.delete_template(id)
         {
-            written = Err(self.save_failed(error));
+            return Err(self.fail("definition_delete_failed", error));
         }
         self.templates.retain(|template| template.id != id);
-        written
+        Ok(())
     }
 
     /// 取り込み中の終わりを過ぎていればアクティブに戻し、前に見たときからステータスが変わっていれば返します。
@@ -78,23 +102,22 @@ impl Core {
     }
 
     /// 待っていたスタンプの削除を、本当に行います。待っていなければ何もしません。すでに付いているものは、名前の最初の
-    /// 文字で描かれます。
-    pub(crate) fn commit_removed_stamp(&mut self, name: &str) {
+    /// 文字で描かれます。書けなければ削除せず、失敗を知らせてまた選べるようにします。
+    pub(crate) fn commit_removed_stamp(&mut self, name: &str) -> Result<(), Failure> {
         if !self.stamp_removing(name) {
-            return;
+            return Ok(());
         }
         self.keep_stamp(name);
-        let before = self.settings.stamps.len();
-        self.settings.stamps.retain(|stamp| stamp.name != name);
-        if self.settings.stamps.len() != before {
-            let _ = self.save_settings();
+        if !self.settings.stamps.iter().any(|stamp| stamp.name == name) {
+            return Ok(());
         }
+        self.change_settings(|settings| settings.stamps.retain(|stamp| stamp.name != name))
     }
 
     /// 待っているスタンプの削除を、すべて本当に行います（アプリを閉じる前）。
     pub(crate) fn commit_removed_stamps(&mut self) {
         for name in self.removing_stamps.clone() {
-            self.commit_removed_stamp(&name);
+            let _ = self.commit_removed_stamp(&name);
         }
     }
 
@@ -103,7 +126,8 @@ impl Core {
         stamp::selectable(&self.settings.stamps, &self.removing_stamps)
     }
 
-    /// 自作のスタンプを追加します。追加できなければ、理由を知らせたうえで同じ文を返します。
+    /// 自作のスタンプを追加します。追加できなければ、理由を知らせたうえで、スマホにも出せる文を返します（書き込みの
+    /// エラーの原文は含めない）。
     pub(crate) fn add_stamp(&mut self, draft: &StampDraft) -> Result<(), String> {
         let Some(image) = draft.image.clone() else {
             let reason = self.l.t("stamp_needs_image");
@@ -113,19 +137,20 @@ impl Core {
         let name = draft.name.trim();
         // 消すのを待っている同じ名前のスタンプは、先に本当に消してから足す。
         self.effects.push(Effect::StampReplaced(name.to_owned()));
-        self.commit_removed_stamp(name);
+        self.commit_removed_stamp(name)
+            .map_err(|_| self.l.t("remote_app_def_save_failed"))?;
         if let Err(error) = stamp::check_new_name(&self.settings.stamps, name) {
             let reason = error.text(&self.l);
             self.refuse(reason.clone());
             return Err(reason);
         }
-        self.settings.stamps.push(Stamp {
+        let stamp = Stamp {
             look: Look::Image(image),
             name: name.to_owned(),
             meaning: draft.meaning.trim().to_owned(),
-        });
-        let _ = self.save_settings();
-        Ok(())
+        };
+        self.change_settings(|settings| settings.stamps.push(stamp))
+            .map_err(|_| self.l.t("remote_app_def_save_failed"))
     }
 
     /// 自作のスタンプを消します。すぐには消さず、取り消しのトーストが消えたときに消します
@@ -139,55 +164,63 @@ impl Core {
         });
     }
 
-    /// メンバーのアイコンを変えます（`None` で既定に戻す）。
-    pub(crate) fn set_avatar(&mut self, member: &Member, avatar: Option<Avatar>) {
+    /// メンバーのアイコンを変えます（`None` で既定に戻す）。書けなければ変えず、失敗を知らせます。
+    pub(crate) fn set_avatar(
+        &mut self,
+        member: &Member,
+        avatar: Option<Avatar>,
+    ) -> Result<(), Failure> {
         match member {
-            Member::User => {
-                self.settings.user_icon = avatar.as_ref().map(Avatar::id);
-                let _ = self.save_settings();
-            }
-            Member::Agent(key) => {
-                if let Some(index) = self.agent_index(key) {
-                    self.agents[index].icon = avatar;
-                    self.save_agent(index);
-                }
-            }
+            Member::User => self
+                .edit_settings(|settings| settings.user_icon = avatar.as_ref().map(Avatar::id))
+                .map_err(|error| self.fail("profile_save_failed", error)),
+            Member::Agent(key) => match self.agent_index(key) {
+                Some(index) => self.change_agent_or_tell(index, |agent| agent.icon = avatar),
+                None => Ok(()),
+            },
         }
     }
 
     /// 自分の名前を変えます（空なら既定の名前）。エージェントと重なる名前や使えない名前なら、変えずに理由を出します。
-    /// 過去の投稿とメンションの相手は名前ではなく「自分」（`Member::User`）として残しているので、新しい名前で表示されます。
-    pub(crate) fn rename_user(&mut self, name: &str) -> bool {
+    /// 書けなければ変えず、失敗を知らせます。
+    pub(crate) fn rename_user(&mut self, name: &str) -> Result<(), Failure> {
         match self.check_user_name(name) {
-            Ok(name) => {
-                if name != self.user_name() {
-                    self.settings.rename_user(name);
-                    let _ = self.save_settings();
-                    // 案内の欄に残った書きかけや候補で、決めた名前を上書きしない。
-                    self.effects.push(Effect::UserRenamed);
-                }
-                true
-            }
+            Ok(name) => self
+                .write_user_name(name)
+                .map_err(|error| self.fail("profile_save_failed", error)),
             Err(problem) => {
                 self.refuse(problem);
-                false
+                Ok(())
             }
         }
     }
 
+    /// 自分の名前を変えて書きます（使える名前かは呼ぶ側が確かめる）。書けなければ変えずに失敗を返します。
+    /// 過去の投稿とメンションの相手は名前ではなく「自分」（`Member::User`）として残しているので、新しい名前で表示されます。
+    pub(in crate::core) fn write_user_name(&mut self, name: String) -> rusqlite::Result<()> {
+        if name != self.user_name() {
+            self.edit_settings(|settings| settings.rename_user(name))?;
+            // 案内の欄に残った書きかけや候補で、決めた名前を上書きしない。
+            self.effects.push(Effect::UserRenamed);
+        }
+        Ok(())
+    }
+
     /// 内蔵ブラウザでエージェントに確認なしで許す先を、そろえて保存し、内蔵ブラウザにもすぐ効かせます
-    /// （tanacode の setBrowserHosts）。書き方の違うものがあれば、保存せずにその入力を返します。
-    pub(crate) fn set_browser_hosts(&mut self, hosts: &[String]) -> Result<(), Vec<String>> {
-        self.settings.browser_hosts = crate::browser_hosts::clean(hosts)?;
+    /// （tanacode の setBrowserHosts）。書き方の違うものがあるか、書けなければ、何も変えません。
+    pub(crate) fn set_browser_hosts(&mut self, hosts: &[String]) -> Result<(), HostsRefusal> {
+        let hosts = crate::browser_hosts::clean(hosts).map_err(HostsRefusal::Invalid)?;
+        self.change_settings(|settings| settings.browser_hosts = hosts)
+            .map_err(HostsRefusal::Unsaved)?;
         self.browsers.set_hosts(&self.settings.browser_hosts);
-        let _ = self.save_settings();
         Ok(())
     }
 
     /// エージェントが確認なしに書いてよい、`.claude/` の下のフォルダを、そろえて保存し、動いているエージェントにもすぐ
     /// 効かせます。登録できない物は除きます（画面が先に確かめる）。
-    pub(crate) fn set_output_folders(&mut self, folders: &[String]) {
-        self.settings.output_folders = crate::output_folders::keep_valid(folders);
+    pub(crate) fn set_output_folders(&mut self, folders: &[String]) -> Result<(), Failure> {
+        let folders = crate::output_folders::keep_valid(folders);
+        self.change_settings(|settings| settings.output_folders = folders)?;
         for agent in &self.agents {
             agent
                 .permissions
@@ -195,20 +228,20 @@ impl Core {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .set_output_folders(&self.settings.output_folders);
         }
-        let _ = self.save_settings();
+        Ok(())
     }
 
     /// 自動の再開の設定を変えます。切ったら待っている再開の予約をすべて取り消し、止めていた受け箱を動かします。
-    pub(crate) fn set_usage_resume(&mut self, on: bool) {
+    pub(crate) fn set_usage_resume(&mut self, on: bool) -> Result<(), Failure> {
         if on == self.settings.usage_resume {
-            return;
+            return Ok(());
         }
-        self.settings.usage_resume = on;
+        self.change_settings(|settings| settings.usage_resume = on)?;
         if !on {
             // 止めていた受け箱を動かす。
             self.resume_inbox |= self.cancel_usage_resumes(None);
         }
-        let _ = self.save_settings();
+        Ok(())
     }
 
     /// 古いアーカイブを消す設定を変えます。すぐには消さず、少し置いてから片付けます（名前を見て戻せる間を置く）。
@@ -216,15 +249,24 @@ impl Core {
         &mut self,
         chosen: Option<crate::archive_retention::Retention>,
         now: f64,
-    ) {
+    ) -> Result<(), Failure> {
         if chosen == self.settings.archive_retention {
-            return;
+            return Ok(());
         }
-        self.settings.archive_retention = chosen;
-        let _ = self.save_settings();
+        self.change_settings(|settings| settings.archive_retention = chosen)?;
         self.prune_preview.forget();
         self.archive_prune_at = Some(now + crate::archive_retention::FIRST_DELAY_SECS);
+        Ok(())
     }
+}
+
+/// 内蔵ブラウザで許す先を変えなかった理由。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HostsRefusal {
+    /// 書き方の違う入力。
+    Invalid(Vec<String>),
+    /// 書き込みの失敗（画面には知らせてある）。
+    Unsaved(Failure),
 }
 
 /// 足しかけの自作スタンプ。

@@ -188,8 +188,7 @@ impl Core {
             } => self.search_posts(query, channels, author, ticket),
             ListsCommand::SetScmLayout(layout) => {
                 if self.settings.scm_layout != Some(layout) {
-                    self.settings.scm_layout = Some(layout);
-                    return self.save_settings();
+                    return self.change_settings(|settings| settings.scm_layout = Some(layout));
                 }
             }
             ListsCommand::AddReviewComment { agent, comment } => {
@@ -208,10 +207,7 @@ impl Core {
                 };
                 let mut links = self.settings.credential_links.clone();
                 links.push(link);
-                self.settings.credential_links = crate::onepassword::clean_links(links);
-                self.browsers
-                    .set_credential_links(&self.settings.credential_links);
-                return self.save_settings();
+                return self.set_credential_links(links);
             }
             ListsCommand::ReadFileMarks { agent, root } => {
                 if let Some(index) = self.agent_index(&agent) {

@@ -1,8 +1,8 @@
 //! チャンネルの作成と編集。
 
-use super::{Core, Effect, Shown};
+use super::{Core, Effect, Failure, Shown};
 use crate::{
-    channel,
+    channel::{self, Channel},
     store::{self, StoredTemplate},
     work_folder,
 };
@@ -129,32 +129,92 @@ impl Core {
             .cloned()
             .collect();
         work_folder::check(main, &checked)?;
-        if self.channels[index].name != name {
-            self.channels[index].name = name.to_owned();
-            self.channels[index].updated_at = store::now_secs();
-            self.save_channel(index);
+        let renamed = current.name != name;
+        let moved = workspace.filter(|path| current.workspace.as_ref() != Some(path));
+        let refoldered = current.folders != folders;
+        if !renamed && moved.is_none() && !refoldered {
+            return Ok(());
         }
-        if let Some(path) = workspace
-            && self.channels[index].workspace.as_ref() != Some(&path)
-        {
-            // `folders` は新しい 1 つ目に合わせて確かめてあるので、重なりは調べ直さない。
-            self.change_channel_folder(index, path, shown);
+        // `folders` は新しい 1 つ目に合わせて確かめてあるので、重なりは調べ直さない。
+        let previous = current.workspace.clone();
+        self.change_channel(index, |channel| {
+            channel.name = name.to_owned();
+            if let Some(path) = &moved {
+                channel.workspace = Some(path.clone());
+            }
+            channel.folders = folders;
+            if renamed || refoldered {
+                channel.updated_at = store::now_secs();
+            }
+        })
+        .map_err(|_| "channel_save_failed")?;
+        if let Some(path) = moved {
+            self.channel_folder_changed(index, previous, path, shown);
         }
-        self.set_channel_folders(index, folders);
+        if refoldered {
+            self.channel_folders_changed(index);
+        }
         Ok(())
     }
 
-    /// チャンネルの作業フォルダを決めます（チャンネルのフォルダを変える入口はここだけ）。チャンネルマスターに
-    /// フォルダがまだ無ければ（フォルダを決めずに始めたとき）、同じフォルダで働かせます。
-    /// 新しいフォルダと重なる 2 つ目以降の作業フォルダは外します。
-    pub(crate) fn set_channel_folder(&mut self, channel: usize, path: PathBuf, shown: &Shown) {
-        self.change_channel_folder(channel, path, shown);
-        self.drop_overlapping_folders(channel);
+    /// チャンネルの設定（名前・作業フォルダ・反応の仕方）を `change` で変え、1 回で書きます。書けなければ設定を元に戻し、
+    /// 失敗を知らせずに返します。
+    pub(in crate::core) fn change_channel(
+        &mut self,
+        index: usize,
+        change: impl FnOnce(&mut Channel),
+    ) -> rusqlite::Result<()> {
+        let channel = &mut self.channels[index];
+        let name = channel.name.clone();
+        let workspace = channel.workspace.clone();
+        let folders = channel.folders.clone();
+        let (hears_all, updated_at) = (channel.master_hears_all, channel.updated_at);
+        change(channel);
+        self.write_channel(index).inspect_err(|_| {
+            let channel = &mut self.channels[index];
+            channel.name = name;
+            channel.workspace = workspace;
+            channel.folders = folders;
+            channel.master_hears_all = hears_all;
+            channel.updated_at = updated_at;
+        })
     }
 
-    fn change_channel_folder(&mut self, channel: usize, path: PathBuf, shown: &Shown) {
-        let previous = self.channels[channel].workspace.replace(path.clone());
-        self.save_channel(channel);
+    /// チャンネルの作業フォルダを決めます。チャンネルマスターにフォルダがまだ無ければ（フォルダを決めずに始めたとき）、
+    /// 同じフォルダで働かせます。新しいフォルダと重なる 2 つ目以降の作業フォルダは外します。書けなければ何も変えず、
+    /// 失敗を知らせます。
+    pub(crate) fn set_channel_folder(
+        &mut self,
+        channel: usize,
+        path: PathBuf,
+        shown: &Shown,
+    ) -> Result<(), Failure> {
+        let previous = self.channels[channel].workspace.clone();
+        let folders = self.folders_beside(channel, &path);
+        let refoldered = self.channels[channel].folders != folders;
+        self.change_channel(channel, |channel| {
+            channel.workspace = Some(path.clone());
+            if refoldered {
+                channel.folders = folders;
+                channel.updated_at = store::now_secs();
+            }
+        })
+        .map_err(|error| self.fail("channel_save_failed", error))?;
+        self.channel_folder_changed(channel, previous, path, shown);
+        if refoldered {
+            self.channel_folders_changed(channel);
+        }
+        Ok(())
+    }
+
+    /// チャンネルの 1 つ目の作業フォルダを `path` に替えた後の片付け。
+    fn channel_folder_changed(
+        &mut self,
+        channel: usize,
+        previous: Option<PathBuf>,
+        path: PathBuf,
+        shown: &Shown,
+    ) {
         let master = self.channels[channel].master.clone();
         if let Some(index) = self.agent_index(&master)
             && self.agents[index].workspace.is_none()
@@ -176,9 +236,9 @@ impl Core {
     }
 
     /// チャンネルの「メンション以外にも反応する」を変えて保存します。次の投稿から効きます。
-    pub(crate) fn set_master_hears_all(&mut self, channel: usize, on: bool) {
-        self.channels[channel].master_hears_all = on;
-        self.save_channel(channel);
+    pub(crate) fn set_master_hears_all(&mut self, channel: usize, on: bool) -> Result<(), Failure> {
+        self.change_channel(channel, |channel| channel.master_hears_all = on)
+            .map_err(|error| self.fail("channel_save_failed", error))
     }
 
     /// 人の操作でチャンネルをアーカイブし、「元に戻す」付きのトーストを出します（確認は出さない）。

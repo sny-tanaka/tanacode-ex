@@ -54,9 +54,10 @@ impl Core {
             DefinitionDeed::Delete { id } => {
                 if self.template(id).is_none() {
                     json!({ "state": "gone" })
-                } else {
-                    let _ = self.delete_template(id);
+                } else if self.delete_template(id).is_ok() {
                     json!({ "state": "done" })
+                } else {
+                    self.unsaved()
                 }
             }
             DefinitionDeed::Open { id } => match id {
@@ -317,7 +318,7 @@ impl Core {
     }
 
     /// 書き込みに失敗して保存しなかったことを伝える返事。スマホは入力を残して理由を出します。
-    fn unsaved(&self) -> Value {
+    pub(super) fn unsaved(&self) -> Value {
         json!({ "state": "refused", "field": "", "reason": self.l.t("remote_app_def_save_failed") })
     }
 

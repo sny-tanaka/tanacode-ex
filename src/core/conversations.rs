@@ -347,10 +347,9 @@ impl Core {
         path: &std::path::Path,
     ) -> Result<(), String> {
         let folder = crate::tools::check_added_folder(workspace, path)?;
-        let agent = &mut self.agents[index];
-        if !agent.added_folders.contains(&folder) {
-            agent.added_folders.push(folder);
-            self.save_agent(index);
+        if !self.agents[index].added_folders.contains(&folder) {
+            self.change_agent(index, |agent| agent.added_folders.push(folder))
+                .map_err(|_| self.l.t("agent_save_failed"))?;
         }
         let agent = &mut self.agents[index];
         let folders = agent.other_folders();

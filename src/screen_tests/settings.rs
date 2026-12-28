@@ -8,6 +8,8 @@ use egui::accesskit::Role;
 use egui_kittest::kittest::Queryable;
 use serde_json::{Value, json};
 
+mod unsaved;
+
 impl TanacodeApp {
     /// エージェントを 1 人追加し、その位置をその場で返します。
     pub(crate) fn add_member(

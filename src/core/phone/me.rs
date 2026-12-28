@@ -50,25 +50,25 @@ impl Core {
             MeDeed::Open => self.me_for_phone(),
             MeDeed::Usage => self.usages_for_phone(),
             MeDeed::Rename { name } => match self.check_user_name(name) {
-                Ok(_) => {
-                    self.rename_user(name);
-                    done
-                }
+                Ok(_) => match self.rename_user(name) {
+                    Ok(()) => done,
+                    Err(_) => self.unsaved(),
+                },
                 Err(reason) => refused("name", reason),
             },
             MeDeed::Icon { icon } => match icon.as_deref().map(Avatar::from_id) {
                 Some(None | Some(Avatar::Image(_))) => refused("icon", self.l.t("avatar_failed")),
-                chosen => {
-                    self.set_avatar(&Member::User, chosen.flatten());
-                    done
-                }
+                chosen => match self.set_avatar(&Member::User, chosen.flatten()) {
+                    Ok(()) => done,
+                    Err(_) => self.unsaved(),
+                },
             },
             MeDeed::Picture { data } => {
                 match self.import_for_phone(data, self.avatars_dir.clone()) {
-                    Ok(file) => {
-                        self.set_avatar(&Member::User, Some(Avatar::Image(file)));
-                        done
-                    }
+                    Ok(file) => match self.set_avatar(&Member::User, Some(Avatar::Image(file))) {
+                        Ok(()) => done,
+                        Err(_) => self.unsaved(),
+                    },
                     Err(reason) => refused("icon", reason),
                 }
             }

@@ -203,7 +203,7 @@ Everything under `.claude/` may be read as settings or instructions, so each wri
 
 - You can register folders under `.claude/`, as a path relative to the working folder. Settings folders such as `agents` and `skills` can't be registered.
 - Even inside a registered folder, files whose names are read as settings or instructions, such as `settings.json`, `agents`, `skills`, `commands`, `workflows`, `hooks` and `CLAUDE.md`, are still judged.
-- Deleting, moving, copying whole folders and writes that leave the folder through a symbolic link are also still judged. The setting does not apply to added folders.
+- Deleting, moving, copying whole folders and writes that leave the folder through a symbolic link are also still judged. The setting does not apply to added folders or to the second and later working folders.
 - In Claude Code's auto mode, Claude Code itself may stop a command that writes there.
 
 Only you can change the list. Agents and files in a repository can't. It is not shown in the settings on your phone.

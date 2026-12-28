@@ -972,9 +972,9 @@ kurbo 0.13.1
   Source: https://crates.io/crates/kurbo/0.13.1
   Texts: c71d239df9 23c23145f6 de2685a46c
 
-libc 0.2.191
+libc 0.2.192
   License: MIT OR Apache-2.0
-  Source: https://crates.io/crates/libc/0.2.191
+  Source: https://crates.io/crates/libc/0.2.192
   Texts: 62c7a1e35f 123a331b5d
 
 libloading 0.8.9
@@ -1087,9 +1087,9 @@ moxcms 0.8.1
   Source: https://crates.io/crates/moxcms/0.8.1
   Texts: 90bf2d659c 4b6c5ac5c5 a980814f03
 
-muda 0.22.2
+muda 0.22.3
   License: Apache-2.0 OR MIT
-  Source: https://crates.io/crates/muda/0.22.2
+  Source: https://crates.io/crates/muda/0.22.3
   Texts: a60eea8175 2ab5537b8c 135bd40d7e 1adb777533
 
 multiversion_no_op 1.0.0
@@ -1802,9 +1802,9 @@ tinyvec 1.13.3
   Source: https://crates.io/crates/tinyvec/1.13.3
   Texts: c71d239df9 fd80a26fbb 84b34dd760
 
-tokio 1.54.2
+tokio 1.55.0
   License: MIT
-  Source: https://crates.io/crates/tokio/1.54.2
+  Source: https://crates.io/crates/tokio/1.55.0
   Texts: 253cd04c67
 
 tokio-macros 2.7.2

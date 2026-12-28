@@ -1139,6 +1139,8 @@ struct AgentEdit {
     draft: StoredTemplate,
     /// 開いたときの中身（入力が変わったかを見て、外を押したときに閉じるかを決める）。
     original: StoredTemplate,
+    /// 保存できなかった理由。入力の下に出します。
+    error: Option<String>,
 }
 
 /// Esc で閉じたダイアログの書きかけ。同じダイアログをまた開いたら戻します（× で閉じたら捨てる）。
@@ -2632,7 +2634,7 @@ impl TanacodeApp {
 
     #[cfg(test)]
     fn save_as_template(&mut self, index: usize) {
-        self.on_core(|core| core.save_as_template(index));
+        let _ = self.on_core(|core| core.save_as_template(index));
     }
 
     fn set_avatar(&mut self, member: &Member, avatar: Option<Avatar>) {
@@ -3295,7 +3297,7 @@ impl TanacodeApp {
         Ok(index)
     }
 
-    /// テンプレを一覧に入れ（同じ ID なら置き換え）、書きます。書けたか（書けなくても、開いている間は一覧に残す）。
+    /// エージェント定義を保存します。書けたら一覧に入れて（同じ ID なら置き換え）真を返します。
     #[cfg(test)]
     fn store_template(&mut self, template: StoredTemplate) -> bool {
         self.try_store_template(template).is_ok()
@@ -15762,6 +15764,7 @@ impl TanacodeApp {
             key,
             original: draft.clone(),
             draft,
+            error: None,
         }));
     }
 
@@ -15800,6 +15803,7 @@ impl TanacodeApp {
                 });
                 ui.add_space(tokens::SP_8);
                 (edited, _, name_ok) = self.template_editor(ui, &draft, false, Some(agent));
+                self.save_error(ui, editing.error.as_deref());
             });
             let save_label = self.public.l.t("save");
             parts.footer(
@@ -15818,6 +15822,7 @@ impl TanacodeApp {
             return;
         }
         if save && name_ok && !waiting {
+            editing.error = None;
             let ticket = self.saves.begin(SaveForm::Agent);
             self.request(Command::Settings(SettingsCommand::SaveAgent {
                 ticket,
@@ -15941,7 +15946,7 @@ impl TanacodeApp {
                     import_icon = self.template_icon_field(ui, &mut icon);
                     ui.add_space(tokens::SP_8);
                     (edited, delete, name_ok) = self.template_editor(ui, &current, false, None);
-                    self.definition_save_error(ui, profile.error.as_deref());
+                    self.save_error(ui, profile.error.as_deref());
                     return;
                 }
                 // Slack の「チャンネルに追加」。押すたびに、このテンプレからエージェントを 1 人追加する。
@@ -15997,7 +16002,7 @@ impl TanacodeApp {
                 import_icon = self.template_icon_field(ui, &mut icon);
                 ui.add_space(tokens::SP_8);
                 (edited, delete, name_ok) = self.template_editor(ui, &current, true, None);
-                self.definition_save_error(ui, profile.error.as_deref());
+                self.save_error(ui, profile.error.as_deref());
             });
             let (icon, label) = if drafting {
                 (Icon::Check, self.public.l.t("channel_create_submit"))
@@ -16069,8 +16074,8 @@ impl TanacodeApp {
         self.agent_profile = Some(profile);
     }
 
-    /// エージェント定義を保存できなかった理由を、ダイアログの入力の下に出します。
-    fn definition_save_error(&mut self, ui: &mut Ui, error: Option<&str>) {
+    /// 保存できなかった理由を、ダイアログの入力の下に出します。
+    fn save_error(&mut self, ui: &mut Ui, error: Option<&str>) {
         let Some(error) = error else {
             return;
         };
@@ -57166,6 +57171,7 @@ mod tests {
                 MasterNote::Fallback(Fallback::Unanswered),
                 "master_note_unanswered",
             ),
+            (MasterNote::TooLong, "judge_note_too_long"),
         ] {
             let mut agent = Agent::new(1, "alice".to_owned(), None);
             let (answer, _wait) = tokio::sync::oneshot::channel();

@@ -207,8 +207,10 @@ impl Core {
             self.refuse(reason);
             return false;
         }
-        self.agents[index].name = name.to_owned();
-        self.save_agent(index);
+        if let Err(error) = self.write_agent_name(index, name) {
+            self.fail("agent_save_failed", error);
+            return false;
+        }
         true
     }
 
@@ -1082,10 +1084,11 @@ impl Core {
     }
 
     /// 編集のダイアログの中身を、エージェントに写して保存します。
-    pub(crate) fn apply_agent_edit(&mut self, index: usize, edited: &StoredTemplate) {
-        if edited.name != self.agents[index].name && !self.rename_agent(index, &edited.name) {
-            return;
-        }
+    pub(crate) fn apply_agent_edit(
+        &mut self,
+        index: usize,
+        edited: &StoredTemplate,
+    ) -> rusqlite::Result<()> {
         let connection = edited
             .connection_id
             .clone()
@@ -1096,22 +1099,107 @@ impl Core {
                     .clone()
                     .filter(|model| !model.trim().is_empty()),
             );
-        if connection != self.agents[index].connection {
-            let _ = self.set_agent_connection(index, connection);
-        }
-        let agent = &mut self.agents[index];
-        if edited.persona_prompt != agent.persona_prompt {
-            // 指示を直したら、定義のファイルから読み直さず、直した指示を使う。
-            agent.persona_prompt = edited.persona_prompt.clone();
-            agent.persona = None;
-        }
-        agent.effort = edited.effort.clone();
-        if edited.context_size != agent.context_size {
+        self.change_agent(index, |agent| {
+            agent.name = plain_name(&edited.name);
+            agent.icon = edited.icon.as_deref().and_then(Avatar::from_id);
+            agent.connection = connection;
+            if edited.persona_prompt != agent.persona_prompt {
+                // 指示を直したら、定義のファイルから読み直さず、直した指示を使う。
+                agent.persona_prompt = edited.persona_prompt.clone();
+                agent.persona = None;
+            }
+            agent.effort = edited.effort.clone();
             agent.context_size = edited.context_size;
-            // 決め直した大きさを、次の依頼を待たずに画面と圧縮の目安に使う。
-            agent.context_window = None;
+        })
+    }
+
+    /// エージェントの名前を変えて書きます（使える名前かは呼ぶ側が確かめる）。書けなければ変えずに失敗を返します。
+    pub(in crate::core) fn write_agent_name(
+        &mut self,
+        index: usize,
+        name: &str,
+    ) -> rusqlite::Result<()> {
+        self.change_agent(index, |agent| agent.name = plain_name(name))
+    }
+
+    /// エージェントの設定を `change` で変え、1 回で書きます。書けなければ設定を元に戻し、失敗を知らせずに返します。
+    /// 接続が替わったときの片付けは、書けてから行います（書けなかったのに動いている CLI を閉じないため）。
+    pub(in crate::core) fn change_agent(
+        &mut self,
+        index: usize,
+        change: impl FnOnce(&mut Agent),
+    ) -> rusqlite::Result<()> {
+        let connection = |core: &Self| core.agent_connection(index).map(|(profile, _)| profile.id);
+        let used = connection(self);
+        let before = AgentConfig::of(&self.agents[index]);
+        change(&mut self.agents[index]);
+        // 接続の側で続いている会話は、別の接続では続けられない。
+        let moved = connection(self) != used;
+        if moved {
+            self.agents[index].provider_session = None;
         }
-        self.save_agent(index);
+        if let Err(error) = self.write_agent(index) {
+            before.restore(&mut self.agents[index]);
+            return Err(error);
+        }
+        if self.agents[index].connection != before.connection {
+            self.agents[index].forget_model_sizes();
+        }
+        if self.agents[index].context_size != before.context_size {
+            // 決め直した大きさを、次の依頼を待たずに画面と圧縮の目安に使う。
+            self.agents[index].context_window = None;
+        }
+        if moved {
+            // 設定は保存できたので、ここでの失敗は知らせるだけにする。
+            let _ = self.leave_connection(index);
+        }
+        Ok(())
+    }
+}
+
+/// 入力した名前から、前後の空白と先頭の @ を除きます。
+fn plain_name(name: &str) -> String {
+    name.trim().trim_start_matches('@').to_owned()
+}
+
+/// エージェントの設定のうち、変更を書けなかったときに元に戻すもの。
+struct AgentConfig {
+    name: String,
+    icon: Option<Avatar>,
+    persona: Option<String>,
+    persona_prompt: String,
+    connection: Option<(String, String)>,
+    provider_session: Option<runtime::ProviderSession>,
+    builtins: crate::provider::Builtins,
+    context_size: Option<usize>,
+    effort: Option<String>,
+}
+
+impl AgentConfig {
+    fn of(agent: &Agent) -> Self {
+        Self {
+            name: agent.name.clone(),
+            icon: agent.icon.clone(),
+            persona: agent.persona.clone(),
+            persona_prompt: agent.persona_prompt.clone(),
+            connection: agent.connection.clone(),
+            provider_session: agent.provider_session.clone(),
+            builtins: agent.builtins,
+            context_size: agent.context_size,
+            effort: agent.effort.clone(),
+        }
+    }
+
+    fn restore(self, agent: &mut Agent) {
+        agent.name = self.name;
+        agent.icon = self.icon;
+        agent.persona = self.persona;
+        agent.persona_prompt = self.persona_prompt;
+        agent.connection = self.connection;
+        agent.provider_session = self.provider_session;
+        agent.builtins = self.builtins;
+        agent.context_size = self.context_size;
+        agent.effort = self.effort;
     }
 }
 

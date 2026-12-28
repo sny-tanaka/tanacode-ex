@@ -35,23 +35,25 @@ impl Core {
         self.agents[index].connection = connection;
         if id(self) != before {
             self.agents[index].provider_session = None;
-            // 前の接続の CLI も閉じる（次の依頼は新しい接続で起こす）。
-            provider::close_live(
-                &self.agents[index].live,
-                provider::CloseCause::ConnectionChanged,
-            );
-            // 前の接続（別のアカウント・設定フォルダ）の Remote Control のセッションには付け直せない。
-            written = self.try_forget_remote_session(index);
-            // 探して読んだ MCP のツールは、前の接続のモデルが知っている物なので、覚えを消す。
-            self.agents[index].mcp.forget_loaded();
+            written = self.leave_connection(index);
         }
-        // 前のモデルの大きさは当てはまらない。次の依頼で決め直す。
         if changed {
-            self.agents[index].context_window = None;
-            // 前の接続のキャッシュの数も当てはまらない。
-            self.agents[index].cache_usage = None;
+            self.agents[index].forget_model_sizes();
         }
         later_failure(written, self.try_store_agent(index).map(|_| ()))
+    }
+
+    /// エージェントの接続が別の接続に替わった後の片付け。
+    pub(in crate::core) fn leave_connection(&mut self, index: usize) -> Result<(), Failure> {
+        // 前の接続の CLI も閉じる（次の依頼は新しい接続で起こす）。
+        provider::close_live(
+            &self.agents[index].live,
+            provider::CloseCause::ConnectionChanged,
+        );
+        // 探して読んだ MCP のツールは、前の接続のモデルが知っている物なので、覚えを消す。
+        self.agents[index].mcp.forget_loaded();
+        // 前の接続（別のアカウント・設定フォルダ）の Remote Control のセッションには付け直せない。
+        self.try_forget_remote_session(index)
     }
 
     /// 人が手でエージェントをオンラインにします。依頼を待たずに CLI を起こし、続いている会話があれば `--resume` で

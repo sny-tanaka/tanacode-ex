@@ -463,7 +463,8 @@ fn チャンネルの編集で_作業フォルダを足し_外せる() {
     harness.run_steps(3);
     assert!(harness.query_by_label(&add).is_some());
     harness.get_by_label(&remove).click();
-    harness.run_steps(2);
+    // 行が減ってダイアログの高さが変わるので、落ち着いてから保存を押す。
+    harness.run_steps(8);
     harness.get_by_label(&save).click();
     harness.run_steps(2);
     let app = harness.state_mut();

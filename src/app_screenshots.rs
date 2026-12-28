@@ -2668,6 +2668,11 @@ fn screenshots() {
         app.new_channel();
         if let Some(draft) = &mut app.channel_draft {
             draft.name = "billing".to_owned();
+            draft.folders = draft
+                .workspace
+                .iter()
+                .map(|path| path.with_file_name("invoice-web"))
+                .collect();
             draft.master = Some("t-coder".to_owned());
         }
     });
@@ -2689,6 +2694,13 @@ fn screenshots() {
     });
     shoot_with("07d-dialog-members", |app, _| {
         app.members_open = Some(app.core.channels[0].id.clone());
+    });
+    shoot_with("07w-dialog-channel-edit-folders", |app, root| {
+        let front = root.with_file_name("invoice-web");
+        std::fs::create_dir_all(&front).unwrap();
+        app.core.channels[0].folders = vec![front];
+        app.update_public();
+        app.open_channel_edit(0);
     });
     shoot_with("07e-dialog-add-agents", |app, _| {
         app.open_add_agents(0);

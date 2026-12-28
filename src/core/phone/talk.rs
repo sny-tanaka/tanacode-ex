@@ -221,7 +221,7 @@ impl Core {
     /// 入力欄の文（キャレットの前まで）に合う候補。選んだあとの文も作って返します（Mac の入力欄と同じ決まり）。
     fn suggest_for_phone(&mut self, index: usize, text: &str, now: f64) -> Vec<Value> {
         let agent = &self.agents[index];
-        let (key, added) = (agent.key.clone(), agent.added_folders.clone());
+        let (key, added) = (agent.key.clone(), agent.other_folders());
         let Some(workspace) = agent.workspace.clone() else {
             return Vec::new();
         };

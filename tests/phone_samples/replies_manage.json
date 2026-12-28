@@ -1074,6 +1074,7 @@
           "template:3": "<png 90ba07bc>"
         },
         "folder": "/work/other",
+        "folders": [],
         "master": "<id>",
         "name": "channel-2",
         "state": "ready"
@@ -1086,6 +1087,7 @@
       },
       "reply": {
         "folder": "/work",
+        "folders": [],
         "name": "general",
         "state": "ready"
       }

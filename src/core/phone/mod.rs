@@ -42,6 +42,7 @@ use crate::{
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
+    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -97,6 +98,17 @@ impl Default for Phone {
             user_icon: Default::default(),
         }
     }
+}
+
+/// スマホに出す、2 つ目以降の作業フォルダの名前と場所。`place` は、チャンネルに設定したフォルダと、そこで働く場所を返します。
+fn folder_names<'a, T: 'a>(
+    folders: impl Iterator<Item = &'a T>,
+    place: impl Fn(&'a T) -> (&'a Path, &'a Path),
+) -> Vec<serde_json::Value> {
+    let folders: Vec<(&Path, &Path)> = folders.map(place).collect();
+    let all: Vec<&Path> = folders.iter().map(|(source, _)| *source).collect();
+    let row = |(source, path): &(&Path, &Path)| serde_json::json!({ "name": crate::work_folder::label(source, &all), "path": path });
+    folders.iter().map(row).collect()
 }
 
 impl Core {
@@ -176,16 +188,35 @@ impl Core {
     fn phone_changed_files(&mut self, place: &str, change: crate::remote_contents::Change) {
         // エクスプローラーとエディタには、変えたエージェントの（チャンネルとスレッドで開いたファイルなら、チャンネルの）
         // 作業フォルダを添えて伝える。
-        let folder = match ra::PhonePlace::parse(place) {
-            Some(place) => self.phone_workspace(&place).map(|found| found.root),
+        let (main, others) = match ra::PhonePlace::parse(place) {
+            Some(place) => match self.phone_workspace(&place) {
+                Some(found) => (Some(found.root), found.added),
+                None => (None, Vec::new()),
+            },
             None => match self.live_agent(place) {
-                Some(index) => self.agents[index].workspace.clone(),
+                Some(index) => {
+                    let agent = &self.agents[index];
+                    (agent.workspace.clone(), agent.other_folders())
+                }
                 None => return,
             },
         };
         self.post_files.lock().refresh();
-        self.effects
-            .push(Effect::Lists(ListsEffect::FilesChanged { folder, change }));
+        // 2 つ目以降の作業フォルダの中を変えたなら、そのフォルダを添える。git の操作はどのフォルダか分からないので、すべてに伝える。
+        let folders = match change.path() {
+            Some(path) => {
+                let found = others.into_iter().find(|folder| path.starts_with(folder));
+                vec![found.or(main)]
+            }
+            None => std::iter::once(main)
+                .chain(others.into_iter().map(Some))
+                .collect(),
+        };
+        for folder in folders {
+            let change = change.clone();
+            let changed = ListsEffect::FilesChanged { folder, change };
+            self.effects.push(Effect::Lists(changed));
+        }
     }
 
     /// スマホがつながっている間、一覧と会話を出します。
@@ -284,6 +315,10 @@ impl Core {
                 "unread": agent.unread,
                 // Mac の一覧と同じ数え方。作業中や対応待ちとどれを出すかは、画面の側で決める。
                 "background": self.background.running_count(&agent.key) > 0,
+                "folders": folder_names(
+                    agent.work_folders.iter().filter(|folder| folder.active),
+                    |folder| (&folder.source, &folder.path),
+                ),
             })
         };
         let live: Vec<&Agent> = self.agents.iter().filter(|agent| !agent.archived).collect();
@@ -302,6 +337,7 @@ impl Core {
                     "master": channel.master,
                     "archived": self.archived_agent_count(&channel.id),
                     "hears_all": channel.master_hears_all,
+                    "folders": folder_names(channel.folders.iter(), |folder| (folder, folder)),
                     "agents": live
                         .iter()
                         .filter(|agent| agent.channel == channel.id)
@@ -394,7 +430,7 @@ impl Core {
             .filter_map(|agent| {
                 let workspace = crate::remote_contents::Workspace {
                     root: agent.workspace.clone()?,
-                    added: agent.added_folders.clone(),
+                    added: agent.other_folders(),
                 };
                 Some((agent.key.clone(), workspace))
             })

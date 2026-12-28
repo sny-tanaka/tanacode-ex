@@ -3,7 +3,7 @@
 //! 長い返事は真ん中を省き、結果の全体も上限で切るので、読む側のコンテキストを食いつぶしません。
 
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) const READ_AGENT: &str = "read_agent";
 pub(crate) const AGENT_DIFF: &str = "get_agent_diff";
@@ -32,10 +32,10 @@ pub(crate) fn definitions() -> Vec<Value> {
         ),
         crate::tools::function(
             AGENT_DIFF,
-            "Return the changes in another agent's folder (on its branch: from the merge base with its base branch to the working tree, including uncommitted and untracked files) as a file list and a unified diff. You can read only agents that share a channel with you. With path, only that file or folder.",
+            "Return the changes in another agent's folder (on its branch: from the merge base with its base branch to the working tree, including uncommitted and untracked files) as a file list and a unified diff. When the channel has several working folders, the result covers each of them. You can read only agents that share a channel with you. With path, only that file or folder.",
             json!({
                 "agent":{"type":"string","description":"Name of the agent, with or without the leading @."},
-                "path":{"type":"string","description":"Path relative to the agent's folder (a file or a folder). Optional."}
+                "path":{"type":"string","description":"Path relative to the agent's folder (a file or a folder), or an absolute path inside one of its other working folders. Optional."}
             }),
             &["agent"],
         ),
@@ -118,6 +118,38 @@ pub(crate) fn render_turns(turns: &[Turn], max: usize) -> String {
         }
     }
     text
+}
+
+/// エージェントの作業フォルダ `main` と、2 つ目以降の作業フォルダ `others` の変更。`path` は `main` からの相対パスか、`others` の
+/// 中の絶対パスで、あればそこだけを返します。
+pub(crate) fn diff_all(
+    main: &Path,
+    others: &[PathBuf],
+    path: Option<&str>,
+) -> Result<String, String> {
+    if let Some(path) = path {
+        let inside =
+            |folder: &PathBuf| Some((folder.clone(), Path::new(path).strip_prefix(folder).ok()?));
+        return match others.iter().find_map(inside) {
+            Some((folder, rest)) if rest.as_os_str().is_empty() => diff(&folder, None),
+            Some((folder, rest)) => diff(&folder, Some(&rest.to_string_lossy())),
+            None => diff(main, Some(path)),
+        };
+    }
+    // 1 つ目と同じ worktree の中のフォルダは、1 つ目の変更に含まれる。
+    let mut others = others
+        .iter()
+        .filter(|folder| !folder.starts_with(main))
+        .peekable();
+    if others.peek().is_none() {
+        return diff(main, None);
+    }
+    let folders = std::iter::once(main).chain(others.map(PathBuf::as_path));
+    let part = |folder: &Path| {
+        let text = diff(folder, None).unwrap_or_else(|error| error);
+        format!("# フォルダ: {}\n{}", folder.display(), text.trim_end())
+    };
+    Ok(cap(folders.map(part).collect::<Vec<_>>().join("\n\n")))
 }
 
 /// フォルダの変更（ブランチの基点から作業中のファイルまで）。`path` があればそこだけ。
@@ -219,5 +251,23 @@ mod tests {
         assert!(diff(dir.path(), Some("../x")).is_err());
         let only = diff(dir.path(), Some("new.txt")).unwrap();
         assert!(!only.contains("README.md"), "{only}");
+        // 2 つ目以降の作業フォルダの変更も、フォルダごとに並べる。
+        let other = tempfile::tempdir().unwrap();
+        crate::worktree::tests::init_repo(other.path());
+        std::fs::write(other.path().join("front.txt"), "画面\n").unwrap();
+        let others = [other.path().to_path_buf()];
+        let both = diff_all(dir.path(), &others, None).unwrap();
+        assert!(
+            both.contains("new.txt") && both.contains("front.txt"),
+            "{both}"
+        );
+        let path = other.path().join("front.txt");
+        let path = path.to_string_lossy();
+        let only = diff_all(dir.path(), &others, Some(&path)).unwrap();
+        assert!(
+            only.contains("front.txt") && !only.contains("new.txt"),
+            "{only}"
+        );
+        assert_eq!(diff_all(dir.path(), &[], None), diff(dir.path(), None));
     }
 }

@@ -326,6 +326,8 @@ pub(crate) struct Agent {
     pub(crate) workspace: Option<PathBuf>,
     /// エージェント専用の worktree のブランチ（`workspace` がその worktree）。
     pub(crate) branch: Option<String>,
+    /// チャンネルの 2 つ目以降の作業フォルダと、そこで働く場所（`Core::sync_work_folders` が決める）。
+    pub(crate) work_folders: Vec<crate::work_folder::WorkFolder>,
     /// チャンネルマスターとして、メンバーの確認への答えを受ける受付（マスター 1 人に 1 つ）。マスターでなければ使いません。
     pub(crate) desk: crate::master_ask::MasterDesk,
     /// ワークスペースのほかに、ファイルのツールで読み書きしてよいフォルダ。
@@ -613,6 +615,7 @@ impl Agent {
             title: None,
             workspace,
             branch: None,
+            work_folders: Vec::new(),
             desk: crate::master_ask::MasterDesk::default(),
             added_folders: Vec::new(),
             invoked_skill: None,
@@ -725,12 +728,18 @@ impl Agent {
         }
     }
 
+    /// 作業フォルダのほかに使えるフォルダ（チャンネルの 2 つ目以降の作業フォルダと、追加フォルダ）。
+    pub(crate) fn other_folders(&self) -> Vec<PathBuf> {
+        crate::work_folder::reachable(&self.work_folders, &self.added_folders)
+    }
+
     /// 保存していた会話から作り直します。アプリを途中で閉じた会話は、止まったものとして描きます。
     pub(crate) fn from_stored(id: u64, stored: StoredAgent, l: &L10n) -> Self {
         let mut agent = Self::new(id, stored.name, stored.workspace);
         agent.key = stored.id;
         agent.title = stored.title;
         agent.branch = stored.branch;
+        agent.work_folders = stored.work_folders;
         agent.added_folders = stored.added_folders;
         agent.outside_files = stored.outside_files;
         agent.channel = stored.channel;
@@ -868,6 +877,7 @@ impl Agent {
             title: self.title.clone(),
             workspace: self.workspace.clone(),
             branch: self.branch.clone(),
+            work_folders: self.work_folders.clone(),
             added_folders: self.added_folders.clone(),
             outside_files: Vec::new(),
             persona: self.persona.clone(),

@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 /// データベースの形の版（`PRAGMA user_version`）。形を変えたら上げます。`ADDITIVE_FROM` から後の版は、
 /// 順に今の形へ移し、中身を引き継ぎます（`Db::migrate`）。それより古い版は、消さずに退けて新しく作ります（`Db::open`）。
-const SCHEMA_VERSION: i64 = 63;
+const SCHEMA_VERSION: i64 = 64;
 
 /// `channels.master_answers` の列に書く値。チャンネルマスターはいつもチャンネル内の実行許可に答える（切り替えは
 /// 無い）ので、この列は読みません。列は前の版のために残し、前の版がオンとして読むよう真を書きます。
@@ -124,6 +124,8 @@ CREATE TABLE channels (
     master TEXT NOT NULL,
     -- チャンネルの作業フォルダ。チャンネルマスターはここで、ほかのエージェントはここの worktree で働く。
     workspace TEXT,
+    -- 2 つ目以降の作業フォルダ（JSON の文字列の配列）。
+    folders TEXT NOT NULL DEFAULT '[]',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     is_archived INTEGER NOT NULL DEFAULT 0,
@@ -233,6 +235,8 @@ CREATE TABLE agents (
     interrupted INTEGER NOT NULL,
     -- ワークスペースのほかに使ってよいフォルダ（JSON の文字列の配列）。
     added_folders TEXT NOT NULL DEFAULT '[]',
+    -- チャンネルの 2 つ目以降の作業フォルダと、そこで働く場所（`work_folder::WorkFolder` の JSON の配列）。
+    work_folders TEXT NOT NULL DEFAULT '[]',
     -- 作業フォルダと追加フォルダの外を読み書きしようとしたファイル（`outside_reads::Entry` の JSON の配列）。
     outside_files TEXT NOT NULL DEFAULT '[]',
     provider_session TEXT,
@@ -757,6 +761,26 @@ fn add_column(
         ))?;
     }
     Ok(())
+}
+
+/// フォルダの並びを、列に置く JSON の文字列の配列にする。
+fn paths_to_json(paths: &[PathBuf]) -> String {
+    Value::from(
+        paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+    )
+    .to_string()
+}
+
+/// [`paths_to_json`] で書いた列を読む。読めないときは空にする。
+fn paths_from_json(text: &str) -> Vec<PathBuf> {
+    serde_json::from_str::<Vec<String>>(text)
+        .unwrap_or_default()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect()
 }
 
 /// 表 `table` に列 `column` があるか。
@@ -1287,6 +1311,11 @@ impl Db {
                 // 62 → 63: 投稿に付けたファイルのパスの列を追加する（以前のバージョンの投稿には無い）。
                 add_column(&tx, "posts", "files", "TEXT NOT NULL DEFAULT '[]'")?;
             }
+            if version < 64 {
+                // 63 → 64: 2 つ目以降の作業フォルダの列を追加する（以前のバージョンのチャンネルは 1 つだけ）。
+                add_column(&tx, "channels", "folders", "TEXT NOT NULL DEFAULT '[]'")?;
+                add_column(&tx, "agents", "work_folders", "TEXT NOT NULL DEFAULT '[]'")?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             return tx.commit();
         }
@@ -1432,9 +1461,9 @@ impl Db {
             "INSERT INTO agents (id, name, title, workspace, branch, persona, persona_prompt,
                 icon_template, icon_path, permission_mode, created_at, updated_at, is_archived,
                 archived_at, interrupted, provider_session, channel, added_folders, connection_id,
-                model, builtins_off, context_size, effort, position)
+                model, builtins_off, context_size, effort, work_folders, position)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?16, ?8, ?9, ?10, ?11, ?12,
-                CASE WHEN ?12 THEN ?11 END, ?13, ?14, ?15, ?17, ?18, ?19, ?20, ?21, ?22,
+                CASE WHEN ?12 THEN ?11 END, ?13, ?14, ?15, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
                 (SELECT coalesce(max(position) + 1, 0) FROM agents WHERE channel = ?15))
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, title = excluded.title,
                 channel = excluded.channel,
@@ -1452,7 +1481,7 @@ impl Db {
                 added_folders = excluded.added_folders,
                 connection_id = excluded.connection_id, model = excluded.model,
                 builtins_off = excluded.builtins_off, context_size = excluded.context_size,
-                effort = excluded.effort",
+                effort = excluded.effort, work_folders = excluded.work_folders",
             params![
                 agent.id,
                 agent.name,
@@ -1473,19 +1502,13 @@ impl Db {
                 provider,
                 agent.channel,
                 icon_template,
-                Value::from(
-                    agent
-                        .added_folders
-                        .iter()
-                        .map(|path| path.to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                )
-                .to_string(),
+                paths_to_json(&agent.added_folders),
                 agent.connection_id,
                 agent.model,
                 Value::from(agent.builtins_off.clone()).to_string(),
                 agent.context_size.map(|size| size as i64),
                 agent.effort,
+                crate::work_folder::encode(&agent.work_folders),
             ],
         )?;
         let entries = agent.entries.iter().enumerate().map(|(at, entry)| {
@@ -1662,7 +1685,7 @@ impl Db {
             "SELECT id, name, title, workspace, branch, persona, persona_prompt, icon_template,
                 NULL, created_at, updated_at, is_archived, interrupted,
                 provider_session, channel, icon_path, added_folders, connection_id, model,
-                builtins_off, context_size, effort, outside_files
+                builtins_off, context_size, effort, outside_files, work_folders
              FROM agents WHERE {filter} ORDER BY created_at, id"
         ))?;
         let mut agents = statement
@@ -1678,11 +1701,7 @@ impl Db {
                     title: row.get(2)?,
                     workspace: row.get::<_, Option<String>>(3)?.map(PathBuf::from),
                     branch: row.get(4)?,
-                    added_folders: serde_json::from_str::<Vec<String>>(&row.get::<_, String>(16)?)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(PathBuf::from)
-                        .collect(),
+                    added_folders: paths_from_json(&row.get::<_, String>(16)?),
                     persona: row.get(5)?,
                     persona_prompt: row.get(6)?,
                     icon: icon_id(row.get(7)?, row.get(15)?),
@@ -1704,6 +1723,7 @@ impl Db {
                     context_size: row.get::<_, Option<i64>>(20)?.map(|size| size as usize),
                     effort: row.get(21)?,
                     outside_files: outside_files_from(&row.get::<_, String>(22)?),
+                    work_folders: crate::work_folder::decode(&row.get::<_, String>(23)?),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1834,10 +1854,11 @@ impl Db {
         let tx = self.write_transaction()?;
         tx.execute(
             "INSERT INTO channels (id, name, master, created_at, updated_at, is_archived,
-                archived_at, workspace, master_answers, master_hears_all, read_top)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, CASE WHEN ?6 THEN ?5 END, ?7, ?8, ?9, ?10)
+                archived_at, workspace, master_answers, master_hears_all, read_top, folders)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, CASE WHEN ?6 THEN ?5 END, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, master = excluded.master,
-                workspace = excluded.workspace, master_answers = excluded.master_answers,
+                workspace = excluded.workspace, folders = excluded.folders,
+                master_answers = excluded.master_answers,
                 master_hears_all = excluded.master_hears_all,
                 updated_at = excluded.updated_at,
                 archived_at = CASE
@@ -1860,6 +1881,7 @@ impl Db {
                 CHANNEL_MASTER_ANSWERS,
                 channel.master_hears_all,
                 channel.read.top(),
+                paths_to_json(&channel.folders),
             ],
         )?;
         {
@@ -2373,20 +2395,23 @@ impl Db {
             let mut folders = Vec::new();
             let mut statement = self
                 .conn
-                .prepare("SELECT id, workspace, added_folders FROM agents")?;
+                .prepare("SELECT id, workspace, added_folders, work_folders FROM agents")?;
             let rows = statement.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
             })?;
             for row in rows {
-                let (id, workspace, added) = row?;
+                let (id, workspace, added, work) = row?;
                 if deleting.contains(&id) {
                     continue;
                 }
                 folders.extend(workspace);
+                let work = crate::work_folder::decode(&work).into_iter();
+                folders.extend(work.map(|folder| folder.path.to_string_lossy().into_owned()));
                 // 追加フォルダが読めなければ、worktree そのものを使っている扱いにする（片付けない側）。
                 match serde_json::from_str::<Vec<String>>(&added) {
                     Ok(added) => folders.extend(added),
@@ -2395,14 +2420,20 @@ impl Db {
             }
             let mut statement = self
                 .conn
-                .prepare("SELECT id, workspace FROM channels WHERE workspace IS NOT NULL")?;
+                .prepare("SELECT id, workspace, folders FROM channels")?;
             let rows = statement.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })?;
             for row in rows {
-                let (id, workspace) = row?;
+                let (id, workspace, others) = row?;
                 if deleting_channel != Some(id.as_str()) {
-                    folders.push(workspace);
+                    folders.extend(workspace);
+                    let others = paths_from_json(&others).into_iter();
+                    folders.extend(others.map(|path| path.to_string_lossy().into_owned()));
                 }
             }
             Ok(folders)
@@ -2820,7 +2851,7 @@ impl Db {
         // 7 番目の欄は前の版の `master_answers` の場所（読まない。ほかの欄の番号を変えないよう NULL を置く）。
         let mut statement = self.conn.prepare(&format!(
             "SELECT id, name, master, created_at, updated_at, is_archived,
-                workspace, NULL, master_hears_all, read_top
+                workspace, NULL, master_hears_all, read_top, folders
              FROM channels WHERE {filter} ORDER BY created_at, id"
         ))?;
         let mut channels = statement
@@ -2843,6 +2874,7 @@ impl Db {
                     archive: Default::default(),
                     prefix: Default::default(),
                     before_head: None,
+                    folders: paths_from_json(&row.get::<_, String>(10)?),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -5366,6 +5398,12 @@ mod tests {
             check(&mut db, &|agent| agent.workspace = Some(trailing.clone())),
             (true, false)
         );
+        // 2 つ目以降の作業フォルダで働く場所
+        let place = crate::work_folder::WorkFolder::in_place(&worktree.join("sub"));
+        assert_eq!(
+            check(&mut db, &|agent| agent.work_folders = vec![place.clone()]),
+            (true, false)
+        );
         // シンボリックリンクを通した同じフォルダ
         assert_eq!(
             check(&mut db, &|agent| agent.workspace = Some(link.clone())),
@@ -6804,6 +6842,40 @@ mod tests {
             store.get(&resume.id).map(|m| m.state),
             Some(crate::scheduled::State::Missed)
         );
+    }
+
+    #[test]
+    fn 版63のデータベースは作業フォルダの列を足し_今までのフォルダは変えない() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(dir.path());
+        let mut channel = channel_with_id("c-1", "s-1");
+        channel.workspace = Some(PathBuf::from("/work/back"));
+        let mut agent = crate::store::tests::agent("s-1", 10);
+        agent.work_folders = Vec::new();
+        {
+            let mut db = Db::open(&path).unwrap();
+            db.save_channel(&channel).unwrap();
+            db.save_agent(&agent).unwrap();
+            db.conn
+                .execute_batch(
+                    "ALTER TABLE channels DROP COLUMN folders;
+                     ALTER TABLE agents DROP COLUMN work_folders;
+                     PRAGMA user_version = 63;",
+                )
+                .unwrap();
+        }
+        let mut db = Db::open(&path).unwrap();
+        assert_eq!(user_version(&db.conn).unwrap(), SCHEMA_VERSION);
+        let read = db.open_channels().unwrap().remove(0);
+        assert_eq!(read.workspace, channel.workspace);
+        assert!(read.folders.is_empty());
+        let stored = db.agent("s-1").unwrap().unwrap();
+        assert_eq!(stored.workspace, agent.workspace);
+        assert!(stored.work_folders.is_empty());
+        // 足したフォルダは、書いて読み戻せる。
+        channel.folders = vec![PathBuf::from("/work/front")];
+        db.save_channel(&channel).unwrap();
+        assert_eq!(db.open_channels().unwrap()[0].folders, channel.folders);
     }
 
     #[test]

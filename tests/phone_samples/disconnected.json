@@ -95,6 +95,7 @@
           {
             "background": false,
             "busy": true,
+            "folders": [],
             "key": "agent-0",
             "name": "claude",
             "title": "",
@@ -104,6 +105,7 @@
           {
             "background": false,
             "busy": true,
+            "folders": [],
             "key": "agent-1",
             "name": "a",
             "title": "サンプルを直して",
@@ -113,6 +115,7 @@
           {
             "background": false,
             "busy": true,
+            "folders": [],
             "key": "agent-2",
             "name": "b",
             "title": "",
@@ -121,6 +124,7 @@
           }
         ],
         "archived": 1,
+        "folders": [],
         "hears_all": false,
         "id": "channel-0",
         "key": "channel:channel-0",
@@ -134,6 +138,7 @@
           {
             "background": false,
             "busy": false,
+            "folders": [],
             "key": "agent-3",
             "name": "claude",
             "title": "",
@@ -142,6 +147,7 @@
           }
         ],
         "archived": 0,
+        "folders": [],
         "hears_all": false,
         "id": "channel-1",
         "key": "channel:channel-1",

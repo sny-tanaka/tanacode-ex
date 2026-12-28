@@ -207,6 +207,19 @@ pub(crate) enum Change {
     Git,
 }
 
+impl Change {
+    /// 変えたファイルかフォルダ。`Git` は、どのフォルダの物か分からないので `None`。
+    pub(crate) fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Wrote(path)
+            | Self::Created(path)
+            | Self::Renamed { from: path, .. }
+            | Self::Trashed(path) => Some(path),
+            Self::Git => None,
+        }
+    }
+}
+
 /// 頼みが済んだ結果。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Done {
@@ -322,6 +335,24 @@ impl Workspace {
             added: Vec::new(),
         }
     }
+}
+
+/// 頼みの `root`（2 つ目以降の作業フォルダの絶対パス。無ければ null）を基にした作業フォルダにします。追加したフォルダに無い
+/// 場所は断ります。
+pub(crate) fn rooted(
+    workspace: Option<Workspace>,
+    root: &Value,
+) -> Result<Option<Workspace>, Failure> {
+    let wanted = match root {
+        Value::Null => return Ok(workspace),
+        Value::String(path) => Path::new(path),
+        _ => return Err(Failure::BadRequest),
+    };
+    let mut workspace = workspace.ok_or(Failure::NoWorkspace)?;
+    let mut added = workspace.added.iter_mut();
+    let found = added.find(|folder| *folder == wanted);
+    std::mem::swap(found.ok_or(Failure::Outside)?, &mut workspace.root);
+    Ok(Some(workspace))
 }
 
 /// 頼みに応えます（`workspace` は会話のエージェントの作業フォルダ）。ファイルを読み書きするので、待ち受けの糸の外で呼びます。
@@ -684,6 +715,24 @@ mod tests {
             "type": "call", "id": 1, "kind": "write_file", "agent": "a", "path": path, "text": text, "base": base,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn 二つ目以降の作業フォルダを基にでき_追加していない場所は断る() {
+        let workspace = Workspace {
+            root: PathBuf::from("/back"),
+            added: vec![PathBuf::from("/front"), PathBuf::from("/docs")],
+        };
+        let rooted = |root: Value| rooted(Some(workspace.clone()), &root);
+        assert_eq!(rooted(Value::Null), Ok(Some(workspace.clone())));
+        let front = rooted(json!("/front")).unwrap().unwrap();
+        assert_eq!(front.root, Path::new("/front"));
+        assert_eq!(
+            front.added,
+            [PathBuf::from("/back"), PathBuf::from("/docs")]
+        );
+        assert_eq!(rooted(json!("/etc")), Err(Failure::Outside));
+        assert_eq!(rooted(json!(1)), Err(Failure::BadRequest));
     }
 
     #[test]

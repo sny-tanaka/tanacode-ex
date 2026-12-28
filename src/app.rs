@@ -262,16 +262,24 @@ fn post_place(public: &Public, channel: &Channel, author: &Member) -> crate::pos
     let Member::Agent(key) = author else {
         return crate::post_files::Place {
             own: folder,
+            added: channel.folders.clone(),
             ..Default::default()
         };
     };
-    let (own, added) = match public.agent(key) {
-        Some(agent) => (agent.workspace.clone(), agent.added_folders.clone()),
+    let (own, mut added) = match public.agent(key) {
+        Some(agent) => (agent.workspace.clone(), agent.other_folders()),
         None => {
             let gone = public.archived_agents.get(key);
             gone.map(|agent| agent.folders.clone()).unwrap_or_default()
         }
     };
+    // 書き手が worktree を使うフォルダも、もとのフォルダのパスで書くことがある。
+    let others = channel.folders.iter();
+    let others: Vec<PathBuf> = others
+        .filter(|path| !added.contains(path))
+        .cloned()
+        .collect();
+    added.extend(others);
     crate::post_files::Place {
         own,
         added,
@@ -1128,6 +1136,8 @@ struct ChannelEdit {
     id: String,
     name: String,
     workspace: Option<PathBuf>,
+    /// 2 つ目以降の作業フォルダ。
+    folders: Vec<PathBuf>,
     /// 保存できなかった理由（文言のキー）。
     problem: Option<&'static str>,
 }
@@ -1248,6 +1258,9 @@ pub(crate) struct TanacodeApp {
     open_thread: Option<String>,
     /// チャンネルを見ている間、右の作業台にフォルダを映すメンバー（チャンネルの ID ごと。アプリを閉じるまで）。
     member_folders: HashMap<String, String>,
+    /// 作業フォルダが 2 つ以上あるチャンネル（ID）で、作業台に映すように選んだフォルダ（`Channel::folders` の 1 つ）。無ければ
+    /// 1 つ目の作業フォルダを映す。
+    folder_choice: HashMap<String, PathBuf>,
     /// チャンネルとスレッドに投稿する入力欄（いま見ている場所の物。ほかの場所の書きかけは `drafts` にしまう）。
     channel_input: String,
     /// 入力欄（場所ごと）の文に、入っている、人が打っていない部分。送るときに分ける。無い場所は全部を人が打った文。文と一緒に下書きに
@@ -1764,7 +1777,13 @@ impl TanacodeApp {
                         // アーカイブするときに進める。
                         left_at: agent.updated_at,
                         departed: false,
-                        folders: (agent.workspace, agent.added_folders),
+                        folders: (
+                            agent.workspace,
+                            crate::work_folder::reachable(
+                                &agent.work_folders,
+                                &agent.added_folders,
+                            ),
+                        ),
                     },
                 )
             })
@@ -1930,6 +1949,7 @@ impl TanacodeApp {
             view: OpenView::Channel(None),
             open_thread: None,
             member_folders: HashMap::new(),
+            folder_choice: HashMap::new(),
             channel_input: String::new(),
             inserted_text: draft_inserted,
             drafts,
@@ -2204,7 +2224,8 @@ impl TanacodeApp {
         let Some(workspace) = self.workbench_folder() else {
             return Vec::new();
         };
-        if profile.kind != ProviderKind::Claude {
+        // CLI がプロジェクトの設定を読むのは、起点の（1 つ目の）作業フォルダだけ。
+        if profile.kind != ProviderKind::Claude || Self::is_more_folder(&public, &workspace) {
             return Vec::new();
         }
         let roots = &public.dialogs.claude_settings_roots;
@@ -3172,10 +3193,12 @@ impl TanacodeApp {
         self.saves.forget(SaveForm::ChannelDraft);
         if let Some(kept) = self.kept_drafts.channel.take() {
             self.picker.opened(picker::Form::ChannelDraft);
+            self.picker.opened(picker::Form::ChannelDraftMore);
             self.channel_draft = Some(kept);
             return;
         }
         self.picker.opened(picker::Form::ChannelDraft);
+        self.picker.opened(picker::Form::ChannelDraftMore);
         self.channel_draft = Some(ChannelDraft {
             name: public.next_channel_name(),
             workspace,
@@ -3208,16 +3231,42 @@ impl TanacodeApp {
 
     /// 右の作業台（エクスプローラー・エディタ・検索・ソース管理・⌘P）が見るフォルダ。チャンネルを見ている間は
     /// チャンネルの作業フォルダ（マスターが交代して worktree で働いていても変わらない）、エージェントを見ている間は
-    /// そのエージェントの作業フォルダ。
+    /// そのエージェントの作業フォルダ。チャンネルに作業フォルダが 2 つ以上あれば、選んだフォルダ（`folder_choice`）の、
+    /// その人が働く場所。
     fn workbench_folder(&self) -> Option<PathBuf> {
         let public = self.snapshot();
+        let place = |agent: &AgentHead, channel: Option<&Channel>| {
+            let chosen = channel.and_then(|channel| self.chosen_folder(channel));
+            let chosen = chosen.and_then(|source| agent.place_of(source));
+            chosen.or(agent.workspace.as_ref()).cloned()
+        };
         if let Some(channel) = self.channel_in_focus(&public) {
             return match self.shown_member_of(&public, channel) {
-                Some(member) => member.workspace.clone(),
-                None => channel.workspace.clone(),
+                Some(member) => place(member, Some(channel)),
+                None => self
+                    .chosen_folder(channel)
+                    .or(channel.workspace.as_ref())
+                    .cloned(),
             };
         }
-        public.agent(self.current_agent()?)?.workspace.clone()
+        let agent = public.agent(self.current_agent()?)?;
+        place(agent, public.channel(&agent.channel).map(Arc::as_ref))
+    }
+
+    /// 作業台に映すように選んだ、チャンネルの 2 つ目以降の作業フォルダ（1 つ目を映すなら `None`）。
+    fn chosen_folder<'a>(&self, channel: &'a Channel) -> Option<&'a PathBuf> {
+        let chosen = self.folder_choice.get(&channel.id)?;
+        channel.folders.iter().find(|folder| *folder == chosen)
+    }
+
+    /// `path` が、どこかのチャンネルの 2 つ目以降の作業フォルダか、そこで働く場所か。
+    fn is_more_folder(public: &Public, path: &Path) -> bool {
+        let channel = |channel: &Arc<Channel>| channel.folders.iter().any(|folder| folder == path);
+        let agent = |agent: &Arc<AgentHead>| {
+            let mut folders = agent.work_folders.iter();
+            folders.any(|folder| folder.path == path)
+        };
+        public.channels.iter().any(channel) || public.agents.iter().any(agent)
     }
 
     /// 作業台がフォルダを映すチャンネル。ほかのエージェントを対象に描いている間（`focus`）は `None`。
@@ -3247,14 +3296,20 @@ impl TanacodeApp {
         let current = self
             .channel_in_focus(public)
             .or_else(|| public.channel(&shown.channel).map(Arc::as_ref));
-        let works_here =
-            |agent: &&Arc<AgentHead>| !agent.archived && agent.workspace.as_deref() == Some(home);
+        let works_here = |agent: &&Arc<AgentHead>| {
+            let mut others = agent.work_folders.iter().filter(|folder| folder.active);
+            !agent.archived
+                && (agent.workspace.as_deref() == Some(home)
+                    || others.any(|folder| folder.path == home))
+        };
         // 見ているチャンネルを先に探す（同じフォルダを使うチャンネルが、ほかにもあるとき）。
         let channels = current
             .into_iter()
             .chain(public.channels.iter().map(Arc::as_ref));
         for channel in channels {
-            let found = if channel.workspace.as_deref() == Some(home) {
+            let found = if channel.workspace.as_deref() == Some(home)
+                || channel.folders.iter().any(|folder| folder == home)
+            {
                 public
                     .agent(&channel.master)
                     .filter(|master| !master.archived)
@@ -3282,7 +3337,11 @@ impl TanacodeApp {
         let members = channel.members.iter().filter_map(|key| public.agent(key));
         members
             .filter(|agent| {
-                !agent.archived && agent.workspace.is_some() && agent.workspace != channel.workspace
+                let mut others = agent.work_folders.iter().filter(|folder| folder.active);
+                !agent.archived
+                    && agent.workspace.is_some()
+                    && (agent.workspace != channel.workspace
+                        || others.any(|folder| folder.path != folder.source))
             })
             .map(Arc::as_ref)
             .collect()
@@ -5211,7 +5270,10 @@ impl TanacodeApp {
         // 場所は相対パスで書くので、ファイルのあるフォルダの持ち主に届ける（別の worktree の同じ名前のファイルと
         // 取り違えない）。持ち主がもういなければ、映しているフォルダの持ち主にフルパスで伝える。
         let owner = self.comment_owner(&public);
-        self.editor.full_places = owner.is_none();
+        // 2 つ目以降の作業フォルダのファイルは、相対パスでは 1 つ目の作業フォルダの物と取り違えるので、フルパスで伝える。
+        let home = self.editor.active_home().or(workspace.as_deref());
+        let more = home.is_some_and(|home| Self::is_more_folder(&public, home));
+        self.editor.full_places = owner.is_none() || more;
         let shown = self.workbench_agent(&public).map(|agent| &agent.key);
         let owner = owner.or(shown.cloned()).unwrap_or_default();
         let kept = public.lists.review_comments.get(&owner);
@@ -8966,7 +9028,7 @@ impl TanacodeApp {
             .as_ref()
             .is_none_or(|(loaded, _)| loaded != &key)
         {
-            let files = crate::file_ref::list(&workspace, &agent.added_folders);
+            let files = crate::file_ref::list(&workspace, &agent.other_folders());
             self.file_refs = Some((key, files));
         }
         // つないだ MCP サーバーの resources も、ファイルと並べて出す（Claude Code と同じ `@サーバー:URI`）。
@@ -9062,7 +9124,7 @@ impl TanacodeApp {
             .as_ref()
             .is_none_or(|(loaded, made_from, _)| loaded != &key || made_from != &prompts)
         {
-            let roots = crate::skills::Roots::of(&workspace, &agent.added_folders);
+            let roots = crate::skills::Roots::of(&workspace, &agent.other_folders());
             let list = crate::commands::list(&roots, &prompts);
             self.command_list = Some((key, prompts, list));
         }
@@ -9520,6 +9582,16 @@ impl TanacodeApp {
             .clone()
             .unwrap_or_else(|| self.public.l.t("agent_branch_none"));
         ui.prose(RichText::new(branch).color(theme::TEXT_PRIMARY));
+        // チャンネルの 2 つ目以降の作業フォルダで働く場所（変えるのはチャンネルの編集）。
+        let mut work = agent.work_folders.iter().filter(|folder| folder.active);
+        if let Some(first) = work.next() {
+            ui.add_space(tokens::SP_8);
+            ui.label(secondary(self.public.l.t("channel_folders")));
+            for folder in std::iter::once(first).chain(work) {
+                let path = RichText::new(folder.path.to_string_lossy()).color(theme::TEXT_PRIMARY);
+                ui.add(egui::Label::new(path).truncate());
+            }
+        }
         // 追加フォルダ。
         ui.add_space(tokens::SP_8);
         ui.label(secondary(self.public.l.t("added_folders")));
@@ -10596,7 +10668,8 @@ impl TanacodeApp {
             ],
         );
         list::activity_separator(ui);
-        // 作業フォルダ。チャンネルを見ているときは、押すとメンバーの専用の worktree に切り替えられる。
+        // 作業フォルダ。押すと、チャンネルの 2 つ目以降の作業フォルダと、チャンネルを見ているときはメンバーの専用の
+        // worktree に切り替えられる。
         let folder = self
             .workbench_folder()
             .map(|path| path.to_string_lossy().into_owned());
@@ -10612,7 +10685,10 @@ impl TanacodeApp {
         let member = shown
             .as_ref()
             .and_then(|(channel, _)| self.shown_member_of(&public, channel));
-        let sense = if shown.is_some() {
+        let folders_of = self
+            .terminal_channel(&public)
+            .filter(|channel| !channel.folders.is_empty());
+        let sense = if shown.is_some() || folders_of.is_some() {
             Sense::click()
         } else {
             Sense::hover()
@@ -10624,9 +10700,33 @@ impl TanacodeApp {
             }
             None => Icon::Folder.paint(ui, rect.center(), IconSize::Large, theme::TEXT_TERTIARY),
         });
-        if let Some((channel, members)) = shown {
+        if shown.is_some() || folders_of.is_some() {
             let mut picked = None;
+            let mut picked_folder = None;
             overlay::menu(&response, |ui| {
+                if let Some(channel) = folders_of {
+                    let chosen = self.chosen_folder(channel);
+                    let main = channel.workspace.as_ref().map(|main| (main, None));
+                    let more = channel.folders.iter().map(|folder| (folder, Some(folder)));
+                    let all: Vec<_> = main.into_iter().chain(more).collect();
+                    let paths: Vec<&Path> = all.iter().map(|(path, _)| path.as_path()).collect();
+                    for (path, choice) in &all {
+                        let label = crate::work_folder::label(path, &paths);
+                        if MenuRow::new(Icon::Folder, &label)
+                            .checked(chosen == *choice)
+                            .show(ui)
+                            .clicked()
+                        {
+                            picked_folder = Some(choice.cloned());
+                        }
+                    }
+                }
+                let Some((channel, members)) = &shown else {
+                    return;
+                };
+                if folders_of.is_some() {
+                    overlay::menu_separator(ui);
+                }
                 let label = format!("#{}", channel.name);
                 if MenuRow::new(Icon::Hash, &label)
                     .checked(member.is_none())
@@ -10635,7 +10735,7 @@ impl TanacodeApp {
                 {
                     picked = Some(None);
                 }
-                for &agent in &members {
+                for &agent in members {
                     let label = format!("@{}", agent.name);
                     let person = Member::Agent(agent.key.clone());
                     let paint = |ui: &Ui, rect: Rect| self.paint_avatar(ui, rect, &person);
@@ -10648,7 +10748,14 @@ impl TanacodeApp {
                     }
                 }
             });
-            if let Some(picked) = picked {
+            if let (Some(picked), Some(channel)) = (picked_folder, folders_of) {
+                let channel = channel.id.clone();
+                match picked {
+                    Some(folder) => self.folder_choice.insert(channel, folder),
+                    None => self.folder_choice.remove(&channel),
+                };
+            }
+            if let (Some(picked), Some((channel, _))) = (picked, &shown) {
                 let channel = channel.id.clone();
                 match picked {
                     Some(key) => self.member_folders.insert(channel, key),
@@ -15655,11 +15762,13 @@ impl TanacodeApp {
             return;
         };
         self.picker.opened(picker::Form::ChannelEdit);
+        self.picker.opened(picker::Form::ChannelEditMore);
         self.saves.forget(SaveForm::ChannelEdit);
         self.channel_edit = Some(ChannelEdit {
             id: channel.id.clone(),
             name: channel.name.clone(),
             workspace: channel.workspace.clone(),
+            folders: channel.folders.clone(),
             problem: None,
         });
     }
@@ -15674,9 +15783,12 @@ impl TanacodeApp {
         let Some(channel) = public.channel(&editing.id) else {
             return;
         };
-        let dirty = editing.name != channel.name || editing.workspace != channel.workspace;
+        let dirty = editing.name != channel.name
+            || editing.workspace != channel.workspace
+            || editing.folders != channel.folders;
         let waiting = self.saves.waits(SaveForm::ChannelEdit);
         let mut choose_folder = false;
+        let mut add_folder = false;
         let title = self.public.l.t("channel_edit");
         let close_label = self.public.l.t("close");
         let response = Dialog::new(
@@ -15706,6 +15818,7 @@ impl TanacodeApp {
                     "channel_folder_change",
                     true,
                 );
+                add_folder = more_folders(ui, &self.public.l, &mut editing.folders);
                 widgets::form_help(ui, &self.public.l.t("channel_folder_note"));
                 if let Some(problem) = editing.problem {
                     widgets::form_error(ui, &self.public.l.t(problem));
@@ -15723,6 +15836,9 @@ impl TanacodeApp {
         if choose_folder {
             self.pick_field(picker::Form::ChannelEdit);
         }
+        if add_folder {
+            self.pick_field(picker::Form::ChannelEditMore);
+        }
         if save && !waiting {
             editing.problem = None;
             let ticket = self.saves.begin(SaveForm::ChannelEdit);
@@ -15731,6 +15847,7 @@ impl TanacodeApp {
                 channel: editing.id.clone(),
                 name: editing.name.clone(),
                 workspace: editing.workspace.clone(),
+                folders: editing.folders.clone(),
             }));
         }
         self.channel_edit = Some(editing);
@@ -16218,6 +16335,12 @@ impl TanacodeApp {
                     "channel_folder_change",
                     true,
                 );
+                // 2 つ目以降の作業フォルダは見せるだけにする（変えるのはチャンネルの編集）。
+                for folder in &channel.folders {
+                    ui.add_space(tokens::SP_4);
+                    let width = ui.available_width();
+                    widgets::path_field(ui, Some(&folder.to_string_lossy()), "", width);
+                }
                 ui.add_space(tokens::SP_8);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 // マスターの行の下に、メンション以外にも反応するかのチェック（変えたらすぐ保存する）。説明は 1 行にし、
@@ -17757,6 +17880,7 @@ impl TanacodeApp {
         let l = &self.public.l;
         let waiting = self.saves.waits(SaveForm::ChannelDraft);
         let mut choose_folder = false;
+        let mut add_folder = false;
         let mut new_template = false;
         let mut create = false;
         let mut cancel = false;
@@ -17904,6 +18028,10 @@ impl TanacodeApp {
                 caption(ui, l.t("channel_create_folder"));
                 choose_folder =
                     folder_row(ui, l, draft.workspace.as_deref(), "choose_folder", true);
+                // 1 つ目を選んでから、2 つ目以降を足せる。
+                if draft.workspace.is_some() {
+                    add_folder = more_folders(ui, l, &mut draft.folders);
+                }
                 ui.add_space(tokens::SP_8);
                 caption(ui, l.t("channel_create_master"));
                 // 選べるエージェント定義が無ければ、欄の代わりに、作成する入口を出す。
@@ -17972,6 +18100,9 @@ impl TanacodeApp {
         }
         if choose_folder {
             self.pick_field(picker::Form::ChannelDraft);
+        }
+        if add_folder {
+            self.pick_field(picker::Form::ChannelDraftMore);
         }
         if cancel {
             return;
@@ -19197,8 +19328,9 @@ fn conversation_rows(
     // シェルのコードブロックの「実行」（アーカイブしたエージェントには付けません）。
     let run = (!agent.archived).then(|| l.t("markdown_run"));
     // 確かめた結果は 3 秒ごとに忘れる（エージェントがあとで書いたファイルもリンクにする）。
+    let folders = agent.other_folders();
     match &mut view.file_links {
-        Some((resolver, at)) if resolver.same(&agent.workspace, &agent.added_folders) => {
+        Some((resolver, at)) if resolver.same(&agent.workspace, &folders) => {
             if now - *at > 3.0 {
                 resolver.forget();
                 *at = now;
@@ -19206,11 +19338,7 @@ fn conversation_rows(
         }
         links => {
             *links = Some((
-                crate::file_links::Resolver::new(
-                    agent.workspace.clone(),
-                    agent.added_folders.clone(),
-                    home_dir(),
-                ),
+                crate::file_links::Resolver::new(agent.workspace.clone(), folders, home_dir()),
                 now,
             ));
         }
@@ -22137,6 +22265,34 @@ fn folder_row(
         });
     });
     clicked
+}
+
+/// 2 つ目以降の作業フォルダの行（右に、ファイルマネージャーで開くボタンと、外すボタン）と、足すボタン。足すボタンが
+/// 押されたら真を返します。
+fn more_folders(ui: &mut Ui, l: &L10n, folders: &mut Vec<PathBuf>) -> bool {
+    let mut remove = None;
+    for (position, folder) in folders.iter().enumerate() {
+        ui.add_space(tokens::SP_4);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let tip = l
+                    .t("channel_folder_remove")
+                    .replace("{folder}", &folder.to_string_lossy());
+                if icon_button(ui, Icon::Close, ButtonStyle::Boxed, &tip, true).clicked() {
+                    remove = Some(position);
+                }
+                let texts = reveal_texts(l);
+                crate::explorer::reveal_button(ui, ButtonStyle::Boxed, Some(folder), &texts);
+                let width = ui.available_width();
+                widgets::path_field(ui, Some(&folder.to_string_lossy()), "", width);
+            });
+        });
+    }
+    if let Some(position) = remove {
+        folders.remove(position);
+    }
+    ui.add_space(tokens::SP_4);
+    icon_text_button(ui, Icon::Add, &l.t("channel_folders_add")).clicked()
 }
 
 /// 初めての起動の案内の、ステップの様子。
@@ -37651,6 +37807,55 @@ mod tests {
         app.core.agents[1].archived = true;
         app.update_public();
         assert_eq!(app.workbench_folder(), shared);
+    }
+
+    #[test]
+    fn 作業台は_チャンネルの足した作業フォルダに切り替えられる() {
+        let dir = workspace();
+        let (front, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut app = empty_app(false, dir.path());
+        app.invite_new_agent(0, None, None);
+        let source = front.path().to_path_buf();
+        app.core.channels[0].folders = vec![source.clone()];
+        app.core.agents[1].work_folders = vec![crate::work_folder::WorkFolder {
+            source: source.clone(),
+            path: own.path().to_path_buf(),
+            branch: Some("tanacode/a".to_owned()),
+            active: true,
+        }];
+        app.toasts = Toasts::default();
+        app.update_public();
+        app.select_channel(0);
+        app.update_public();
+        let main = app.core.channels[0].workspace.clone();
+        assert_eq!(app.workbench_folder(), main);
+        // フォルダのアイコンのメニューで選ぶ。
+        let label = crate::work_folder::label(&source, &[]);
+        let tip = app
+            .core
+            .l
+            .t("activity_owner_folder")
+            .replace("{path}", &main.unwrap().to_string_lossy());
+        let mut harness = harness(app);
+        harness.run_steps(2);
+        harness.get_by_label(&tip).click();
+        harness.run_steps(3);
+        harness.get_by_label(&label).click();
+        harness.run_steps(2);
+        let app = harness.state_mut();
+        assert_eq!(app.workbench_folder(), Some(source.clone()));
+        // ファイルの場所は、1 つ目のフォルダの物と取り違えないようフルパスで伝える。
+        assert!(TanacodeApp::is_more_folder(&app.snapshot(), &source));
+        // メンバーを映すと、そのメンバーの worktree になる。
+        let channel = app.core.channels[0].id.clone();
+        let key = app.core.agents[1].key.clone();
+        app.member_folders.insert(channel, key);
+        assert_eq!(app.workbench_folder().as_deref(), Some(own.path()));
+        // チャンネルから外したら、1 つ目に戻る。
+        app.core.channels[0].folders.clear();
+        app.core.agents[1].work_folders.clear();
+        app.update_public();
+        assert_eq!(app.workbench_folder(), app.core.agents[1].workspace);
     }
 
     #[test]
@@ -53596,6 +53801,7 @@ mod tests {
         let mut draft = ChannelDraft {
             name: "review".to_owned(),
             workspace: None,
+            folders: Vec::new(),
             master: Some("t-reviewer".to_owned()),
             members: vec![("t-reviewer".to_owned(), 2)],
             problem: None,
@@ -58867,6 +59073,7 @@ mod tests {
         let draft = ChannelDraft {
             name: "latest".to_owned(),
             workspace: Some(workspace.to_path_buf()),
+            folders: Vec::new(),
             master: None,
             members: Vec::new(),
             problem: None,
@@ -59845,6 +60052,7 @@ mod tests {
             let draft = ChannelDraft {
                 name: name.to_owned(),
                 workspace: Some(dir.path().to_path_buf()),
+                folders: Vec::new(),
                 master: None,
                 members: Vec::new(),
                 problem: None,
@@ -60022,6 +60230,7 @@ mod tests {
             let draft = ChannelDraft {
                 name: name.to_owned(),
                 workspace: Some(dir.path().to_path_buf()),
+                folders: Vec::new(),
                 master: None,
                 members: Vec::new(),
                 problem: None,

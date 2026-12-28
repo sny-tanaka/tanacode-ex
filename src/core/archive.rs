@@ -119,10 +119,13 @@ pub(crate) fn build_candidates(
         } else {
             // ほかのエージェントかチャンネルも、この worktree かその下のフォルダを使っているなら、片付けない。
             db.agent(&key).ok().flatten().and_then(|stored| {
-                stored.branch?;
-                stored.workspace.filter(|path| {
-                    worktree::removable(path) && !db.workspace_in_use(path, deleting, channel)
-                })
+                let main = stored.workspace.filter(|_| stored.branch.is_some());
+                let others = stored.work_folders.iter();
+                main.into_iter()
+                    .chain(others.filter_map(crate::work_folder::WorkFolder::worktree))
+                    .find(|path| {
+                        worktree::removable(path) && !db.workspace_in_use(path, deleting, channel)
+                    })
             })
         };
         Member {

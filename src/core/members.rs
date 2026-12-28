@@ -23,6 +23,17 @@ pub(crate) struct Invited {
     pub index: usize,
     /// 作業フォルダが git のリポジトリでなく、チャンネルマスターと同じフォルダを共有している。
     pub shared: bool,
+    /// 場所を用意できなかった、2 つ目以降の作業フォルダの知らせ。
+    pub problems: Vec<String>,
+}
+
+impl Invited {
+    /// 作ったときに添える注意（無ければ `None`）。
+    pub(crate) fn note(&self, l: &crate::l10n::L10n) -> Option<String> {
+        let shared = self.shared.then(|| l.t("worktree_not_repo"));
+        let lines: Vec<String> = shared.into_iter().chain(self.problems.clone()).collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
 }
 
 /// アーカイブしたチャンネルを戻せなかったわけ。
@@ -295,8 +306,8 @@ impl Core {
     pub(crate) fn notify_invited(&mut self, result: Result<Invited, String>) -> Option<usize> {
         match result {
             Ok(invited) => {
-                if invited.shared {
-                    self.warn(self.l.t("worktree_not_repo"));
+                if let Some(note) = invited.note(&self.l) {
+                    self.warn(note);
                 }
                 Some(invited.index)
             }
@@ -379,7 +390,12 @@ impl Core {
             agent.persona_prompt = persona.prompt;
         }
         self.invite(channel, index);
-        Ok(Invited { index, shared })
+        let problems = self.sync_work_folders(index);
+        Ok(Invited {
+            index,
+            shared,
+            problems,
+        })
     }
 
     /// チャンネルマスターに返す、作ったエージェントの知らせ。
@@ -393,6 +409,22 @@ impl Core {
             None => text.push_str(
                 "作業フォルダが git リポジトリではないため、worktree を使わず同じフォルダに作成しました。",
             ),
+        }
+        let more: Vec<String> = (agent.work_folders.iter())
+            .filter(|folder| folder.active)
+            .map(|folder| match &folder.branch {
+                Some(branch) => format!("{}（ブランチ {branch}）", folder.path.display()),
+                None => folder.path.display().to_string(),
+            })
+            .collect();
+        if !more.is_empty() {
+            text.push_str(&format!(
+                "2 つ目以降の作業フォルダでは、次の場所で働きます: {}。",
+                more.join(", ")
+            ));
+        }
+        for problem in &created.problems {
+            text.push_str(&format!("{problem} "));
         }
         text.push_str("作業を依頼するときはメンションしてください。");
         text
@@ -782,7 +814,7 @@ impl Core {
                 departed: false,
                 folders: (
                     self.agents[index].workspace.clone(),
-                    self.agents[index].added_folders.clone(),
+                    self.agents[index].other_folders(),
                 ),
             },
         );
@@ -851,6 +883,11 @@ impl Core {
         self.save_channel(channel);
         // まだ何も頼んでいないエージェントでも、閉じた印を消すために書き直す。
         self.save_agent(index);
+        // アーカイブ中に変わったチャンネルの作業フォルダにそろえる（片付けた worktree は、ここで作り直す）。
+        let problems = self.sync_work_folders(index);
+        if !problems.is_empty() {
+            self.warn(problems.join("\n"));
+        }
         // アーカイブ中に「送る」のまま残った予約を、戻したのですぐ見回り直す（予約は毎秒は見回らない）。
         self.rewake_held_news(index);
         true
@@ -921,6 +958,7 @@ impl Core {
             self.channels[index].master = key.clone();
             self.channels[index].members.insert(0, key);
             self.save_agent(agent);
+            self.sync_work_folders(agent);
         } else {
             // 戻した順に並んだメンバーの頭に、チャンネルマスターを置く。
             let members = &mut self.channels[index].members;
@@ -975,16 +1013,18 @@ impl Core {
     }
 
     /// チャンネルを作り、マスター（`master` のエージェント定義から作る）と、`members` の定義と人数のエージェントを入れて、
-    /// その位置を返します。`name` と `workspace` は、呼ぶ側が確かめた物です。
+    /// その位置を返します。`name` と `workspace`、2 つ目以降の作業フォルダ `folders` は、呼ぶ側が確かめた物です。
     pub(crate) fn add_channel(
         &mut self,
         name: String,
         workspace: PathBuf,
+        folders: Vec<PathBuf>,
         master: Option<&str>,
         members: &[(String, usize)],
     ) -> usize {
         let mut channel = Channel::new(name, String::new());
         channel.workspace = Some(workspace.clone());
+        channel.folders = folders;
         let id = channel.id.clone();
         // チャンネルマスターは、チャンネルの作業フォルダそのもので働く。
         let agent = self.add_agent(Some(workspace.clone()), &id);
@@ -1002,6 +1042,8 @@ impl Core {
         // 外部キーのため、チャンネルを先に書く。
         self.save_channel(index);
         self.save_agent(agent);
+        // マスターはどのフォルダもそのまま使うので、用意に失敗することは無い。
+        self.sync_work_folders(agent);
         for (source, count) in members {
             for _ in 0..*count {
                 self.add_member(index, Some(source), None);

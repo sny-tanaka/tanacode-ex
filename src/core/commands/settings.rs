@@ -72,6 +72,8 @@ pub(crate) enum SettingsCommand {
         channel: String,
         name: String,
         workspace: Option<PathBuf>,
+        /// 2 つ目以降の作業フォルダ。
+        folders: Vec<PathBuf>,
     },
     SetChannelFolder {
         channel: String,
@@ -380,9 +382,10 @@ impl Core {
                 channel,
                 name,
                 workspace,
+                folders,
             } => {
                 let saved = match self.channel_index(&channel) {
-                    Some(index) => self.apply_channel_edit(index, &name, workspace, shown),
+                    Some(index) => self.apply_channel_edit(index, &name, workspace, folders, shown),
                     None => Err("channel_gone"),
                 };
                 self.reply_channel(ticket, saved);
@@ -772,8 +775,8 @@ impl Core {
             }
         };
         let result = added.map(|invited| {
-            if invited.shared {
-                self.warn(self.l.t("worktree_not_repo"));
+            if let Some(note) = invited.note(&self.l) {
+                self.warn(note);
             }
             self.agents[invited.index].name.clone()
         });

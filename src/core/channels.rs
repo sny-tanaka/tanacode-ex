@@ -4,6 +4,7 @@ use super::{Core, Effect, Shown};
 use crate::{
     channel,
     store::{self, StoredTemplate},
+    work_folder,
 };
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,8 @@ pub(crate) struct ChannelDraft {
     pub name: String,
     /// チャンネルの作業フォルダ（必須）。
     pub workspace: Option<PathBuf>,
+    /// 2 つ目以降の作業フォルダ。
+    pub folders: Vec<PathBuf>,
     /// チャンネルマスターを作るテンプレの ID（必須。選ぶまでダイアログの次へ進めない）。
     pub master: Option<String>,
     /// ほかに参加させるエージェント。テンプレの ID ごとの人数（同じテンプレから何人でも）。
@@ -54,6 +57,7 @@ pub(crate) fn check_channel_draft(
     let Some(workspace) = draft.workspace.clone().filter(|path| path.is_dir()) else {
         return Err("channel_folder_choose");
     };
+    work_folder::check(Some(&workspace), &draft.folders)?;
     if let Some(id) = &draft.master
         && !templates.iter().any(|template| &template.id == id)
     {
@@ -85,16 +89,24 @@ impl Core {
     /// `create_channel_with` の中身。作ったチャンネルを選ばず、見ている画面は変えません（スマホからの作成でも使う）。
     pub(crate) fn make_channel(&mut self, draft: &ChannelDraft) -> Result<usize, &'static str> {
         let (name, workspace) = self.check_channel_draft(draft)?;
-        let index = self.add_channel(name, workspace, draft.master.as_deref(), &draft.members);
+        let index = self.add_channel(
+            name,
+            workspace,
+            draft.folders.clone(),
+            draft.master.as_deref(),
+            &draft.members,
+        );
         Ok(index)
     }
 
-    /// チャンネルの名前と作業フォルダを変えます。使えない名前なら何も変えず、理由の文言のキーを返します。
+    /// チャンネルの名前と作業フォルダ（`folders` は 2 つ目以降）を変えます。使えない名前かフォルダがあれば何も変えず、理由の
+    /// 文言のキーを返します。
     pub(crate) fn apply_channel_edit(
         &mut self,
         index: usize,
         name: &str,
         workspace: Option<PathBuf>,
+        folders: Vec<PathBuf>,
         shown: &Shown,
     ) -> Result<(), &'static str> {
         let name = name.trim().trim_start_matches('#');
@@ -109,6 +121,14 @@ impl Core {
         {
             return Err("channel_name_taken");
         }
+        let current = &self.channels[index];
+        let main = workspace.as_deref().or(current.workspace.as_deref());
+        // もう設定してあるフォルダが今は無くても（外付けのディスクを外したなど）、ほかの変更は保存できるようにする。
+        let checked: Vec<PathBuf> = (folders.iter())
+            .filter(|folder| folder.is_dir() || !current.folders.contains(folder))
+            .cloned()
+            .collect();
+        work_folder::check(main, &checked)?;
         if self.channels[index].name != name {
             self.channels[index].name = name.to_owned();
             self.channels[index].updated_at = store::now_secs();
@@ -117,14 +137,22 @@ impl Core {
         if let Some(path) = workspace
             && self.channels[index].workspace.as_ref() != Some(&path)
         {
-            self.set_channel_folder(index, path, shown);
+            // `folders` は新しい 1 つ目に合わせて確かめてあるので、重なりは調べ直さない。
+            self.change_channel_folder(index, path, shown);
         }
+        self.set_channel_folders(index, folders);
         Ok(())
     }
 
     /// チャンネルの作業フォルダを決めます（チャンネルのフォルダを変える入口はここだけ）。チャンネルマスターに
     /// フォルダがまだ無ければ（フォルダを決めずに始めたとき）、同じフォルダで働かせます。
+    /// 新しいフォルダと重なる 2 つ目以降の作業フォルダは外します。
     pub(crate) fn set_channel_folder(&mut self, channel: usize, path: PathBuf, shown: &Shown) {
+        self.change_channel_folder(channel, path, shown);
+        self.drop_overlapping_folders(channel);
+    }
+
+    fn change_channel_folder(&mut self, channel: usize, path: PathBuf, shown: &Shown) {
         let previous = self.channels[channel].workspace.replace(path.clone());
         self.save_channel(channel);
         let master = self.channels[channel].master.clone();

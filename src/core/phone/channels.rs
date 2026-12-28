@@ -9,7 +9,7 @@ use crate::{
     remote_app::{ChannelDeed, ChannelDraft as PhoneDraft, ChannelRequest},
 };
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 impl Core {
     pub(super) fn answer_channel_request(&mut self, request: &ChannelRequest, shown: &mut Shown) {
@@ -25,8 +25,15 @@ impl Core {
                 channel,
                 name,
                 folder,
+                folders,
             } => self.with_channel(channel, |core, index| {
-                core.save_channel_from_phone(index, name, folder.as_deref(), shown)
+                core.save_channel_from_phone(
+                    index,
+                    name,
+                    folder.as_deref(),
+                    folders.as_deref(),
+                    shown,
+                )
             }),
             ChannelDeed::HearsAll { channel, on } => self.with_channel(channel, |core, index| {
                 core.set_master_hears_all(index, *on);
@@ -56,6 +63,7 @@ impl Core {
         value["state"] = json!("ready");
         value["name"] = json!(self.next_channel_name());
         value["folder"] = json!(settings_workspace(&self.settings));
+        value["folders"] = json!([]);
         value["master"] = match self.templates.as_slice() {
             [only] => json!(only.id),
             _ => Value::Null,
@@ -65,16 +73,25 @@ impl Core {
 
     fn channel_form(&mut self, index: usize) -> Value {
         let channel = &self.channels[index];
-        json!({ "state": "ready", "name": channel.name, "folder": self.channel_workspace(channel) })
+        json!({
+            "state": "ready",
+            "name": channel.name,
+            "folder": self.channel_workspace(channel),
+            "folders": channel.folders,
+        })
     }
 
     fn create_channel_from_phone(&mut self, draft: &PhoneDraft, shown: &mut Shown) -> Value {
         let Ok(workspace) = crate::remote_folders::resolve(&draft.folder) else {
             return self.refused("folder", "channel_folder_choose");
         };
+        let Some(folders) = more_folders(&draft.folders, &[]) else {
+            return self.refused("folder", "channel_folder_gone");
+        };
         let mac = ChannelDraft {
             name: draft.name.clone(),
             workspace: Some(workspace),
+            folders,
             master: Some(draft.master.clone()),
             ..ChannelDraft::default()
         };
@@ -93,7 +110,7 @@ impl Core {
         for (definition, count) in &draft.members {
             for _ in 0..*count {
                 let note = match self.try_add_member(index, Some(definition), None) {
-                    Ok(invited) => invited.shared.then(|| self.l.t("worktree_not_repo")),
+                    Ok(invited) => invited.note(&self.l),
                     Err(reason) => Some(reason),
                 };
                 notes.extend(note.filter(|note| !notes.contains(note)));
@@ -111,6 +128,7 @@ impl Core {
         index: usize,
         name: &str,
         folder: Option<&str>,
+        folders: Option<&[String]>,
         shown: &Shown,
     ) -> Value {
         // 変えていないフォルダは、開ける場所の外にあってもそのままにできる。
@@ -123,7 +141,15 @@ impl Core {
                 Err(_) => return self.refused("folder", "channel_folder_choose"),
             },
         };
-        match self.apply_channel_edit(index, name, workspace, shown) {
+        let known = self.channels[index].folders.clone();
+        let folders = match folders {
+            None => known,
+            Some(folders) => match more_folders(folders, &known) {
+                Some(folders) => folders,
+                None => return self.refused("folder", "channel_folder_gone"),
+            },
+        };
+        match self.apply_channel_edit(index, name, workspace, folders, shown) {
             Ok(()) => json!({ "state": "done" }),
             Err(problem) => self.refused(problem_field(problem), problem),
         }
@@ -169,11 +195,41 @@ impl Core {
     }
 }
 
+/// スマホが選んだ 2 つ目以降の作業フォルダを確かめます。`known`（今の設定）にある物は、開ける場所の外にあってもそのままに
+/// できます。開けない物があれば `None`。
+fn more_folders(folders: &[String], known: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    let resolve = |folder: &String| {
+        let kept = known.iter().find(|path| *path == Path::new(folder));
+        kept.cloned()
+            .or_else(|| crate::remote_folders::resolve(folder).ok())
+    };
+    folders.iter().map(resolve).collect()
+}
+
 /// 作れなかった理由（文言のキー）が、どの欄のことか。
 fn problem_field(problem: &str) -> &'static str {
     match problem {
-        "channel_folder_choose" => "folder",
+        "channel_folder_choose"
+        | "channel_folder_gone"
+        | "channel_folder_duplicate"
+        | "channel_folder_contains"
+        | "channel_folder_inside" => "folder",
         "template_missing" => "master",
         _ => "name",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 今の設定にある作業フォルダはそのまま使え_ほかは開ける場所だけを受ける() {
+        let known = [PathBuf::from("/srv/front")];
+        let more = |folder: &str| more_folders(&[folder.to_owned()], &known);
+        assert_eq!(more("/srv/front"), Some(known.to_vec()));
+        assert_eq!(more("/srv/other"), None);
+        assert_eq!(more("front"), None);
+        assert_eq!(more_folders(&[], &known), Some(Vec::new()));
     }
 }

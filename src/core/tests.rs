@@ -1168,6 +1168,203 @@ fn 失われる作業のある_worktree_は残し_片付けたら控えができ
     assert!(stored(dir.path()).members.contains(&key));
 }
 
+/// 用意が終わるのを待つ。
+fn finish_prepares(core: &mut Core) {
+    crate::test_wait::until("worktree の用意", || {
+        core.finish_worktree_prepares();
+        core.preparing_worktrees.is_empty()
+    });
+}
+
+#[test]
+fn 足した作業フォルダは_マスターはそのまま_メンバーは専用の_worktree_で使う() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    let (dir, back) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (front, docs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (front, docs) = (front.path().to_owned(), docs.path().to_owned());
+    std::fs::create_dir_all(&front).unwrap();
+    std::fs::create_dir_all(&docs).unwrap();
+    crate::worktree::tests::init_repo(&front);
+    let (mut core, _) = core_with_agent(dir.path());
+    let master = core.agent_index(&core.channels[0].master.clone()).unwrap();
+    core.agents[master].workspace = Some(back.path().to_owned());
+    let (member, main) = invite_with_worktree(&mut core, back.path());
+    let name = core.channels[0].name.clone();
+    let shown = Shown::default();
+    let save = |core: &mut Core, folders: &[&PathBuf]| {
+        let folders = folders.iter().map(|path| (*path).clone()).collect();
+        core.apply_channel_edit(0, &name, None, folders, &shown)
+    };
+    // 参加中のエージェントにも、保存したらすぐ用意する。
+    save(&mut core, &[&front, &docs]).unwrap();
+    finish_prepares(&mut core);
+    assert!(
+        core.take_effects()
+            .iter()
+            .all(|effect| !matches!(effect, Effect::Warning(_)))
+    );
+    assert_eq!(
+        core.agents[master].other_folders(),
+        [front.clone(), docs.clone()]
+    );
+    let work = core.agents[member].work_folders.clone();
+    let place = work[0].path.clone();
+    assert!(
+        place.starts_with(front.join(crate::worktree::WORKTREES_DIR)),
+        "{work:?}"
+    );
+    assert!(place.join("README.md").is_file());
+    assert_eq!(
+        work[0].branch.as_deref(),
+        core.agents[member].branch.as_deref(),
+        "別のリポジトリなので、同じ名前のブランチを使える"
+    );
+    assert_eq!(work[1], crate::work_folder::WorkFolder::in_place(&docs));
+    // 保存して読み戻せる。
+    let key = core.agents[member].key.clone();
+    let stored = |core: &Core| core.db.as_ref().unwrap().agent(&key).unwrap().unwrap();
+    assert_eq!(stored(&core).work_folders, work);
+    let channels = core.db.as_ref().unwrap().open_channels().unwrap();
+    assert_eq!(channels[0].folders, [front.clone(), docs.clone()]);
+    // ターミナルを開ける場所にも並ぶ。
+    let (_, places) = core.terminal_places_for(Some(0), member);
+    let places: Vec<PathBuf> = places.into_iter().map(|place| place.cwd).collect();
+    let expected = [
+        back.path().to_owned(),
+        front.clone(),
+        docs.clone(),
+        main,
+        place.clone(),
+    ];
+    assert_eq!(places, expected);
+    // 外したフォルダは渡さないが、作業は残る。設定し直すと同じ worktree を使う。
+    std::fs::write(place.join("draft.txt"), "書きかけ").unwrap();
+    save(&mut core, &[]).unwrap();
+    assert!(core.agents[member].other_folders().is_empty());
+    assert!(core.agents[master].work_folders.is_empty());
+    assert!(place.join("draft.txt").is_file());
+    save(&mut core, &[&front]).unwrap();
+    assert_eq!(
+        core.agents[member].other_folders(),
+        std::slice::from_ref(&place)
+    );
+    // 新しいメンバーにも、作ったときに用意する。
+    let added = core.try_invite_new_agent(0, None, None).unwrap();
+    assert!(added.problems.is_empty(), "{:?}", added.problems);
+    let own = &core.agents[added.index].work_folders[0];
+    assert!(own.branch.is_some() && own.path != place);
+    finish_prepares(&mut core);
+}
+
+#[test]
+fn 使えない作業フォルダがあれば_何も変えずに断る() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut core, _) = core_with_agent(dir.path());
+    let main = dir.path().join("main");
+    std::fs::create_dir_all(main.join("src")).unwrap();
+    core.channels[0].workspace = Some(main.clone());
+    let shown = Shown::default();
+    let before = core.channels[0].clone();
+    for (folder, reason) in [
+        (main.clone(), "channel_folder_duplicate"),
+        (main.join("src"), "channel_folder_inside"),
+        (dir.path().to_owned(), "channel_folder_contains"),
+        (dir.path().join("gone"), "channel_folder_gone"),
+    ] {
+        let saved = core.apply_channel_edit(0, "renamed", None, vec![folder], &shown);
+        assert_eq!(saved, Err(reason));
+        assert!(core.channels[0].same_as(&before));
+    }
+    // もう設定してあるフォルダが無くなっていても、名前は変えられる。
+    let gone = other.path().join("disk");
+    std::fs::create_dir(&gone).unwrap();
+    let folders = vec![gone.clone()];
+    core.apply_channel_edit(0, "one", None, folders.clone(), &shown)
+        .unwrap();
+    std::fs::remove_dir(&gone).unwrap();
+    core.apply_channel_edit(0, "two", None, folders.clone(), &shown)
+        .unwrap();
+    assert_eq!(core.channels[0].name, "two");
+    assert_eq!(core.channels[0].folders, folders);
+    // 1 つ目を、2 つ目以降と同じフォルダに替えたら、重なる方を外す。
+    std::fs::create_dir(&gone).unwrap();
+    core.set_channel_folder(0, gone, &shown);
+    assert!(core.channels[0].folders.is_empty());
+}
+
+#[test]
+fn 同じリポジトリの別のフォルダは_1_つの_worktree_の中を使う() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    let (dir, mono) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let repo = mono.path();
+    for name in ["back", "front"] {
+        std::fs::create_dir(repo.join(name)).unwrap();
+        std::fs::write(repo.join(name).join("a.txt"), "a").unwrap();
+    }
+    crate::worktree::tests::init_repo(repo);
+    std::fs::create_dir(repo.join("data")).unwrap();
+    let (mut core, _) = core_with_agent(dir.path());
+    core.channels[0].workspace = Some(repo.join("back"));
+    core.channels[0].folders = vec![repo.join("front"), repo.join("data")];
+    let invited = core.try_invite_new_agent(0, None, Some("coder".to_owned()));
+    let index = invited.unwrap_or_else(|reason| panic!("{reason}")).index;
+    finish_prepares(&mut core);
+    let main = core.agents[index].workspace.clone().unwrap();
+    let work = &core.agents[index].work_folders;
+    assert_eq!(work[0].path, main.join("front"));
+    assert_eq!(work[0].branch, None);
+    // git に入っていないフォルダは、そのまま使う。
+    assert_eq!(work[1].path, repo.join("data"));
+}
+
+#[test]
+fn アーカイブしたら_2_つ目以降の_worktree_も片付け_戻したらそろえ直す() {
+    if !crate::worktree::tests::git_available() {
+        return;
+    }
+    let (dir, back) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let front = tempfile::tempdir().unwrap();
+    let front = front.path();
+    crate::worktree::tests::init_repo(front);
+    let (mut core, _) = core_with_agent(dir.path());
+    let (index, main) = invite_with_worktree(&mut core, back.path());
+    core.set_channel_folders(0, vec![front.to_owned()]);
+    finish_prepares(&mut core);
+    let key = core.agents[index].key.clone();
+    let place = core.agents[index].work_folders[0].path.clone();
+    std::fs::write(place.join("README.md"), "# 書きかけ\n").unwrap();
+    assert!(core.archive_agent(index, &mut Shown::default()));
+    assert_eq!(core.archived_worktrees(&key), [place.clone(), main.clone()]);
+    // 1 つがロックされていても、ほかは片付ける。
+    let at = place.to_str().unwrap();
+    git(front, &["worktree", "lock", "--reason", "使用中", at]);
+    assert!(core.cleanup_worktree(&key, None));
+    finish_cleanup(&mut core);
+    assert!(!main.exists() && place.exists());
+    assert!(core.cleanup_failures.contains_key(&key));
+    assert!(core.agents[index].workspace.is_none());
+    assert_eq!(core.archived_worktrees(&key), std::slice::from_ref(&place));
+    git(front, &["worktree", "unlock", at]);
+    assert!(core.cleanup_worktree(&key, None));
+    finish_cleanup(&mut core);
+    assert!(!place.exists());
+    assert!(core.agents[index].work_folders.is_empty());
+    // 書きかけは、そのリポジトリの控えに残る。
+    let refs = crate::worktree::BACKUP_REFS;
+    let backup = git(front, &["for-each-ref", "--format=%(refname)", refs]);
+    assert_eq!(
+        git(front, &["show", &format!("{backup}:README.md")]),
+        "# 書きかけ"
+    );
+    // 1 つ目の worktree が無いので、チャンネルのフォルダをそのまま使う（1 つ目と同じ扱い）。
+    assert!(core.restore_agent(&key));
+    assert_eq!(core.agents[index].other_folders(), [front.to_owned()]);
+}
+
 /// `now` の時点で、自動で消す予定を進める。
 fn tick_at(core: &mut Core, now: f64) {
     let shown = Shown {

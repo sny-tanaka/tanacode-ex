@@ -4,7 +4,7 @@ use super::{
     channels::ChannelsAgent, input::InputAgent, lists::ListsAgent, settings::SettingsAgent,
     talk::TalkAgent,
 };
-use crate::{avatar_id::Avatar, core::Agent};
+use crate::{avatar_id::Avatar, core::Agent, work_folder::WorkFolder};
 use std::{path::PathBuf, sync::Arc};
 
 agent_part! {
@@ -20,6 +20,8 @@ agent_part! {
             title: Option<String>,
             workspace: Option<PathBuf>,
             branch: Option<String>,
+            /// チャンネルの 2 つ目以降の作業フォルダと、そこで働く場所。
+            work_folders: Vec<WorkFolder>,
             added_folders: Vec<PathBuf>,
             icon: Option<Avatar>,
             /// 接続の ID とモデル。
@@ -60,6 +62,19 @@ impl std::ops::Deref for AgentHead {
 }
 
 impl AgentHead {
+    /// 作業フォルダのほかに使えるフォルダ（`Agent::other_folders` と同じ）。
+    pub(crate) fn other_folders(&self) -> Vec<PathBuf> {
+        crate::work_folder::reachable(&self.work_folders, &self.added_folders)
+    }
+
+    /// チャンネルの作業フォルダ `source` を、このエージェントが使っている場所（1 つ目は `workspace`）。
+    pub(crate) fn place_of(&self, source: &std::path::Path) -> Option<&PathBuf> {
+        let mut folders = self.work_folders.iter().filter(|folder| folder.active);
+        folders
+            .find(|folder| folder.source == source)
+            .map(|folder| &folder.path)
+    }
+
     pub(super) fn shared(agent: &Agent) -> Arc<Self> {
         Arc::new(Self {
             common: CommonAgent::of(agent),

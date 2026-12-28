@@ -81,7 +81,7 @@ impl Core {
             Ok(invited) => json!({
                 "state": "added",
                 "name": self.agents[invited.index].name,
-                "note": invited.shared.then(|| self.l.t("worktree_not_repo")),
+                "note": invited.note(&self.l),
             }),
             Err(reason) => refused(reason),
         }

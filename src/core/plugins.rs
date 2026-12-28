@@ -291,7 +291,7 @@ impl Core {
         Some(Target {
             agent: agent.key.clone(),
             workspace: agent.workspace.clone()?,
-            added: agent.added_folders.clone(),
+            added: agent.other_folders(),
         })
     }
 
@@ -303,6 +303,7 @@ impl Core {
             self.refresh_lsp_unserved(index);
             return;
         }
+        let folders = self.agents[index].other_folders();
         let agent = &mut self.agents[index];
         let recommendation = &mut agent.lsp_recommendation;
         if agent.lsp_shown || recommendation.job.is_some() {
@@ -317,7 +318,7 @@ impl Core {
         let Some(workspace) = agent.workspace.clone() else {
             return;
         };
-        let roots = crate::skills::Roots::of(&workspace, &agent.added_folders);
+        let roots = crate::skills::Roots::of(&workspace, &folders);
         let (answer, receiver) = oneshot::channel();
         recommendation.job = Some((path.to_owned(), receiver));
         let file = path.to_owned();
@@ -399,9 +400,9 @@ impl Core {
             };
             let (names, added) = set.entry(workspace.clone()).or_default();
             names.push(agent.name.clone());
-            for folder in &agent.added_folders {
-                if !added.contains(folder) {
-                    added.push(folder.clone());
+            for folder in agent.other_folders() {
+                if !added.contains(&folder) {
+                    added.push(folder);
                 }
             }
         }
@@ -823,7 +824,7 @@ impl Core {
             self.refuse(self.l.t("channel_folder_choose"));
             return;
         };
-        let roots = crate::skills::Roots::of(&workspace, &self.agents[index].added_folders);
+        let roots = crate::skills::Roots::of(&workspace, &self.agents[index].other_folders());
         crate::skills::forget(&roots);
         let retired = self.lsp.retire_workspace(&workspace);
         let restarted = retired.len();

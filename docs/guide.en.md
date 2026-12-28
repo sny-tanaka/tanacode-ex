@@ -54,6 +54,7 @@ To try the app without touching your usual data, run `make try` after `make app`
 
 1. On first launch, the app walks you through choosing your name and icon, registering a connection, creating an agent definition and creating your first channel. The agent definition sets the connection and model your agents use. Your connected models also see your name.
 2. Create a channel for a product or team. Set its name, working folder and channel master, then add agents.
+   If your backend and frontend live in separate repositories, for example, choose Add work folder… to give the channel two or more folders. See [Using several working folders](#using-several-working-folders).
 3. Post one request in the channel with `@agent-name`. Write follow-up instructions and answers in that post's thread, and start a new post for a different request.
 
 Agent definitions hold the setup for agents (instructions, connection, model, icon). Add, edit and delete them in Settings under Agent definitions. You can also add and edit them from Add agents in a channel. Pick a built-in icon or import an image in the window where you add the definition. You add agents to a channel from an agent definition, as many as you like from the same one. The setup is copied when you add an agent, so changing the definition later does not change agents you already have.
@@ -223,6 +224,15 @@ Quoting alone doesn't reach an agent, so write `@agent-name` in your text to ask
 
 Paths of files that exist, such as `src/app.rs:120`, turn purple; click one to open it in the editor on the right.
 
+### Using several working folders
+
+When you create or edit a channel, choose Add work folder… to give it two or more working folders. Every agent can read and write files in all of them.
+
+- Agents already in the channel can use a folder you add from their next request. A folder you remove is no longer given to them, but the worktrees made there stay until the agent is archived.
+- If a folder is a git repository, each agent except the channel master gets its own worktree and branch in each repository.
+- Commands and relative paths start in the first working folder. Agent personas and the project's MCP server settings (`.mcp.json` and `.tanacode/mcp.json`) are taken only from the first folder. `AGENTS.md` and skills are used from every folder.
+- The explorer, search and source control show one folder at a time. Click the folder icon in the icon bar on the left to switch. For a terminal, choose the folder when you open it.
+
 ### Search posts
 
 Press ⌘F to search the posts in the channel you are viewing. To search file contents, press ⇧⌘F.
@@ -297,7 +307,7 @@ Usage in the … menu shows how much of each account's usage limits you have use
 
 Settings at the bottom of You lets you change the default connection and model, language, notifications, automatic compaction, automatic deletion of old archives, and permissions, and shows plugins that could not be loaded. Adding connections, signing in, remote control and app updates stay in the settings on your Mac.
 
-Create a channel from New channel in the channel list. Choose its working folder from inside your Mac's home folder or an external disk, or make a new one. Channel settings below the member list lets you change the name and working folder, turn "Respond to posts without a mention" on or off, and archive the channel. Restore it from Archived channels in the channel list.
+Create a channel from New channel in the channel list. Choose its working folder from inside your Mac's home folder or an external disk, or make a new one. With two or more working folders, the member list and the agent settings show Files and Changes for each folder. Channel settings below the member list lets you change the name and working folders, turn "Respond to posts without a mention" on or off, and archive the channel. Restore it from Archived channels in the channel list.
 
 Under Agents, Agent definitions lets you add, edit and delete definitions. A new one can start from a definition file, such as those in `.claude/agents`, and its icon can be a photo from your phone. Editing a definition does not change agents that are already in a channel.
 

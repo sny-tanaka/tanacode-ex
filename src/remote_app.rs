@@ -399,6 +399,8 @@ pub(crate) const SEND_CALL: &str = "send";
 const MAX_TOKEN: usize = 64;
 /// 依頼の文に入っている、人が打っていない部分の数の上限。
 const MAX_INSERTED: usize = 200;
+/// 1 つのチャンネルに指定できる、2 つ目以降の作業フォルダの数。
+const MAX_MORE_FOLDERS: usize = 50;
 /// フォルダのパスの長さ（バイト。macOS の `PATH_MAX`）。
 const MAX_FOLDER_PATH: usize = 1024;
 
@@ -976,6 +978,8 @@ pub(crate) struct ChannelDraft {
     pub name: String,
     /// 作業フォルダの絶対パス。
     pub folder: String,
+    /// 2 つ目以降の作業フォルダの絶対パス。
+    pub folders: Vec<String>,
     /// チャンネルマスターにするエージェント定義の ID。
     pub master: String,
     /// ほかに追加するエージェント定義の ID と人数。
@@ -995,6 +999,8 @@ pub(crate) enum ChannelDeed {
         channel: String,
         name: String,
         folder: Option<String>,
+        /// 2 つ目以降の作業フォルダ。`None`（この項目を知らない画面）なら変えない。
+        folders: Option<Vec<String>>,
     },
     /// 「メンション以外にも反応する」を切り替える。
     HearsAll {
@@ -1037,11 +1043,20 @@ pub(crate) fn parse_channel_request(message: &Value) -> Option<ChannelRequest> {
             .filter(|value| value.len() <= MAX_DEFINITION_FIELD)
             .map(str::to_owned)
     };
-    let folder = || {
-        message["folder"]
+    let path = |value: &Value| {
+        value
             .as_str()
             .filter(|path| !path.is_empty() && path.len() <= MAX_FOLDER_PATH)
             .map(str::to_owned)
+    };
+    let folder = || path(&message["folder"]);
+    // 内側の `None` は、項目が無い（以前の画面）。外側の `None` は、読めない頼み。
+    let folders = || match &message["folders"] {
+        Value::Null => Some(None),
+        Value::Array(list) if list.len() <= MAX_MORE_FOLDERS => {
+            list.iter().map(path).collect::<Option<Vec<_>>>().map(Some)
+        }
+        _ => None,
     };
     let channel = || id(&message["channel"]);
     let deed = match message["kind"].as_str()?.strip_prefix(CHANNEL_CALL)? {
@@ -1069,6 +1084,7 @@ pub(crate) fn parse_channel_request(message: &Value) -> Option<ChannelRequest> {
             ChannelDeed::Create(ChannelDraft {
                 name: field("name")?,
                 folder: folder()?,
+                folders: folders()?.unwrap_or_default(),
                 master: id(&message["master"])?,
                 members,
             })
@@ -1080,6 +1096,7 @@ pub(crate) fn parse_channel_request(message: &Value) -> Option<ChannelRequest> {
                 Value::Null => None,
                 _ => Some(folder()?),
             },
+            folders: folders()?,
         },
         "hears_all" => ChannelDeed::HearsAll {
             channel: channel()?,
@@ -3117,6 +3134,7 @@ mod tests {
             Some(ChannelDeed::Create(ChannelDraft {
                 name: "app".to_owned(),
                 folder: "/Users/a/app".to_owned(),
+                folders: Vec::new(),
                 master: "d-1".to_owned(),
                 members: vec![("d-2".to_owned(), 2)],
             }))
@@ -3125,11 +3143,27 @@ mod tests {
             parse(json!({ "kind": "channel_open", "channel": null })),
             Some(ChannelDeed::Open { channel: None })
         );
+        // 2 つ目以降の作業フォルダは、項目が無ければ（以前の画面）変えない。
+        let save = |folders: Value| {
+            let mut message =
+                json!({ "kind": "channel_save", "channel": "c1", "name": "a", "folder": "/a" });
+            if !folders.is_null() {
+                message["folders"] = folders;
+            }
+            match parse(message) {
+                Some(ChannelDeed::Save { folders, .. }) => folders,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(save(Value::Null), None);
+        assert_eq!(save(json!(["/b"])), Some(vec!["/b".to_owned()]));
         for bad in [
             create(json!([{ "definition": "d-2", "count": 51 }])),
             create(json!([{ "definition": "../d", "count": 1 }])),
             create(json!([{ "definition": "d-2", "count": -1 }])),
             json!({ "kind": "channel_save", "channel": "c1", "name": "a", "folder": "" }),
+            json!({ "kind": "channel_save", "channel": "c1", "name": "a", "folder": "/a", "folders": [""] }),
+            json!({ "kind": "channel_save", "channel": "c1", "name": "a", "folder": "/a", "folders": "/b" }),
             json!({ "kind": "channel_hears_all", "channel": "c1" }),
             json!({ "kind": "channel_archive" }),
             json!({ "kind": "channel_delete", "channel": "c1" }),

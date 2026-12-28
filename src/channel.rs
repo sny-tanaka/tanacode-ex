@@ -257,6 +257,8 @@ pub(crate) struct Channel {
     pub master: String,
     /// チャンネルの作業フォルダ。チャンネルマスターはここで、ほかのエージェントはここの worktree で働きます。
     pub workspace: Option<PathBuf>,
+    /// 2 つ目以降の作業フォルダ（設定した順）。どのエージェントも、`workspace` と一緒に使えます（`crate::work_folder`）。
+    pub folders: Vec<PathBuf>,
     /// メンション以外にも反応するか。入なら、人の投稿でだれにもメンションしていない物（チャンネル直下とスレッドの
     /// 両方）もチャンネルマスターに届けます。エージェントの投稿は届けません（エージェントどうしで反応し続けないため）。
     /// 既定は切（利用量を増やさない）。設定はチャンネルに持つので、マスターを交代すると新しいマスターに効きます。
@@ -757,6 +759,7 @@ impl Channel {
             members: vec![master.clone()],
             master,
             workspace: None,
+            folders: Vec::new(),
             master_hears_all: false,
             created_at: now,
             updated_at: now,
@@ -1111,6 +1114,7 @@ impl Channel {
             name,
             master,
             workspace,
+            folders,
             master_hears_all,
             members,
             created_at,
@@ -1133,6 +1137,7 @@ impl Channel {
             && self.name == *name
             && self.master == *master
             && self.workspace == *workspace
+            && self.folders == *folders
             && self.master_hears_all == *master_hears_all
             && self.members == *members
             && self.created_at == *created_at

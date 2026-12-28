@@ -70,6 +70,57 @@ pub(crate) fn branch_name(name: &str) -> String {
     format!("{BRANCH_PREFIX}{name}")
 }
 
+/// `path` を含む、置き場（`WORKTREES_DIR`）の中の worktree の最上位。置き場の中でなければ `None`。
+pub(crate) fn containing(path: &Path) -> Option<PathBuf> {
+    let found = path.ancestors().find(|path| {
+        path.parent()
+            .is_some_and(|parent| parent.ends_with(WORKTREES_DIR))
+    });
+    found.map(Path::to_path_buf)
+}
+
+/// 置き場の中の worktree `path` の、もとのリポジトリの最上位。
+pub(crate) fn root_of(path: &Path) -> Option<PathBuf> {
+    // worktree のフォルダから最上位までの段の数（`{最上位}/.tanacode/worktrees/{名前}`）。
+    let up = Path::new(WORKTREES_DIR).components().count() + 1;
+    containing(path)?.ancestors().nth(up).map(Path::to_path_buf)
+}
+
+/// リポジトリ `root` の今のコミットに、最上位から見て `inner` のフォルダがあるか（最上位そのものなら真）。
+pub(crate) async fn tracks(root: &Path, inner: &Path) -> bool {
+    if inner.as_os_str().is_empty() {
+        return true;
+    }
+    let object = format!("HEAD:{}", inner.to_string_lossy());
+    git(root, &["cat-file", "-e", &object]).await.is_ok()
+}
+
+/// `create` と同じですが、`name` のブランチかフォルダが残っていれば、番号を付けた空いている名前で作ります。
+pub(crate) async fn create_unused(repo: &Path, name: &str) -> Result<Worktree> {
+    const MAX_TRIES: usize = 20;
+    let root = repo_root(repo)
+        .await
+        .ok_or_else(|| anyhow!("git リポジトリではありません: {}", repo.display()))?;
+    // 番号を付けても `slug` の長さの上限で切れないよう、先に短くする。
+    let base: String = slug(name).chars().take(36).collect();
+    for n in 1..=MAX_TRIES {
+        let name = if n == 1 {
+            slug(name)
+        } else {
+            format!("{base}-{n}")
+        };
+        let reference = format!("refs/heads/{}", branch_name(&name));
+        let taken = root.join(WORKTREES_DIR).join(&name).exists()
+            || git(&root, &["show-ref", "--verify", "--quiet", &reference])
+                .await
+                .is_ok();
+        if !taken {
+            return create(&root, &name).await;
+        }
+    }
+    bail!("worktree の空いている名前がありません: {name}")
+}
+
 /// `repo` の今のコミット（HEAD）から、新しいブランチの worktree を作ります。
 /// `name` は worktree のフォルダ名とブランチ名の元（エージェントの名前など）。
 pub(crate) async fn create(repo: &Path, name: &str) -> Result<Worktree> {

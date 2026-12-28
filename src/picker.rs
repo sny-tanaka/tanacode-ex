@@ -17,8 +17,12 @@ pub(super) enum Form {
     Connection,
     /// チャンネルを編集するダイアログの作業フォルダ。
     ChannelEdit,
+    /// チャンネルを編集するダイアログに足す、2 つ目以降の作業フォルダ。
+    ChannelEditMore,
     /// チャンネルを作成するダイアログの作業フォルダ。
     ChannelDraft,
+    /// チャンネルを作成するダイアログに足す、2 つ目以降の作業フォルダ。
+    ChannelDraftMore,
     /// エージェント定義のアイコン。
     Definition,
     /// 自作のスタンプの画像。
@@ -97,9 +101,12 @@ impl Purpose {
             | Self::ChannelFolder { .. }
             | Self::WelcomeFolder => plain(Mode::Folder),
             Self::Field { form, .. } => match form {
-                Form::Connection | Form::ChannelEdit | Form::ChannelDraft | Form::Export => {
-                    plain(Mode::Folder)
-                }
+                Form::Connection
+                | Form::ChannelEdit
+                | Form::ChannelEditMore
+                | Form::ChannelDraft
+                | Form::ChannelDraftMore
+                | Form::Export => plain(Mode::Folder),
                 Form::Definition
                 | Form::Stamp
                 | Form::ProfileDialog
@@ -378,9 +385,21 @@ impl TanacodeApp {
                     editing.workspace = Some(path);
                 }
             }
+            Form::ChannelEditMore => {
+                if let Some(editing) = &mut self.channel_edit {
+                    editing.problem = None;
+                    editing.folders.push(path);
+                }
+            }
             Form::ChannelDraft => {
                 if let Some(draft) = &mut self.channel_draft {
                     draft.workspace = Some(path);
+                }
+            }
+            Form::ChannelDraftMore => {
+                if let Some(draft) = &mut self.channel_draft {
+                    draft.problem = None;
+                    draft.folders.push(path);
                 }
             }
             Form::Definition => {

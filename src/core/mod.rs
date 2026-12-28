@@ -21,6 +21,7 @@ mod delivery;
 mod events;
 mod exports;
 pub(crate) mod flow;
+mod folders;
 mod imports;
 mod loaded;
 mod local;
@@ -496,6 +497,8 @@ pub(crate) struct Core {
     pub preparing_worktrees: Kept<HashSet<String>>,
     /// 用意している間の様子（エージェントのキー → 一覧の行に出す様子。「… を流しています」など）。用意が終わるまで残す。
     pub preparing_notes: Kept<HashMap<String, Preparing>>,
+    /// 用意の順番を待つ worktree（エージェントのキーごとの、元のフォルダと worktree）。
+    prepare_queue: HashMap<String, Vec<(PathBuf, PathBuf)>>,
     pub worktree_prepares: (Sender<WorktreePrepare>, Receiver<WorktreePrepare>),
     /// 前に用意の途中で止まった worktree を、起動してから一度だけ調べたか。
     pub checked_interrupted_prepares: bool,
@@ -721,6 +724,7 @@ impl Core {
             push_notices: Vec::new(),
             preparing_worktrees: Kept::default(),
             preparing_notes: Kept::default(),
+            prepare_queue: HashMap::new(),
             worktree_prepares: mpsc::channel(),
             checked_interrupted_prepares: false,
             cleaning_worktrees: Kept::default(),

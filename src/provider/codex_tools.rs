@@ -162,7 +162,7 @@ impl<'a> Gate<'a> {
             call: call.clone(),
             by_cli: Some(CliTool::Builtin(BuiltinRun {
                 also: also.to_vec(),
-                own_outputs: None,
+                own_outputs: Vec::new(),
                 note_limit: None,
                 judging: crate::runtime::Judging::Ours,
                 decided,

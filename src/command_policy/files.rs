@@ -205,6 +205,11 @@ impl Checker<'_> {
         if role == Role::Meta && !outside.network {
             return;
         }
+        // CLI がこのエージェントのために書き出した長い結果（`Read` と同じ。`tools::Prepared::trusting`）。
+        let outputs = &self.around.outputs;
+        if !outside.network && outputs.iter().any(|dir| outside.path.starts_with(dir)) {
+            return;
+        }
         let home = self.around.home.as_deref();
         match delegation::outside_read_place(outside, home, role == Role::Walk) {
             Some(OutsidePlace::Sensitive(kind)) if kind.holds_secrets() => {
@@ -236,7 +241,17 @@ impl Checker<'_> {
                     return;
                 }
                 let git_dir = crate::delegation_facts::has_git_dir(&facts.root_dir);
-                if let Some(kind) = delegation::sensitive_target(facts, home, git_dir)
+                // 成果物の置き場に、名前の分かる物を 1 つずつ書くときだけ通す。消すときと、中に何があるか分からない物を
+                // まとめて置くときは確かめる。
+                let named = role != Role::Delete
+                    && !self.whole_folders
+                    && facts.relative.file_name().is_none_or(|name| name != ITEM);
+                let folders: &[String] = if named {
+                    &self.around.output_folders
+                } else {
+                    &[]
+                };
+                if let Some(kind) = delegation::sensitive_target(facts, home, git_dir, folders)
                     .filter(|kind| *kind != SensitivePath::BuildDefinition)
                 {
                     self.ask_judge(CommandRisk::SensitivePath(kind));
@@ -565,7 +580,11 @@ impl Checker<'_> {
             }
         }
         if let Some(target) = target.filter(|target| !remote(target)) {
+            self.whole_folders = sources
+                .iter()
+                .any(|source| remote(source) || self.may_be_folder(state, source));
             self.destination(state, sources, &target, name == "rsync");
+            self.whole_folders = false;
             self.copy_written(state, sources, &target);
             if split.has("--delete") {
                 self.path(state, &target, Role::Delete);
@@ -580,6 +599,18 @@ impl Checker<'_> {
             let target = split_target(&split, name);
             self.suspect(state, &target, &local);
         }
+    }
+
+    /// `source` がフォルダかもしれないか（今は無い物は、この文の中で作ったフォルダかもしれない）。
+    fn may_be_folder(&self, state: &State, source: &str) -> bool {
+        let Some(cwds) = &state.cwds else {
+            return true;
+        };
+        cwds.iter().any(|cwd| {
+            self.around
+                .absolute(cwd, source)
+                .is_none_or(|path| !path.is_file())
+        })
     }
 
     /// `source` が今いるフォルダか、その上のフォルダか。

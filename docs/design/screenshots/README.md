@@ -135,6 +135,7 @@
 | `08d-settings-remote.png` | 設定画面: 遠隔操作 |
 | `08e-settings-tool-group-off.png` | 設定画面: 権限で、内蔵ブラウザのツールを外した形（常に許可の内蔵ブラウザの行は選べない） |
 | `08f-settings-browser-hosts.png` | 設定画面: 権限の「エージェントが内蔵ブラウザで確認なしに使えるサイト」。既定の先（「既定」のタグ）・足した 2 つ（外すボタン）・書き方の違う入力（`*.com`）のエラー（`cargo test screenshots_settings_browser_hosts -- --ignored`） |
+| `08g-settings-output-folders.png` | 設定画面: 権限の「エージェントが確認なしに書き込めるフォルダ」。登録した 1 つ（外すボタン）と、登録できない入力（`.claude/agents`）のエラー（`cargo test screenshots_settings_output_folders -- --ignored`） |
 | `08h-claude-version-older.png` | ステータスバーの Claude Code のバージョンの印。動作を確かめたバージョンより古い CLI のとき（ArrowDownCircle とバージョンを `DANGER` で。乗せると理由が出る） |
 | `08i-claude-version-tip.png` | 同じ印に乗せて、確かめたバージョンと比べた理由（ツールチップ）を出した形 |
 | `08j-claude-version-settings.png` | 同じとき、設定の接続のページの Claude Code CLI の欄に、印と理由を出した形 |

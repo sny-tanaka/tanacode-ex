@@ -183,6 +183,20 @@ impl Core {
         Ok(())
     }
 
+    /// エージェントが確認なしに書いてよい、`.claude/` の下のフォルダを、そろえて保存し、動いているエージェントにもすぐ
+    /// 効かせます。登録できない物は除きます（画面が先に確かめる）。
+    pub(crate) fn set_output_folders(&mut self, folders: &[String]) {
+        self.settings.output_folders = crate::output_folders::keep_valid(folders);
+        for agent in &self.agents {
+            agent
+                .permissions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .set_output_folders(&self.settings.output_folders);
+        }
+        let _ = self.save_settings();
+    }
+
     /// 自動の再開の設定を変えます。切ったら待っている再開の予約をすべて取り消し、止めていた受け箱を動かします。
     pub(crate) fn set_usage_resume(&mut self, on: bool) {
         if on == self.settings.usage_resume {

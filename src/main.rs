@@ -89,6 +89,7 @@ mod node_modules;
 mod notice;
 mod notify;
 mod onepassword;
+mod output_folders;
 mod output_styles;
 mod outside_reads;
 mod overlay;

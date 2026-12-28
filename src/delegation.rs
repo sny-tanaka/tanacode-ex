@@ -347,6 +347,8 @@ pub(crate) struct Facts {
     /// ホームフォルダ（シンボリックリンクを解いたもの）。ホームの下の機微な場所（`~/.ssh`・シェルの設定など）を見分けるのに
     /// 使う。分からない（`None`）ときはファイルの書き換えを安全とみなさない。
     pub home: Option<PathBuf>,
+    /// ユーザーが登録した、確認なしに書いてよい `.claude/` の下のフォルダ（`output_folders`）。
+    pub output_folders: Vec<String>,
 }
 
 /// エージェント専用の worktree（`delegation_facts::agent_worktree` が確かめた物だけを作る）。
@@ -499,7 +501,7 @@ fn classify_file(facts: &Facts, overwrites: bool) -> Route {
     if leaves_root(&file.relative) {
         return Route::AskMaster(Risk::OutsideWorktree);
     }
-    match sensitive_target(file, home, facts.git_dir) {
+    match sensitive_target(file, home, facts.git_dir, &facts.output_folders) {
         Some(SensitivePath::BuildDefinition) | None => Route::Safe(SafeKind::RootEdit),
         Some(kind) => Route::AskMaster(Risk::SensitivePath(kind)),
     }
@@ -516,12 +518,16 @@ pub(crate) fn changes_settings(outside: &OutsideFacts, home: Option<&Path>) -> b
 
 /// 書く先が機微な場所か。根からの相対パスだけでなく、根そのもの（絶対パス）とホームフォルダからの位置も見る
 /// （根が `~/.ssh` やホームフォルダそのものなら、根からの相対パスはふつうの名前に見えるため）。
+/// 作業フォルダの、登録した成果物の置き場（`output_folders`）の中は、エージェントの設定とはみなさない。
 pub(crate) fn sensitive_target(
     file: &FileFacts,
     home: Option<&Path>,
     git_dir: bool,
+    output_folders: &[String],
 ) -> Option<SensitivePath> {
-    if let Some(kind) = sensitive_path(&file.relative) {
+    let is_output = file.root == FileRoot::Workspace
+        && crate::output_folders::covers(output_folders, &file.relative);
+    if let Some(kind) = sensitive_path(&file.relative).filter(|_| !is_output) {
         return Some(kind);
     }
     if let Some(kind) = sensitive_ancestor(&file.root_dir) {
@@ -1369,6 +1375,72 @@ mod tests {
                 ..Facts::default()
             },
         )
+    }
+
+    #[test]
+    fn 登録した成果物の置き場は_作業フォルダの中だけで安全とする() {
+        let write = |root, root_dir: &str, relative: &str, folders: &[&str]| {
+            let detail = PermissionDetail::Write {
+                path: relative.to_owned(),
+                content: "x".to_owned(),
+                overwrites: false,
+            };
+            classify(
+                &detail,
+                &Facts {
+                    git_dir: true,
+                    file: Some(file_in(root, root_dir, relative)),
+                    home: Some(PathBuf::from(HOME)),
+                    output_folders: folders.iter().map(|&folder| folder.to_owned()).collect(),
+                    ..Facts::default()
+                },
+            )
+        };
+        let folders = [".claude/design-briefs"];
+        let brief = ".claude/design-briefs/feature/x.md";
+        let config = Route::AskMaster(Risk::SensitivePath(SensitivePath::AgentConfig));
+        // 既定は空で、今までどおり確かめる。
+        assert_eq!(write(FileRoot::Workspace, "/repo", brief, &[]), config);
+        for root in ["/repo", "/repo/.tanacode/worktrees/member"] {
+            let route = write(FileRoot::Workspace, root, brief, &folders);
+            assert_eq!(route, Route::Safe(SafeKind::RootEdit), "{root}");
+        }
+        for (root, root_dir, relative) in [
+            (FileRoot::Workspace, "/repo", ".claude/settings.json"),
+            (FileRoot::Workspace, "/repo", ".claude/agents/a.md"),
+            (
+                FileRoot::Workspace,
+                "/repo",
+                ".claude/design-briefs/CLAUDE.md",
+            ),
+            (
+                FileRoot::Workspace,
+                "/repo",
+                ".claude/design-briefs/hooks/a.sh",
+            ),
+            (
+                FileRoot::Workspace,
+                "/repo",
+                ".claude/design-briefs/settings.json",
+            ),
+            // 追加フォルダと、作業フォルダがホームそのもののとき（`~/.claude` の下になる）。
+            (FileRoot::Added, "/repo", brief),
+            (FileRoot::Workspace, HOME, brief),
+        ] {
+            let route = write(root, root_dir, relative, &folders);
+            assert_eq!(route, config, "{root_dir} {relative}");
+        }
+        // 置き場の中でも、ほかの理由で確かめる物はそのまま。
+        let secret = write(
+            FileRoot::Workspace,
+            "/repo",
+            ".claude/design-briefs/.env",
+            &folders,
+        );
+        assert_eq!(
+            secret,
+            Route::AskMaster(Risk::SensitivePath(SensitivePath::Secrets))
+        );
     }
 
     #[test]

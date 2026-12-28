@@ -407,6 +407,8 @@ struct Checker<'a> {
     moved: bool,
     /// 今いるフォルダを移した。
     cwd_lost: bool,
+    /// 今のコマンドは、フォルダを中身ごと写すか移すかもしれない。
+    whole_folders: bool,
     /// 空白を含む名前を作った。一覧の出力を分けて渡すと別の名前になる。
     spaced: bool,
     /// `read` の前に `IFS` を空でない値にした。
@@ -452,6 +454,7 @@ impl<'a> Checker<'a> {
             removed: BTreeSet::new(),
             moved: false,
             cwd_lost: false,
+            whole_folders: false,
             spaced: false,
             splits_input: false,
             updated: false,

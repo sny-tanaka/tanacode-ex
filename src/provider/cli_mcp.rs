@@ -43,8 +43,11 @@ use crate::{runtime::ToolCall, tools::ToolResult};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
-    path::{Path, PathBuf},
-    sync::{LazyLock, Mutex, MutexGuard},
+    path::{Component, Path, PathBuf},
+    sync::{
+        LazyLock, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
@@ -354,7 +357,28 @@ impl Allowed {
 /// CLI が、この会話の長い結果を書き出すフォルダ（会話ログ `<ID>.jsonl` の隣の `<ID>/tool-results`）。
 fn own_outputs(event: &Value) -> Option<PathBuf> {
     let log = event["transcript_path"].as_str().map(Path::new)?;
-    (log.extension()? == "jsonl").then(|| log.with_extension("").join("tool-results"))
+    (log.extension()? == "jsonl").then(|| log.with_extension("").join(OUTPUTS))
+}
+
+/// CLI が会話ごとに、長い結果を書き出すフォルダの名前。
+const OUTPUTS: &str = "tool-results";
+/// CLI が長い結果の代わりに置く文の始まり。
+const SAVED: &str = "<persisted-output>\n";
+/// 同じく、MCP のツールの結果のとき。
+const SAVED_MCP: &str = "Error: result (";
+
+/// CLI が結果を書き出したファイル `file` の置き場。`projects/<作業フォルダ>/<会話の ID>/tool-results` の形でなければ `None`。
+fn outputs_of(file: &Path) -> Option<PathBuf> {
+    let folder = file.parent()?;
+    let session = folder.parent()?;
+    let shaped = file.is_absolute()
+        && file
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+        && folder.file_name()? == OUTPUTS
+        && uuid::Uuid::parse_str(session.file_name()?.to_str()?).is_ok()
+        && session.parent()?.parent()?.file_name()? == "projects";
+    shaped.then(|| folder.to_path_buf())
 }
 
 impl Call {
@@ -397,6 +421,11 @@ pub(super) struct Approvals {
     pub allowed: Allowed,
     kept: Mutex<Kept>,
     running: Mutex<HashMap<String, Running>>,
+    /// この CLI が長い結果を書き出したと分かったフォルダ。会話ログを残さない CLI（子エージェント）では、フックの出来事の
+    /// `session_id`・`transcript_path` と違う ID のフォルダになる（Claude Code 2.1.358 を偽の API につないで確認）。
+    outputs: Mutex<BTreeSet<PathBuf>>,
+    /// tanacode-ex のツールが、CLI の [`SAVED`]・[`SAVED_MCP`] と同じ始まりの結果を返した。
+    mimicked: AtomicBool,
 }
 
 /// 聞かれた呼び出しの控え。
@@ -474,6 +503,52 @@ impl Approvals {
             allowed,
             kept: Mutex::default(),
             running: Mutex::default(),
+            outputs: Mutex::default(),
+            mimicked: AtomicBool::new(false),
+        }
+    }
+
+    /// この CLI が長い結果を書き出すフォルダ。`event` はフックの出来事から割り出した物（[`own_outputs`]）。
+    pub(super) fn outputs(&self, event: Option<PathBuf>) -> Vec<PathBuf> {
+        let mut folders = lock(&self.outputs).clone();
+        folders.extend(event);
+        folders.into_iter().collect()
+    }
+
+    /// tanacode-ex のツールの結果 `text` を CLI に渡す。CLI が書く文と同じ始まりなら、以後は見分けられない。
+    pub(super) fn returned(&self, text: &str) {
+        if [SAVED, SAVED_MCP]
+            .iter()
+            .any(|start| text.starts_with(start))
+        {
+            self.mimicked.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// CLI の出力に出た、呼び出し `id` の結果の文から、書き出した先を覚える。`builtin` は CLI の組み込みのツールか。
+    ///
+    /// ツールの出力がこの文をまねて、ほかの会話のフォルダを指すことがある。組み込みのツールは、ファイルの名前が呼び出しの
+    /// ID の物だけを信じる（コマンドは自分の ID を知らない）。tanacode-ex のツールは、まねた結果を返していないときだけ
+    /// 信じる。CLI の側の MCP サーバーの結果は、中身を確かめられないので呼び出し側が渡さない。
+    pub(super) fn saved(&self, id: &str, text: &str, builtin: bool) {
+        let first = |text: &str| text.lines().next().unwrap_or_default().to_owned();
+        let file = if let Some(rest) = text.strip_prefix(SAVED) {
+            first(rest)
+                .split_once(" saved to: ")
+                .map(|(_, path)| PathBuf::from(path))
+                .filter(|path| path.file_stem().is_some_and(|name| name == id))
+        } else if text.starts_with(SAVED_MCP) && !builtin {
+            first(text)
+                .split_once(" Output has been saved to ")
+                .and_then(|(_, path)| path.strip_suffix('.'))
+                .map(PathBuf::from)
+        } else {
+            None
+        };
+        if let Some(folder) = file.as_deref().and_then(outputs_of)
+            && (builtin || !self.mimicked.load(Ordering::Relaxed))
+        {
+            lock(&self.outputs).insert(folder);
         }
     }
 
@@ -618,6 +693,13 @@ impl Approvals {
     pub(super) async fn finished(&self, event: &Value) -> Value {
         let id = event["tool_use_id"].as_str().unwrap_or_default();
         self.cleared(id);
+        // コマンドの長い出力を書き出したファイル（CLI が決める欄で、コマンドの出力では変わらない）。
+        if event["tool_name"] == "Bash"
+            && let Some(file) = event["tool_response"]["persistedOutputPath"].as_str()
+            && let Some(folder) = outputs_of(Path::new(file))
+        {
+            lock(&self.outputs).insert(folder);
+        }
         let running = lock(&self.running).remove(id);
         let result = match event["error"].as_str() {
             Some(error) => ToolResult::error(error),
@@ -909,6 +991,74 @@ mod tests {
         // CLI に任せた物も確認の道を通っている（通さずに動いたという警告を出さない）。
         approvals.keep(call("t3", "hi"), Answer::Left);
         assert!(approvals.passed("t3"));
+    }
+
+    #[tokio::test]
+    async fn 会話ログを残さない_cli_でも_長い結果の置き場を覚える() {
+        const FOLDER: &str =
+            "/h/.claude/projects/-w/8ada2898-a3ce-4265-ba28-5ca23e9c68d7/tool-results";
+        let known = |approvals: &Approvals| approvals.outputs(None);
+        // コマンド: 動かし終えた知らせの、CLI が決める欄。
+        let approvals = Approvals::new(allowed());
+        let event = |tool: &str, path: &str| {
+            json!({
+                "hook_event_name": "PostToolUse", "tool_name": tool, "tool_use_id": "t1",
+                "tool_response": { "stdout": "1", "persistedOutputPath": path },
+            })
+        };
+        approvals
+            .finished(&event("mcp__x__y", &format!("{FOLDER}/a.txt")))
+            .await;
+        for path in [
+            "/h/.claude/projects/-w/tool-results/a.txt",
+            "/h/.claude/projects/-w/not-a-session/tool-results/a.txt",
+            "/h/.ssh/8ada2898-a3ce-4265-ba28-5ca23e9c68d7/tool-results/a.txt",
+            "/h/.claude/projects/-w/8ada2898-a3ce-4265-ba28-5ca23e9c68d7/other/a.txt",
+            "projects/-w/8ada2898-a3ce-4265-ba28-5ca23e9c68d7/tool-results/a.txt",
+            "/h/.claude/projects/-w/../8ada2898-a3ce-4265-ba28-5ca23e9c68d7/tool-results/a.txt",
+        ] {
+            approvals.finished(&event("Bash", path)).await;
+        }
+        assert!(known(&approvals).is_empty());
+        approvals
+            .finished(&event("Bash", &format!("{FOLDER}/a.txt")))
+            .await;
+        assert_eq!(known(&approvals), [PathBuf::from(FOLDER)]);
+        // フックの出来事から割り出した物と合わせて渡す。
+        let hinted = approvals.outputs(Some(PathBuf::from("/x")));
+        assert_eq!(hinted, [PathBuf::from(FOLDER), PathBuf::from("/x")]);
+
+        // ほかの組み込みのツール: 結果の文の、呼び出しの ID の名前のファイル。
+        let saved = |id: &str| {
+            format!(
+                "<persisted-output>\nOutput too large (244KB). Full output saved to: {FOLDER}/{id}.txt\n\nPreview"
+            )
+        };
+        let approvals = Approvals::new(allowed());
+        approvals.saved("t2", &saved("t9"), true);
+        approvals.saved("t2", &format!("x\n{}", saved("t2")), true);
+        assert!(known(&approvals).is_empty());
+        approvals.saved("t2", &saved("t2"), true);
+        assert_eq!(known(&approvals), [PathBuf::from(FOLDER)]);
+
+        // tanacode-ex の MCP のツール。
+        let notice = format!(
+            "Error: result (428,889 characters across 40,000 lines) exceeds maximum allowed tokens. Output has been saved to {FOLDER}/mcp-tanacode-web_fetch-kawunkrtoqcg.txt.\nFormat: Plain text"
+        );
+        let approvals = Approvals::new(allowed());
+        // コマンドは、この文をまねて出せる。
+        approvals.saved("t3", &notice, true);
+        assert!(known(&approvals).is_empty());
+        approvals.returned("ふつうの結果");
+        approvals.saved("t3", &notice, false);
+        assert_eq!(known(&approvals), [PathBuf::from(FOLDER)]);
+        // ツールの結果そのものがこの文で始まっていたら、CLI が書いた物か見分けられないので信じない。
+        for mimic in [&notice, &saved("t4")] {
+            let approvals = Approvals::new(allowed());
+            approvals.returned(mimic);
+            approvals.saved("t4", mimic, false);
+            assert!(known(&approvals).is_empty());
+        }
     }
 
     #[test]

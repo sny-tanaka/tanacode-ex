@@ -1087,9 +1087,9 @@ moxcms 0.8.1
   Source: https://crates.io/crates/moxcms/0.8.1
   Texts: 90bf2d659c 4b6c5ac5c5 a980814f03
 
-muda 0.22.2
+muda 0.22.3
   License: Apache-2.0 OR MIT
-  Source: https://crates.io/crates/muda/0.22.2
+  Source: https://crates.io/crates/muda/0.22.3
   Texts: a60eea8175 2ab5537b8c 135bd40d7e 1adb777533
 
 multiversion_no_op 1.0.0

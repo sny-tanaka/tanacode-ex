@@ -172,7 +172,8 @@ pub(crate) enum Judging {
     Ours,
     /// CLI の判定に任せてよい。任せたら印を付ける。
     MayLeave(LeftToCli),
-    /// CLI の判定に任せた物が、許可を求めて戻ってきた。tanacode-ex が判定し、判定できなければ人に聞かずに断る。
+    /// CLI の判定に任せた物が、許可を求めて戻ってきた。tanacode-ex が判定し、判定できなければ人に聞かずに断る
+    /// （長すぎて判定に回せない物は、ほかと同じく人に聞く）。
     Returned,
 }
 
@@ -6276,7 +6277,7 @@ enum AutoStep {
     Left,
     /// 判定が断った（誰が断ったかと理由をモデルに返す）。
     Refuse(Refuser, String),
-    /// 人の確認に出す（取り消せない操作か、判定できず取り消せないかもしれない操作）。
+    /// 人の確認に出す（取り消せない操作か、判定できず取り消せないかもしれない操作か、判定に全文を見せられない長さの操作）。
     Human(Option<crate::master_ask::MasterNote>),
 }
 
@@ -6285,8 +6286,6 @@ enum AutoStep {
 enum Refuser {
     Master,
     Judge,
-    /// 判定への文に入らない長さ。
-    TooLong,
     /// 判定できなかった。作業が失われるかもしれないので通さない。
     Unjudged,
     /// CLI の判定を通らず、こちらでも判定できなかった。
@@ -6305,10 +6304,6 @@ impl Refuser {
             ),
             Self::Unjudged => "AI の判定を完了できず、コミットしていない変更やブランチが失われるか、共有のブランチに影響する操作のため許可しませんでした（実行していません）。先に変更をコミットするか、自分のブランチで作業するなど、別の方法を検討してください。".to_owned(),
             Self::Returned => "Claude Code の auto モードで許可されず、AI の判定も完了できなかったため許可しませんでした（実行していません）。同じ操作を繰り返さず、内容を小さく分けるなど別の方法を検討してください。".to_owned(),
-            Self::TooLong => format!(
-                "操作が長すぎて判定できません（{} 文字まで。実行していません）。小さく分けるか、内容を作業フォルダのファイルに書いてから実行してください。",
-                crate::master_ask::MAX_JUDGED_CHARS
-            ),
         }
     }
 }
@@ -6322,7 +6317,7 @@ fn human_only(detail: &PermissionDetail) -> bool {
 /// 1. 取り消せない操作は、人が打った文ではっきり頼まれていれば通し、ほかは人に出す（`judge::asked_by_user`）。
 /// 2. 安全の表（`delegation::classify`）で安全なら、どのエージェントでも聞かずに通す。
 /// 3. Claude Code が auto モードで動いていて、CLI が必ず分類器にかける操作（`cli_judges`）なら、CLI に任せる
-///    （`LeftToCli`）。任せない物のうち、判定への文に入らない長さの物は、分けるよう伝えて断る。
+///    （`LeftToCli`）。任せない物のうち、判定への文に入らない長さの物は人に出す。
 /// 4. チャンネルのメンバー（とその子）はチャンネルマスターに、ほか（1 対 1 のエージェント・マスター自身と、その子）は
 ///    判定役（`judge`）に聞く。マスターが答えられなければ判定役がやり直す。答えは許すか断るかだけ。
 /// 5. 判定できなければ、取り消せる操作は通し、コミットしていない変更が消えるような操作は断り、取り消せない操作を隠して
@@ -6376,8 +6371,9 @@ async fn auto_step(
         left.mark();
         return AutoStep::Left;
     }
+    // CLI の判定から戻ってきた物も含め、全文を見せずに判定することはしない。
     if detail.too_long() {
-        return AutoStep::Refuse(Refuser::TooLong, String::new());
+        return AutoStep::Human(Some(MasterNote::TooLong));
     }
     // 待つ長さは、マスターと判定役のやり直しを合わせて数える。
     let started = tokio::time::Instant::now();
@@ -23126,7 +23122,8 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
     }
 
     #[tokio::test]
-    async fn 長いコマンドは全文を判定に見せ_入らない長さなら分けるよう伝えて断る() {
+    async fn 長いコマンドは全文を判定に見せ_入らない長さなら判定せず人に確認する() {
+        use crate::master_ask::MasterNote;
         let judge = crate::judge::tests::FakeJudge::answering(JUDGE_ALLOW);
         let (env, ui, _workspace) = judged_env(&judge);
         let padded =
@@ -23136,18 +23133,72 @@ emit "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\"
         assert!(authorize(&env, "a", None, Some(&long)).await.is_ok());
         assert!(judge.prompts.lock().unwrap()[0].contains(&"a".repeat(10_000)));
         let huge = padded(crate::master_ask::MAX_JUDGED_CHARS + 1);
-        let refused = authorize(&env, "a", None, Some(&huge)).await.unwrap_err();
-        assert!(
-            refused.content.contains("小さく分ける"),
-            "{}",
-            refused.content
-        );
-        assert_eq!(judge.asked(), 1);
+        assert!(authorize(&env, "a", None, Some(&huge)).await.is_err());
+        // Claude Code の判定から戻ってきた物も同じ。
+        let returned = with_cli_judge(Judging::Returned, authorize(&env, "a", None, Some(&huge)));
+        assert!(returned.await.is_err());
+        assert_eq!(judge.asked(), 1, "省いた所のある物を判定させない");
+        // 人が許可すると、同じ内容の呼び出しが 1 回だけ通る。
+        env.permissions.lock().unwrap().grant(huge.clone());
+        assert!(authorize(&env, "a", None, Some(&huge)).await.is_ok());
         // 安全の表で通る物は、長さに関わらず通す。
         let safe = command_detail(&"echo a; ".repeat(1_500));
         assert!(authorize(&env, "a", None, Some(&safe)).await.is_ok());
         drop(env);
-        assert_eq!(ui.join().unwrap(), [], "人には聞かない");
+        let card = || Seen::Card(Some(MasterNote::TooLong));
+        assert_eq!(ui.join().unwrap(), [card(), card()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 判定に入らない長さの保存済みワークフローも_人が許可すれば動く() {
+        use crate::master_ask::MasterNote;
+        let (env, rx, _desk, workspace) = member_env();
+        let (cards, shown) = mpsc::channel();
+        let ui = std::thread::spawn(move || {
+            for event in rx {
+                match event {
+                    UiEvent::Permission(request) => {
+                        // 答えると呼び出しが進むので、カードを先に渡す。
+                        cards.send((request.master_note, request.detail)).unwrap();
+                        let _ = request.answer.send(PermissionAnswer::Pending);
+                    }
+                    UiEvent::AskMaster(_) => panic!("マスターに聞いた"),
+                    _ => {}
+                }
+            }
+        });
+        let saved = workspace.path().join(".claude/workflows");
+        std::fs::create_dir_all(&saved).unwrap();
+        let file = saved.join("long.js");
+        let padding = "x".repeat(crate::master_ask::MAX_JUDGED_CHARS);
+        let source = format!(
+            "export const meta = {{ name: 'long', description: 'd' }};\n// {padding}\nreturn args.n;"
+        );
+        std::fs::write(&file, &source).unwrap();
+        let store = crate::workflow::WorkflowStore::memory();
+        let connection = Connection::of_kind(ProviderKind::Ollama);
+        for args in [
+            json!({ "name": "long", "args": { "n": 5 } }),
+            json!({ "script_path": file.to_string_lossy(), "args": { "n": 5 } }),
+        ] {
+            let call = || run_workflow(&env, "a", (&connection, "m"), &store, "me", "t", &args);
+            let waiting = call().await;
+            assert_eq!(waiting.content, crate::ask::permission_pending(), "{args}");
+            let (note, detail) = shown.try_recv().expect("人の確認のカード");
+            assert_eq!(note, Some(MasterNote::TooLong));
+            let PermissionDetail::Workflow { script, .. } = &detail else {
+                panic!("{detail:?}");
+            };
+            assert!(script.starts_with(&source), "カードに全文を出す");
+            env.permissions.lock().unwrap().grant(detail);
+            let done = call().await;
+            assert!(!done.is_error, "{}", done.content);
+            let value: Value = serde_json::from_str(&done.content).unwrap();
+            assert_eq!(value["result"], 5);
+        }
+        drop(env);
+        ui.join().unwrap();
+        assert!(shown.try_recv().is_err(), "許可した後は聞き直さない");
     }
 
     #[tokio::test]

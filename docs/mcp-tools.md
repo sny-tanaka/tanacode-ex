@@ -297,7 +297,7 @@ OpenAI・Gemini・Ollama・OpenAI 互換 API の接続は、同じツールの�
 | `run_workflow` | ワークフローのスクリプトを動かし、`agent()` ごとに子エージェントを走らせる | `script`、`script_path`、`name`、`args`、`resume_from_run_id` | 毎回 |
 | `get_workflow` | ワークフローの実行の状態を返す。`run_id` を省くと一覧 | `run_id`、`max_result_chars` | なし |
 
-`run_workflow` の確認には、スクリプトに続けて `args` と `workflow()` で呼ぶスクリプトの中身も表示します。中身を確認の前に読み込むため、名前は `workflow('review')` のように文字列で直接書きます。変数や式で渡した名前は実行されず、エラーになります。
+`run_workflow` の確認には、スクリプトに続けて `args` と `workflow()` で呼ぶスクリプトの中身も表示します。中身を確認の前に読み込むため、名前は `workflow('review')` のように文字列で直接書きます。変数や式で渡した名前は実行されず、エラーになります。表示する内容が 6 万文字を超えるときは AI の判定に回さず、ユーザーの確認カードに出します。
 
 ## MCP を通さないもの
 

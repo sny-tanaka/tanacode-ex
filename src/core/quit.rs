@@ -8,7 +8,16 @@
 
 use super::{Core, Effect, Shown, thread::LastSave};
 use crate::{mcp, permission::PermissionDetail, store, tools, update_wait::AfterWait};
-use std::{collections::BTreeMap, path::PathBuf, sync::mpsc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
 
 /// エディタで保存していないファイルと、その内容のハッシュ。
 pub(crate) type Unsaved = BTreeMap<PathBuf, u64>;
@@ -44,6 +53,8 @@ pub(crate) struct Quit {
     pub cleanup_deadline: Option<f64>,
     /// 片付けが上限までに終わらず、待つのをやめて閉じるよう頼んだ（もう一度は待たない）。
     pub cleanup_sent: bool,
+    /// 片付けを待ち始めたら真。古いアーカイブを消す前の片付けのうち、まだ順番を待つ物は始めずに次の回へ回す。
+    pub postpone_prune: Arc<AtomicBool>,
     /// 閉じるときの更新で待つ間に「更新せずに止めて閉じる」を選び、閉じに行っている。入れ替えず、続きの予約を外し、
     /// 止めたエージェントに「途中で止まった」の印を付けるのは、閉じる直前（`prepare_quit`）。閉じるのを取りやめたら戻す。
     pub plain: bool,
@@ -74,6 +85,7 @@ impl Core {
             // worktree を片付けている間は、閉じるのを止めて待つ。上限は最初の要求から数え、重ねて届いても延ばさない。
             let limit = now + CLEANUP_EXIT_WAIT.as_secs_f64();
             if now < *self.quit.cleanup_deadline.get_or_insert(limit) {
+                self.quit.postpone_prune.store(true, Ordering::Relaxed);
                 // 前の知らせが消えていても待っていることが分かるよう、届くたびに出す（同じ知らせは画面が 1 つにまとめる）。
                 self.inform(self.l.t("worktree_cleaning_quit"));
                 return QuitAnswer::WaitCleanup;
@@ -388,6 +400,7 @@ impl Core {
     /// 古いアーカイブとして裏で消している最中のチャンネルも待ちます（片付けが終わって消し始めたものも含む）。
     pub(crate) fn wait_worktree_cleanups(&mut self) {
         let deadline = std::time::Instant::now() + CLEANUP_EXIT_WAIT;
+        self.quit.postpone_prune.store(true, Ordering::Relaxed);
         while self.background_cleaning() && std::time::Instant::now() < deadline {
             match self
                 .worktree_cleanups

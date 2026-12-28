@@ -145,30 +145,4 @@ impl Core {
         });
         true
     }
-
-    /// 接続を消します（キーチェーンのキーも消す）。その接続を選んでいたエージェントは既定に戻ります。既定の接続だったら、
-    /// 残った最初の接続を既定にして真を返します。接続が無ければ `None`。設定の保存は呼ぶ側が行います。
-    pub(crate) fn remove_connection(&mut self, id: &str) -> Option<(bool, Result<(), Failure>)> {
-        let connections = &mut self.settings.connections;
-        let position = connections.iter().position(|profile| profile.id == id)?;
-        let profile = connections.remove(position);
-        provider::server_settings_changed(Some(&profile), connections);
-        if profile.kind.accepts_key() {
-            let _ = provider::remove_key(id);
-        }
-        let was_default = self.settings.provider.as_deref() == Some(id);
-        if was_default {
-            let first = self.settings.connections.first();
-            self.settings.provider = first.map(|profile| profile.id.clone());
-            self.model.clear();
-        }
-        let mut written = Ok(());
-        for index in 0..self.agents.len() {
-            let chosen = self.agents[index].connection.as_ref();
-            if chosen.is_some_and(|(connection, _)| connection == id) {
-                written = later_failure(written, self.set_agent_connection(index, None));
-            }
-        }
-        Some((was_default, written))
-    }
 }

@@ -6,8 +6,8 @@ use crate::{
     avatar_id::Avatar,
     channel::Member,
     core::{
-        ChannelDraft, ChatItem, Core, Effect, Failure, InviteChoice, PendingCommand,
-        RecommendAction, SecretCard, Shown, agent_settings,
+        ChannelDraft, ChatItem, Core, Effect, Failure, HostsRefusal, InviteChoice, PendingCommand,
+        RecommendAction, SecretCard, Shown, UndoAction, agent_settings,
     },
     import::ImportDialog,
     mcp,
@@ -322,6 +322,18 @@ pub(crate) enum SettingsEffect {
     AgentRead(Box<StoredTemplate>),
     /// リモート操作の設定が変わったので、待ち受けを始め直す。
     RemoteChanged,
+    /// 設定の一覧に追加したので、入力した欄を空にする。
+    Added(SettingList),
+    /// 設定の一覧から外したことを、「元に戻す」付きのトーストで知らせる。
+    Removed { text: String, undo: UndoAction },
+}
+
+/// 設定の画面で、入力した物を追加する一覧。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingList {
+    BrowserHosts,
+    OutputFolders,
+    CredentialLinks,
 }
 
 impl Core {
@@ -393,16 +405,16 @@ impl Core {
                 Ok(())
             }
             SettingsCommand::SetChannelFolder { channel, path } => {
-                if let Some(index) = self.channel_index(&channel) {
-                    self.set_channel_folder(index, path, shown);
+                match self.channel_index(&channel) {
+                    Some(index) => self.set_channel_folder(index, path, shown),
+                    None => Ok(()),
                 }
-                Ok(())
             }
             SettingsCommand::SetMasterHearsAll { channel, on } => {
-                if let Some(index) = self.channel_index(&channel) {
-                    self.set_master_hears_all(index, on);
+                match self.channel_index(&channel) {
+                    Some(index) => self.set_master_hears_all(index, on),
+                    None => Ok(()),
                 }
-                Ok(())
             }
             SettingsCommand::OpenImport {
                 connection,
@@ -442,26 +454,25 @@ impl Core {
                 let Some(index) = self.agent_index(&agent) else {
                     return Ok(());
                 };
-                let previous = self.agents[index].workspace.replace(path.clone());
-                self.save_agent(index);
+                let previous = self.agents[index].workspace.clone();
+                self.change_agent_or_tell(index, |agent| agent.workspace = Some(path.clone()))?;
                 let written = self.persist(shown);
                 self.release_previous_folder(previous, &path);
                 written
             }
             SettingsCommand::RemoveAddedFolder { agent, folder } => {
-                if let Some(index) = self.agent_index(&agent) {
-                    let folders = &mut self.agents[index].added_folders;
-                    folders.retain(|added| *added != folder);
-                    self.save_agent(index);
-                }
-                Ok(())
+                let Some(index) = self.agent_index(&agent) else {
+                    return Ok(());
+                };
+                self.change_agent_or_tell(index, |agent| {
+                    agent.added_folders.retain(|added| *added != folder);
+                })
             }
             SettingsCommand::SetBuiltins { agent, builtins } => {
-                if let Some(index) = self.agent_index(&agent) {
-                    self.agents[index].builtins = builtins;
-                    self.save_agent(index);
-                }
-                Ok(())
+                let Some(index) = self.agent_index(&agent) else {
+                    return Ok(());
+                };
+                self.change_agent_or_tell(index, |agent| agent.builtins = builtins)
             }
             SettingsCommand::StartMcpLogin { agent, server } => {
                 if let Some(index) = self.agent_index(&agent) {
@@ -511,32 +522,26 @@ impl Core {
                 agent,
                 offer,
                 action,
-            } => {
-                if let Some(index) = self.agent_index(&agent) {
-                    self.answer_lsp_recommendation(index, *offer, action);
-                }
-                Ok(())
-            }
-            SettingsCommand::Change(change) => self.change_setting(change, shown),
-            SettingsCommand::RenameUser { ticket: None, name } => {
-                self.rename_user(&name);
-                Ok(())
-            }
+            } => match self.agent_index(&agent) {
+                Some(index) => self.answer_lsp_recommendation(index, *offer, action),
+                None => Ok(()),
+            },
+            SettingsCommand::Change(change) => self.change_setting_on_mac(change, shown),
+            SettingsCommand::RenameUser { ticket: None, name } => self.rename_user(&name),
             SettingsCommand::RenameUser {
                 ticket: Some(ticket),
                 name,
             } => {
-                let result = self.check_user_name(&name).map(|name| {
-                    self.rename_user(&name);
-                });
-                let result = result.map_err(SaveRefusal::from);
+                let result = match self.check_user_name(&name) {
+                    Ok(name) => self
+                        .write_user_name(name)
+                        .map_err(|error| self.write_refusal("profile_save_failed", error)),
+                    Err(problem) => Err(SaveRefusal::from(problem)),
+                };
                 self.reply(SettingsEffect::Saved { ticket, result });
                 Ok(())
             }
-            SettingsCommand::SetAvatar { member, avatar } => {
-                self.set_avatar(&member, avatar);
-                Ok(())
-            }
+            SettingsCommand::SetAvatar { member, avatar } => self.set_avatar(&member, avatar),
             SettingsCommand::SaveConnection { ticket, draft } => {
                 let result = self.save_connection(&draft);
                 self.reply(SettingsEffect::Saved { ticket, result });
@@ -891,7 +896,59 @@ impl Core {
         }
     }
 
-    /// 設定の 1 つの項目を変えて保存します。Mac とスマホの両方の操作が通ります。
+    /// Mac の設定の画面から、設定の 1 つの項目を変えて保存します。欄を空にすることと「元に戻す」付きのお知らせは、
+    /// 書けてから画面に頼みます。
+    fn change_setting_on_mac(
+        &mut self,
+        change: SettingChange,
+        shown: &Shown,
+    ) -> Result<(), Failure> {
+        let removed = |key: &str, place: &str, value: &str, undo: UndoAction| {
+            let text = self.l.t(key).replace(place, value);
+            Some(SettingsEffect::Removed { text, undo })
+        };
+        let follow = match &change {
+            SettingChange::AllowBrowserHost(_) => {
+                Some(SettingsEffect::Added(SettingList::BrowserHosts))
+            }
+            SettingChange::AddOutputFolder(_) => {
+                Some(SettingsEffect::Added(SettingList::OutputFolders))
+            }
+            SettingChange::AddCredentialLink(_) => {
+                Some(SettingsEffect::Added(SettingList::CredentialLinks))
+            }
+            SettingChange::ForbidBrowserHost(host) => {
+                let undo = UndoAction::RemovedBrowserHost(host.clone());
+                removed("browser_host_removed", "{host}", host, undo)
+            }
+            SettingChange::RemoveOutputFolder(folder) => {
+                let undo = UndoAction::RemovedOutputFolder(folder.clone());
+                removed("output_folder_removed", "{folder}", folder, undo)
+            }
+            SettingChange::RemoveCredentialLink { site } => {
+                let mut links = self.settings.credential_links.iter().enumerate();
+                links
+                    .find(|(_, link)| link.site == *site)
+                    .and_then(|(position, link)| {
+                        let link = link.clone();
+                        let undo = UndoAction::RemovedCredentialLink { link, position };
+                        removed("credential_link_removed", "{site}", site, undo)
+                    })
+            }
+            _ => None,
+        };
+        let resizing = matches!(change, SettingChange::ContextWindow(_));
+        let written = self.change_setting(change, shown);
+        match (&written, follow) {
+            (Ok(()), Some(effect)) => self.reply(effect),
+            // 入力するたびに保存する欄なので、保存できなかった数を残さず、今の設定に戻す。
+            (Err(_), _) if resizing => self.reply(SettingsEffect::ContextWindowChanged),
+            _ => {}
+        }
+        written
+    }
+
+    /// 設定の 1 つの項目を変えて保存します。Mac とスマホの両方の操作が通ります。書けなければ何も変えず、失敗を知らせます。
     ///
     /// スマホの 2 つの操作は通りません。サイトの許可は使えない入力を返事に入れるので `set_browser_hosts` を呼び、
     /// 既定の接続は、モデルとエフォートと一緒に 1 回で変えます（`set_model_from_phone`）。
@@ -901,109 +958,123 @@ impl Core {
         shown: &Shown,
     ) -> Result<(), Failure> {
         match change {
-            SettingChange::Language(language) => return self.set_language(language),
-            SettingChange::UsageResume(on) => {
-                self.set_usage_resume(on);
-                return Ok(());
-            }
+            SettingChange::Language(language) => self.set_language(language),
+            SettingChange::UsageResume(on) => self.set_usage_resume(on),
             SettingChange::ArchiveRetention(retention) => {
-                self.set_archive_retention(Some(retention), shown.now);
-                return Ok(());
+                self.set_archive_retention(Some(retention), shown.now)
             }
-            SettingChange::AlwaysAllow { tool, on } => {
-                self.set_always_allow(&tool, on);
-                return Ok(());
-            }
+            SettingChange::AlwaysAllow { tool, on } => self.set_always_allow(&tool, on),
             SettingChange::McpToolOffered { tool, offered } => {
-                self.set_mcp_tool_offered(&tool, offered);
-                return Ok(());
+                self.set_mcp_tool_offered(&tool, offered)
             }
             SettingChange::AllowBrowserHost(host) => {
                 let mut hosts = self.settings.browser_hosts.clone();
                 hosts.push(host);
-                // 書き方は画面で確かめてある。合わない物が届いても保存しない。
-                let _ = self.set_browser_hosts(&hosts);
-                return Ok(());
+                self.set_known_browser_hosts(&hosts)
             }
             SettingChange::ForbidBrowserHost(host) => {
                 let mut hosts = self.settings.browser_hosts.clone();
                 hosts.retain(|kept| *kept != host);
-                let _ = self.set_browser_hosts(&hosts);
-                return Ok(());
+                self.set_known_browser_hosts(&hosts)
             }
             SettingChange::AddOutputFolder(folder) => {
                 let mut folders = self.settings.output_folders.clone();
                 folders.push(folder);
-                self.set_output_folders(&folders);
-                return Ok(());
+                self.set_output_folders(&folders)
             }
             SettingChange::RemoveOutputFolder(folder) => {
                 let mut folders = self.settings.output_folders.clone();
                 folders.retain(|kept| *kept != folder);
-                self.set_output_folders(&folders);
-                return Ok(());
+                self.set_output_folders(&folders)
             }
             SettingChange::AddCredentialLink(link) => {
                 let mut links = self.settings.credential_links.clone();
                 links.push(link);
-                return self.set_credential_links(links);
+                self.set_credential_links(links)
             }
             SettingChange::RemoveCredentialLink { site } => {
                 let mut links = self.settings.credential_links.clone();
                 links.retain(|link| link.site != site);
-                return self.set_credential_links(links);
+                self.set_credential_links(links)
             }
             SettingChange::DefaultConnection(id) => {
                 if self.connection_profile(&id).is_none() {
                     return Ok(());
                 }
-                self.settings.provider = Some(id);
-                self.settings.effort = None;
-                self.model.clear();
-                let written = self.persist(shown);
+                self.change_defaults(String::new(), shown, |settings| {
+                    settings.provider = Some(id);
+                    settings.effort = None;
+                })?;
                 self.refresh_models();
-                return written;
+                Ok(())
             }
-            SettingChange::DefaultModel(model) => {
-                self.model = model;
-                return self.persist(shown);
-            }
+            SettingChange::DefaultModel(model) => self.change_defaults(model, shown, |_| {}),
             SettingChange::DefaultEffort(effort) => {
-                self.settings.effort = effort;
-                return self.persist(shown);
+                let model = self.model.clone();
+                self.change_defaults(model, shown, |settings| settings.effort = effort)
             }
             SettingChange::ClaudePath(path) => {
-                self.settings.claude_path = path;
-                let written = self.persist(shown);
+                let model = self.model.clone();
+                self.change_defaults(model, shown, |settings| settings.claude_path = path)?;
                 self.refresh_models();
-                return written;
+                Ok(())
             }
             SettingChange::ToolGroup { group, on } => {
-                if !tool_groups::set(&mut self.settings.tool_groups_off, group, on) {
+                if group.is_on(&self.settings.tool_groups_off) == on {
                     return Ok(());
                 }
+                self.change_settings(|settings| {
+                    tool_groups::set(&mut settings.tool_groups_off, group, on);
+                })
             }
             SettingChange::AutoTranslate(on) => {
-                self.settings.auto_translate = on;
+                self.change_settings(|settings| settings.auto_translate = on)?;
                 self.translations.lock().set_auto(on);
+                Ok(())
             }
             SettingChange::RemoteEnabled(on) => {
-                self.settings.remote_enabled = on;
+                self.change_settings(|settings| settings.remote_enabled = on)?;
                 self.remote_changed();
+                Ok(())
             }
             SettingChange::RemoteAddress { url, port } => {
-                self.settings.remote_url = url;
-                self.settings.remote_port = port;
+                self.change_settings(|settings| {
+                    settings.remote_url = url;
+                    settings.remote_port = port;
+                })?;
                 self.remote_changed();
+                Ok(())
             }
-            SettingChange::Notifications(on) => self.settings.notifications = on,
-            SettingChange::AutoCompact(percent) => self.settings.auto_compact = percent,
-            SettingChange::ContextWindow(window) => self.settings.context_window = window,
-            SettingChange::LiveIdleMinutes(minutes) => self.settings.live_idle_minutes = minutes,
-            SettingChange::UpdateOnQuit(on) => self.settings.update_on_quit = on,
-            SettingChange::JudgeModel(model) => self.settings.judge_model = model,
+            SettingChange::Notifications(on) => {
+                self.change_settings(|settings| settings.notifications = on)
+            }
+            SettingChange::AutoCompact(percent) => {
+                self.change_settings(|settings| settings.auto_compact = percent)
+            }
+            SettingChange::ContextWindow(window) => {
+                self.change_settings(|settings| settings.context_window = window)
+            }
+            SettingChange::LiveIdleMinutes(minutes) => {
+                self.change_settings(|settings| settings.live_idle_minutes = minutes)
+            }
+            SettingChange::UpdateOnQuit(on) => {
+                self.change_settings(|settings| settings.update_on_quit = on)
+            }
+            SettingChange::JudgeModel(model) => {
+                self.change_settings(|settings| settings.judge_model = model)
+            }
         }
-        self.save_settings()
+    }
+
+    /// 書き方を確かめてある許可の一覧を保存します。書き方の違う物が届いても保存しません。
+    pub(in crate::core) fn set_known_browser_hosts(
+        &mut self,
+        hosts: &[String],
+    ) -> Result<(), Failure> {
+        match self.set_browser_hosts(hosts) {
+            Err(HostsRefusal::Unsaved(failure)) => Err(failure),
+            Ok(()) | Err(HostsRefusal::Invalid(_)) => Ok(()),
+        }
     }
 
     fn remote_changed(&mut self) {
@@ -1016,9 +1087,10 @@ impl Core {
         &mut self,
         links: Vec<CredentialLink>,
     ) -> Result<(), Failure> {
-        self.settings.credential_links = crate::onepassword::clean_links(links);
-        let links = &self.settings.credential_links;
-        self.browsers.set_credential_links(links);
-        self.save_settings()
+        let links = crate::onepassword::clean_links(links);
+        self.change_settings(|settings| settings.credential_links = links)?;
+        self.browsers
+            .set_credential_links(&self.settings.credential_links);
+        Ok(())
     }
 }

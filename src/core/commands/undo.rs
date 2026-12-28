@@ -67,7 +67,7 @@ impl Core {
             // ほかの操作は、行ったときに済んでいる。
             UndoCommand::Expired(action) => {
                 if let UndoAction::RemoveStamp(name) = action {
-                    self.commit_removed_stamp(&name);
+                    return self.commit_removed_stamp(&name);
                 }
                 Ok(())
             }
@@ -111,13 +111,12 @@ impl Core {
             UndoAction::RemovedBrowserHost(host) => {
                 let mut hosts = self.settings.browser_hosts.clone();
                 hosts.push(host);
-                // 一度保存できた書き方なので、断られることは無い。
-                let _ = self.set_browser_hosts(&hosts);
+                return self.set_known_browser_hosts(&hosts);
             }
             UndoAction::RemovedOutputFolder(folder) => {
                 let mut folders = self.settings.output_folders.clone();
                 folders.push(folder);
-                self.set_output_folders(&folders);
+                return self.set_output_folders(&folders);
             }
             UndoAction::RemovedReviewComment {
                 agent,

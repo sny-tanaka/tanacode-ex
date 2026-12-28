@@ -10,14 +10,14 @@ use crate::{
     archive_retention::Retention,
     compact, context_window,
     core::{
-        CliError, Core, Effect, ProblemLevel, SectionPlace, SettingChange, SettingsEffect, Shown,
-        plugin_sections, short_folder_name,
+        CliError, Core, Effect, HostsRefusal, ProblemLevel, SectionPlace, SettingChange,
+        SettingsEffect, Shown, plugin_sections, short_folder_name,
     },
     permission,
     plugin_cli::Failure,
     provider,
     remote_app::{SettingsDeed, SettingsRequest},
-    settings,
+    settings::{self, JudgeModel},
     tool_groups::ToolGroup,
 };
 use serde_json::{Value, json};
@@ -357,33 +357,30 @@ impl Core {
     /// 1 つの行を変えます（知らない ID か、選べない値なら `None`）。
     fn set_from_phone(&mut self, id: &str, value: &Value, shown: &Shown) -> Option<Value> {
         let on = value.as_bool();
-        match id {
+        let resizes = id == "context_window";
+        let change = match id {
             "language" => {
                 let language = value
                     .as_str()
                     .filter(|id| settings::LANGUAGES.contains(id))?;
-                let _ = self.change_setting(SettingChange::Language(language.to_owned()), shown);
+                SettingChange::Language(language.to_owned())
             }
-            "notifications" => {
-                let _ = self.change_setting(SettingChange::Notifications(on?), shown);
-            }
-            "usage_resume" => {
-                let _ = self.change_setting(SettingChange::UsageResume(on?), shown);
-            }
+            "notifications" => SettingChange::Notifications(on?),
+            "usage_resume" => SettingChange::UsageResume(on?),
             "auto_translate" => {
                 let on = on.filter(|_| self.translations.lock().available())?;
-                let _ = self.change_setting(SettingChange::AutoTranslate(on), shown);
+                SettingChange::AutoTranslate(on)
             }
             "auto_compact" => {
                 let percent = value.as_str()?.parse().ok()?;
                 compact::AUTO_PERCENTS.contains(&percent).then_some(())?;
-                let _ = self.change_setting(SettingChange::AutoCompact(percent), shown);
+                SettingChange::AutoCompact(percent)
             }
             "live_idle" => {
                 let minutes = value.as_str()?.parse().ok()?;
                 let known = &crate::provider::LIVE_IDLE_CHOICES;
                 known.contains(&minutes).then_some(())?;
-                let _ = self.change_setting(SettingChange::LiveIdleMinutes(minutes), shown);
+                SettingChange::LiveIdleMinutes(minutes)
             }
             "context_window" => {
                 let window = match value {
@@ -393,13 +390,11 @@ impl Core {
                 if window.is_some_and(|window| !(1_000..=1_000_000_000).contains(&window)) {
                     return Some(refused(self.l.t("phone_context_window_range")));
                 }
-                let _ = self.change_setting(SettingChange::ContextWindow(window), shown);
-                self.effects
-                    .push(Effect::Settings(SettingsEffect::ContextWindowChanged));
+                SettingChange::ContextWindow(window)
             }
             "archive_retention" => {
                 let retention = Retention::from_id(value.as_str()?)?;
-                let _ = self.change_setting(SettingChange::ArchiveRetention(retention), shown);
+                SettingChange::ArchiveRetention(retention)
             }
             id => {
                 let (kind, name) = id.split_once(':')?;
@@ -408,22 +403,27 @@ impl Core {
                         let group = ToolGroup::ALL
                             .into_iter()
                             .find(|group| group.id() == name)?;
-                        let change = SettingChange::ToolGroup { group, on: on? };
-                        let _ = self.change_setting(change, shown);
+                        SettingChange::ToolGroup { group, on: on? }
                     }
                     "always_allow" => {
                         let (tool, _, _) = permission::BUILTIN_TOOLS
                             .iter()
                             .find(|(tool, _, _)| *tool == name)?;
-                        let change = SettingChange::AlwaysAllow {
+                        SettingChange::AlwaysAllow {
                             tool: (*tool).to_owned(),
                             on: on?,
-                        };
-                        let _ = self.change_setting(change, shown);
+                        }
                     }
                     _ => return None,
                 }
             }
+        };
+        if self.change_setting(change, shown).is_err() {
+            return Some(self.unsaved());
+        }
+        if resizes {
+            self.effects
+                .push(Effect::Settings(SettingsEffect::ContextWindowChanged));
         }
         Some(json!({ "state": "done" }))
     }
@@ -444,7 +444,8 @@ impl Core {
         }
         match self.set_browser_hosts(&hosts) {
             Ok(()) => json!({ "state": "done" }),
-            Err(bad) => refused(
+            Err(HostsRefusal::Unsaved(_)) => self.unsaved(),
+            Err(HostsRefusal::Invalid(bad)) => refused(
                 self.l
                     .t("browser_hosts_invalid")
                     .replace("{input}", &bad.join(", ")),
@@ -461,16 +462,12 @@ impl Core {
         effort: Option<&str>,
         shown: &Shown,
     ) -> Value {
-        let done = json!({ "state": "done" });
         let Some(id) = connection else {
             // 接続を選ばないのは、判定の「エージェントと同じ」だけ。
             if !judge {
                 return json!({ "state": "gone" });
             }
-            self.effects
-                .push(Effect::Settings(SettingsEffect::JudgeModelChosen));
-            let _ = self.change_setting(SettingChange::JudgeModel(None), shown);
-            return done;
+            return self.set_judge_from_phone(None, shown);
         };
         let Some(kind) = self.connection_profile(id).map(|profile| profile.kind) else {
             return json!({ "state": "gone" });
@@ -492,23 +489,36 @@ impl Core {
             return refused(self.l.t("template_pick_model"));
         };
         if judge {
-            self.effects
-                .push(Effect::Settings(SettingsEffect::JudgeModelChosen));
-            let chosen = crate::settings::JudgeModel {
+            let chosen = JudgeModel {
                 connection: id.to_owned(),
                 model: model.to_owned(),
             };
-            let _ = self.change_setting(SettingChange::JudgeModel(Some(chosen)), shown);
-            return done;
+            return self.set_judge_from_phone(Some(chosen), shown);
         }
         let changed = self.default_connection().map(|profile| profile.id.as_str()) != Some(id);
-        self.settings.provider = Some(id.to_owned());
-        self.settings.effort = effort.and_then(|effort| provider::clean_effort(kind, effort));
-        model.clone_into(&mut self.model);
-        let _ = self.persist(shown);
+        let saved = self.change_defaults(model.to_owned(), shown, |settings| {
+            settings.provider = Some(id.to_owned());
+            settings.effort = effort.and_then(|effort| provider::clean_effort(kind, effort));
+        });
+        if saved.is_err() {
+            return self.unsaved();
+        }
         if changed {
             self.refresh_models();
         }
-        done
+        json!({ "state": "done" })
+    }
+
+    /// 判定に使うモデルを変えます（`None` は「エージェントと同じ」）。
+    fn set_judge_from_phone(&mut self, model: Option<JudgeModel>, shown: &Shown) -> Value {
+        if self
+            .change_setting(SettingChange::JudgeModel(model), shown)
+            .is_err()
+        {
+            return self.unsaved();
+        }
+        self.effects
+            .push(Effect::Settings(SettingsEffect::JudgeModelChosen));
+        json!({ "state": "done" })
     }
 }

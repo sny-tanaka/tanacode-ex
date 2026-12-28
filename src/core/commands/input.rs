@@ -243,8 +243,7 @@ impl Core {
             InputCommand::SetFirstFolder(path) => {
                 // 選んでいる間に最初のチャンネルができたら、そのフォルダを変えない。
                 if self.channels.is_empty() {
-                    self.settings.workspace = Some(path);
-                    self.save_settings()?;
+                    self.change_settings(|settings| settings.workspace = Some(path))?;
                 }
             }
         }

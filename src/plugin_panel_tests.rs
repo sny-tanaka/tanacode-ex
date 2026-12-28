@@ -741,17 +741,20 @@ fn おすすめの答えは_止める決めを_tanacode_ex_の設定に書く() 
     show(&mut app);
     app.on_core(|core| {
         core.answer_lsp_recommendation(index, offer("a@m"), RecommendAction::NotNow)
-    });
+    })
+    .unwrap();
     assert!(app.core.agents[index].lsp_recommendation.offer.is_none());
     assert!(app.core.settings.lsp_recommendation_never.is_empty());
     show(&mut app);
-    app.on_core(|core| core.answer_lsp_recommendation(index, offer("a@m"), RecommendAction::Never));
+    app.on_core(|core| core.answer_lsp_recommendation(index, offer("a@m"), RecommendAction::Never))
+        .unwrap();
     assert!(app.core.settings.lsp_recommendation_never.contains("a@m"));
     assert!(!app.core.settings.lsp_recommendation_off);
     show(&mut app);
     app.on_core(|core| {
         core.answer_lsp_recommendation(index, offer("a@m"), RecommendAction::DisableAll)
-    });
+    })
+    .unwrap();
     assert!(app.core.settings.lsp_recommendation_off);
     assert!(app.core.agents[index].lsp_recommendation.offer.is_none());
     // 全部止めたら、書いたファイルが受け持たれていなくても調べない。

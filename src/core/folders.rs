@@ -27,16 +27,9 @@ fn within(worktree: PathBuf, inner: &Path) -> PathBuf {
 }
 
 impl Core {
-    /// チャンネルの 2 つ目以降の作業フォルダを `folders` に替え、参加中のエージェントの働く場所をそろえます（次の依頼から
-    /// 使えます）。`folders` は呼ぶ側が `work_folder::check` で確かめた物です。場所を用意できなかったフォルダは注意として
-    /// 知らせます。
-    pub(crate) fn set_channel_folders(&mut self, channel: usize, folders: Vec<PathBuf>) {
-        if self.channels[channel].folders == folders {
-            return;
-        }
-        self.channels[channel].folders = folders;
-        self.channels[channel].updated_at = crate::store::now_secs();
-        self.save_channel(channel);
+    /// チャンネルの 2 つ目以降の作業フォルダを替えた後に、参加中のエージェントの働く場所をそろえます（次の依頼から
+    /// 使えます）。場所を用意できなかったフォルダは注意として知らせます。
+    pub(in crate::core) fn channel_folders_changed(&mut self, channel: usize) {
         let members: Vec<usize> = (self.channels[channel].members.iter())
             .filter_map(|key| self.agent_index(key))
             .collect();
@@ -188,17 +181,15 @@ impl Core {
         })
     }
 
-    /// 1 つ目の作業フォルダを `workspace` に替えたあと、一緒には設定できなくなったフォルダ（同じ物・中の物・含む物）を
-    /// 2 つ目以降から外します。
-    pub(crate) fn drop_overlapping_folders(&mut self, channel: usize) {
-        let target = &self.channels[channel];
-        let main = target.workspace.as_deref();
-        let kept: Vec<PathBuf> = (target.folders.iter())
+    /// 1 つ目の作業フォルダを `main` に替えるときの、2 つ目以降の作業フォルダ。一緒には設定できなくなる物（同じ物・
+    /// 中の物・含む物）を除きます。
+    pub(in crate::core) fn folders_beside(&self, channel: usize, main: &Path) -> Vec<PathBuf> {
+        (self.channels[channel].folders.iter())
             .filter(|folder| {
-                !folder.is_dir() || work_folder::check(main, std::slice::from_ref(*folder)).is_ok()
+                !folder.is_dir()
+                    || work_folder::check(Some(main), std::slice::from_ref(*folder)).is_ok()
             })
             .cloned()
-            .collect();
-        self.set_channel_folders(channel, kept);
+            .collect()
     }
 }

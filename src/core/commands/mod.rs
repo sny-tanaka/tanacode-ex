@@ -20,7 +20,8 @@ pub(crate) use input::{
 pub(crate) use lists::{ListsCommand, ListsEffect};
 pub(crate) use quit::QuitCommand;
 pub(crate) use settings::{
-    ConnectionDraft, NewMember, SaveRefusal, Secret, SettingChange, SettingsCommand, SettingsEffect,
+    ConnectionDraft, NewMember, SaveRefusal, Secret, SettingChange, SettingList, SettingsCommand,
+    SettingsEffect,
 };
 pub(crate) use talk::{TalkCommand, TalkEffect};
 pub(crate) use undo::{UndoAction, UndoCommand};

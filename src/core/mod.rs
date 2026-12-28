@@ -79,7 +79,7 @@ pub(crate) use clock::{Clock, SYNC_TICK};
 pub(crate) use commands::{
     CLICK_SHIELD_SECS, ChannelsCommand, ChannelsEffect, Command, ConnectionDraft, InputCommand,
     InputEffect, InputPlace, ListsCommand, ListsEffect, NewMember, QuitCommand, Returned,
-    ReturnedFiles, ReturnedInput, SaveRefusal, Secret, SettingChange, SettingsCommand,
+    ReturnedFiles, ReturnedInput, SaveRefusal, Secret, SettingChange, SettingList, SettingsCommand,
     SettingsEffect, TalkCommand, TalkEffect, UndoAction, UndoCommand, WindowCommand,
 };
 #[cfg(test)]
@@ -140,7 +140,7 @@ pub(crate) use schedule::{ScheduleChange, usage_resume_times};
 pub(crate) use sending::{
     Attachment, Called, Placed, QUEUE_HEAD, SCHEDULED_HEAD, Written, persona_tools, with_pastes,
 };
-pub(crate) use settings::StampDraft;
+pub(crate) use settings::{HostsRefusal, StampDraft};
 pub(crate) use side::CoreSide;
 pub(crate) use start::MAX_TITLE_CHARS;
 #[cfg(test)]

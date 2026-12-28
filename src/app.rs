@@ -28,7 +28,7 @@ use crate::core::{CLICK_SHIELD_SECS, usage_resume_times};
 use crate::core::{
     ChannelsCommand, ChannelsEffect, ConnectionDraft, InputCommand, InputEffect, InputPlace,
     ListsCommand, ListsEffect, MentionNotice, NewMember, QuitCommand, ReadBottom, Returned,
-    ReturnedFiles, ReturnedInput, SaveRefusal, Secret, SettingChange, SettingsCommand,
+    ReturnedFiles, ReturnedInput, SaveRefusal, Secret, SettingChange, SettingList, SettingsCommand,
     SettingsEffect, ShownRange, ShownRanges, TalkCommand, TalkEffect, UndoAction, UndoCommand,
     WindowCommand, scheduled_root,
 };
@@ -1313,6 +1313,8 @@ pub(crate) struct TanacodeApp {
     welcome_height: f32,
     /// 設定の「プロフィール」で書きかけの自分の名前。
     settings_profile: Option<String>,
+    /// 設定の「プロフィール」で保存できなかった名前。続けて頼み直さないために覚えます。
+    unsaved_name: Option<String>,
     /// スマホの接続中とエージェントの作業中に、App Nap を防ぐ。
     awake: crate::app_nap::Awake,
     /// 受信箱の見せ方（「未読だけ」か「すべて」。保存しない）。
@@ -1978,6 +1980,7 @@ impl TanacodeApp {
             profile_step,
             welcome_height: 0.0,
             settings_profile: None,
+            unsaved_name: None,
             awake: Default::default(),
             inbox_filter: crate::inbox::Filter::default(),
             inbox_asked: InboxAsked::default(),
@@ -2638,7 +2641,7 @@ impl TanacodeApp {
 
     #[cfg(test)]
     fn set_master_hears_all(&mut self, channel: usize, on: bool) {
-        self.on_core(|core| core.set_master_hears_all(channel, on));
+        let _ = self.on_core(|core| core.set_master_hears_all(channel, on));
     }
 
     #[cfg(test)]
@@ -2688,7 +2691,7 @@ impl TanacodeApp {
 
     #[cfg(test)]
     fn set_usage_resume(&mut self, on: bool) {
-        self.on_core(|core| core.set_usage_resume(on));
+        let _ = self.on_core(|core| core.set_usage_resume(on));
     }
 
     // 依頼を始める処理（`Core` の同じ名前の関数）。失敗はその場で知らせる。
@@ -17151,19 +17154,11 @@ impl TanacodeApp {
             widgets::form_error(ui, error);
         }
         if let Some(folder) = remove {
-            self.change_setting(SettingChange::RemoveOutputFolder(folder.clone()));
-            let text = self
-                .public
-                .l
-                .t("output_folder_removed")
-                .replace("{folder}", &folder);
-            self.toasts
-                .undoable(Icon::Trash, text, UndoAction::RemovedOutputFolder(folder));
+            self.change_setting(SettingChange::RemoveOutputFolder(folder));
         } else if add {
             match crate::output_folders::normalize(&self.output_folder_input) {
                 Some(folder) => {
                     self.change_setting(SettingChange::AddOutputFolder(folder));
-                    self.output_folder_input.clear();
                     self.output_folder_error = None;
                 }
                 None => {
@@ -17235,15 +17230,8 @@ impl TanacodeApp {
             widgets::form_error(ui, error);
         }
         if let Some(host) = remove {
-            self.change_setting(SettingChange::ForbidBrowserHost(host.clone()));
-            // 確認を出さず、取り消しのトーストを出す（1Password のサイトを外すときと同じ）。
-            let text = self
-                .public
-                .l
-                .t("browser_host_removed")
-                .replace("{host}", &host);
-            self.toasts
-                .undoable(Icon::Trash, text, UndoAction::RemovedBrowserHost(host));
+            // 確認を出さない。外せたら、取り消しのトーストを出す（1Password のサイトを外すときと同じ）。
+            self.change_setting(SettingChange::ForbidBrowserHost(host));
         } else if add
             && let Some(host) = crate::browser_hosts::normalize(&self.browser_host_input)
                 .filter(|host| crate::browser_hosts::is_default(host))
@@ -17260,7 +17248,6 @@ impl TanacodeApp {
             match crate::browser_hosts::clean(std::slice::from_ref(&host)) {
                 Ok(_) => {
                     self.change_setting(SettingChange::AllowBrowserHost(host));
-                    self.browser_host_input.clear();
                     self.browser_host_error = None;
                 }
                 Err(bad) => {
@@ -17337,30 +17324,13 @@ impl TanacodeApp {
         if let Some(index) = remove
             && let Some(link) = public.settings.credential_links.get(index).cloned()
         {
-            // 戻せるよう中身を持っておき、確認を出さず取り消しのトーストを出す。
-            self.change_setting(SettingChange::RemoveCredentialLink {
-                site: link.site.clone(),
-            });
-            let text = self
-                .public
-                .l
-                .t("credential_link_removed")
-                .replace("{site}", &link.site);
-            self.toasts.undoable(
-                Icon::Trash,
-                text,
-                UndoAction::RemovedCredentialLink {
-                    link,
-                    position: index,
-                },
-            );
+            // 確認を出さない。外せたら、取り消しのトーストを出す。
+            self.change_setting(SettingChange::RemoveCredentialLink { site: link.site });
         } else if add && let Some(site) = normalized {
             let link = crate::onepassword::CredentialLink {
                 site,
                 link: self.credential_link_input.trim().to_owned(),
             };
-            self.credential_site_input.clear();
-            self.credential_link_input.clear();
             self.change_setting(SettingChange::AddCredentialLink(link));
         }
     }

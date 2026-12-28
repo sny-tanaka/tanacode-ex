@@ -1203,6 +1203,9 @@ pub(crate) struct TanacodeApp {
     /// 設定の「エージェントに許す先」の、足す先の入力欄と、足せなかったときの一言。
     browser_host_input: String,
     browser_host_error: Option<String>,
+    /// 確認なしに書いてよいフォルダを足す欄の、打ちかけの文と、登録できない入力のエラー。
+    output_folder_input: String,
+    output_folder_error: Option<String>,
     /// ブラウザの枠の、HTTP の認証の入力欄（人だけが入れる。エージェントには渡さない）。
     http_login_input: (String, String),
     /// エージェントの頼みに「できない」と返すときの訳。
@@ -2084,6 +2087,8 @@ impl TanacodeApp {
             credential_link_input: String::new(),
             browser_host_input: String::new(),
             browser_host_error: None,
+            output_folder_input: String::new(),
+            output_folder_error: None,
             http_login_input: (String::new(), String::new()),
             browser_ask_reason: String::new(),
         };
@@ -13569,6 +13574,7 @@ impl TanacodeApp {
                                         self.judge_model_section(ui);
                                         self.tool_groups_section(ui);
                                         self.always_allow_section(ui);
+                                        self.output_folders_section(ui, width);
                                         self.browser_hosts_section(ui, width);
                                         self.credential_links_section(ui, width);
                                     }
@@ -16971,6 +16977,81 @@ impl TanacodeApp {
             let public = self.snapshot();
             let runtime = &public.runtime;
             public.browsers.answer_login(runtime, login.id, answer);
+        }
+    }
+
+    /// エージェントが確認なしに書いてよい、`.claude/` の下のフォルダ: 説明・足した物（外すと取り消しのトースト）・足す欄。
+    fn output_folders_section(&mut self, ui: &mut Ui, width: f32) {
+        let public = self.snapshot();
+        ui.add_space(tokens::SP_8);
+        section_title(ui, self.public.l.t("output_folders"));
+        widgets::form_help(ui, &self.public.l.t("output_folders_note"));
+        let mut remove = None;
+        for folder in &public.settings.output_folders {
+            ui.horizontal(|ui| {
+                ui.set_min_height(tokens::CTL_SM);
+                ui.label(RichText::new(format!("{folder}/")).monospace());
+                if icon_button(
+                    ui,
+                    Icon::Trash,
+                    ButtonStyle::SmallDanger,
+                    &self.public.l.t("output_folders_remove"),
+                    true,
+                )
+                .clicked()
+                {
+                    remove = Some(folder.clone());
+                }
+            });
+        }
+        let mut add = false;
+        ui.horizontal(|ui| {
+            let field = TextField::new(&mut self.output_folder_input, FieldKind::Path)
+                .hint(self.public.l.t("output_folders_placeholder"))
+                .width((width - 140.0).max(160.0))
+                .show(ui);
+            if field.changed() {
+                self.output_folder_error = None;
+            }
+            let entered =
+                field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let typed = !self.output_folder_input.trim().is_empty();
+            let clicked = ui
+                .add_enabled_ui(typed, |ui| {
+                    icon_text_button(ui, Icon::Add, &self.public.l.t("output_folders_add"))
+                })
+                .inner
+                .clicked();
+            add = typed && (clicked || entered);
+        });
+        if let Some(error) = &self.output_folder_error {
+            widgets::form_error(ui, error);
+        }
+        if let Some(folder) = remove {
+            self.change_setting(SettingChange::RemoveOutputFolder(folder.clone()));
+            let text = self
+                .public
+                .l
+                .t("output_folder_removed")
+                .replace("{folder}", &folder);
+            self.toasts
+                .undoable(Icon::Trash, text, UndoAction::RemovedOutputFolder(folder));
+        } else if add {
+            match crate::output_folders::normalize(&self.output_folder_input) {
+                Some(folder) => {
+                    self.change_setting(SettingChange::AddOutputFolder(folder));
+                    self.output_folder_input.clear();
+                    self.output_folder_error = None;
+                }
+                None => {
+                    self.output_folder_error = Some(
+                        self.public
+                            .l
+                            .t("output_folders_invalid")
+                            .replace("{input}", self.output_folder_input.trim()),
+                    );
+                }
+            }
         }
     }
 
@@ -61641,6 +61722,50 @@ mod tests {
         }
         assert_eq!(app.core.settings.browser_hosts, ["myapp.test"]);
         assert!(app.core.browsers.trusted("https://myapp.test/"));
+    }
+
+    #[test]
+    fn 設定で確認なしに書けるフォルダを足し_登録できない所は断り_外すと取り消せる() {
+        let dir = workspace();
+        let mut app = empty_app(false, dir.path());
+        app.settings_page = Some(SettingsPage::Permissions);
+        let mut harness = harness(app);
+        harness.run_steps(3);
+        harness.get_by_label("Add folder").scroll_to_me();
+        harness.run_steps(3);
+        let field = |node: &egui_kittest::kittest::AccessKitNode<'_>| {
+            node.placeholder() == Some("e.g. .claude/design-briefs")
+        };
+        let folders = |app: &TanacodeApp| app.core.settings.output_folders.clone();
+        for (typed, saved) in [
+            (".claude/agents", false),
+            (".claude/", false),
+            ("./.claude/design-briefs/", true),
+        ] {
+            harness.state_mut().output_folder_input.clear();
+            harness.run_steps(1);
+            harness.get_by(field).focus();
+            harness.run_steps(1);
+            harness.get_by(field).type_text(typed);
+            harness.run_steps(3);
+            harness.get_by_label("Add folder").click();
+            harness.run_steps(3);
+            let app = harness.state();
+            assert_eq!(!folders(app).is_empty(), saved, "{typed}");
+            let error = app.output_folder_error.as_deref();
+            assert_eq!(error.is_some_and(|error| error.contains(typed)), !saved);
+        }
+        assert_eq!(folders(harness.state()), [".claude/design-briefs"]);
+        assert!(harness.state().output_folder_input.is_empty());
+        // 外すと、取り消しのトーストで戻せる。
+        harness.get_by_label("Remove folder").click();
+        harness.run_steps(3);
+        assert!(folders(harness.state()).is_empty());
+        let app = harness.state_mut();
+        for action in app.toasts.drain_pending() {
+            app.undo_now(action);
+        }
+        assert_eq!(folders(app), [".claude/design-briefs"]);
     }
 
     #[test]

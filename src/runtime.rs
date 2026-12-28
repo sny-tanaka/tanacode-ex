@@ -240,6 +240,28 @@ tokio::task_local! {
     static CLI_JUDGES: LeftToCli;
     /// いま確認しているツールは、CLI の判定に任せて戻ってきた物。
     static RETURNED: ();
+    /// いま確認しているエージェントの会話のために、CLI が長い結果を書き出したフォルダ（コマンドで読むのを確かめない）。
+    static OWN_OUTPUTS: Vec<PathBuf>;
+}
+
+/// 親のエージェント（保存用の ID）ごとの、前の会話の分も含む CLI の出力の置き場。最適化圧縮などで CLI の会話が新しくなっても、
+/// 前の会話で書き出した結果を読むことがある。アプリの間だけ覚える。
+static PAST_OUTPUTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::collections::BTreeSet<PathBuf>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// `folders`（今の CLI の会話の置き場）を覚え、同じエージェントの前の会話の分と合わせて返します。子エージェントは会話が
+/// 1 回で終わるので、今の分だけです（親の分も見せない）。
+fn all_outputs(env: &AgentEnv, is_root: bool, folders: &[PathBuf]) -> Vec<PathBuf> {
+    let Some((_, agent)) = env.memo.as_ref().filter(|_| is_root) else {
+        return folders.to_vec();
+    };
+    let mut past = PAST_OUTPUTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let known = past.entry(agent.clone()).or_default();
+    known.extend(folders.iter().cloned());
+    known.iter().cloned().collect()
 }
 
 /// `asking` の確認を `judging` の決まりで進めます。
@@ -277,7 +299,7 @@ pub(crate) struct BuiltinRun {
     /// 同じ呼び出しで続けて動かす操作（1 つのパッチで直す、2 つ目からのファイル）。全部通ったときだけ動かす。
     pub also: Vec<ToolCall>,
     /// CLI がこの会話のために、長い結果を書き出す自分の置き場。ここを読むのは確かめない。
-    pub own_outputs: Option<PathBuf>,
+    pub own_outputs: Vec<PathBuf>,
     /// CLI がモデルにそのまま渡す添え書きの長さの上限（UTF-16 の長さ。無ければ `None`）。
     pub note_limit: Option<usize>,
     /// 表で決まらない物をだれが判定するか。
@@ -4680,7 +4702,7 @@ async fn run_builtin(
     // 任せて戻ってきた物は、画面の行も結果を待つ口も、任せたときの物が残っている。ここでは判定だけをする。
     if run.judging.is_returned() {
         let calls: Vec<&ToolCall> = std::iter::once(call).chain(&run.also).collect();
-        let checking = check_builtin(env, agent, &calls, is_root, run.own_outputs.as_deref());
+        let checking = check_builtin(env, agent, &calls, is_root, &run.own_outputs);
         let checked = tokio::select! {
             checked = with_cli_judge(Judging::Returned, checking) => checked,
             () = run.decided.closed() => return ToolResult::error(NOT_EXECUTED_RESULT),
@@ -4704,7 +4726,7 @@ async fn run_builtin(
     for call in &calls {
         show_tool_started(env, call);
     }
-    let checking = check_builtin(env, agent, &calls, is_root, run.own_outputs.as_deref());
+    let checking = check_builtin(env, agent, &calls, is_root, &run.own_outputs);
     let checked = tokio::select! {
         checked = with_cli_judge(run.judging.clone(), checking) => checked,
         // CLI がこの呼び出しをあきらめた（止めた・落ちた）。
@@ -4781,8 +4803,9 @@ async fn check_builtin(
     agent: &str,
     calls: &[&ToolCall],
     is_root: bool,
-    own_outputs: Option<&Path>,
+    own_outputs: &[PathBuf],
 ) -> Result<Vec<tools::Prepared>, BuiltinRefused> {
+    let own_outputs = all_outputs(env, is_root, own_outputs);
     let mut passed: Vec<tools::Prepared> = Vec::new();
     // 人が 1 回だけ許した操作のうち、ここで使った物。あとの操作がまだ人の答えを待つなら、使わなかったことにして戻す
     // （し直した呼び出しで、同じ操作をもう一度聞かないように）。
@@ -4807,7 +4830,7 @@ async fn check_builtin(
             Err(message) => Err(message),
         };
         let prepared = match prepared {
-            Ok(prepared) => prepared.trusting(own_outputs),
+            Ok(prepared) => prepared.trusting(&own_outputs),
             Err(message) => return Err(refused(message, None)),
         };
         let outside = prepared.outside_file().map(Path::to_path_buf);
@@ -4824,6 +4847,7 @@ async fn check_builtin(
         };
         let granted = detail.is_some_and(|detail| permissions().has_grant(detail));
         let asked = authorize_checked(env, agent, description, detail, prepared.file.clone());
+        let asked = OWN_OUTPUTS.scope(own_outputs.clone(), asked);
         match TOOL_CALL_ID.scope(call.id.clone(), asked).await {
             Ok(()) => {
                 used.extend(detail.filter(|_| granted).cloned());
@@ -6605,13 +6629,26 @@ async fn route_of(
     file: Option<crate::delegation::FileTarget>,
 ) -> Routed {
     use crate::command_places::Surroundings;
+    let output_folders = env
+        .permissions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .output_folders()
+        .to_vec();
     let around = {
         let (workspace, added) = (env.workspace.clone(), env.added_folders.clone());
         let (home, own) = (env.home.clone(), env.own_worktree.clone());
-        move || Surroundings::new(&workspace, &added, home.as_deref(), own)
+        let outputs = OWN_OUTPUTS.try_with(Clone::clone).unwrap_or_default();
+        let folders = output_folders.clone();
+        move || {
+            let around = Surroundings::new(&workspace, &added, home.as_deref(), own)?;
+            let around = around.with_outputs(&outputs);
+            Some(around.with_output_folders(folders))
+        }
     };
     let mut facts = crate::delegation::Facts {
         home: env.home.clone(),
+        output_folders,
         ..crate::delegation::Facts::default()
     };
     let mut repository_program = false;
@@ -13905,6 +13942,122 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
         assert_eq!(seen, []);
     }
 
+    /// CLI の組み込みのツール `name` を確認に通し、聞かずに通ったかを返す。
+    async fn passes_builtin(
+        setup: impl FnOnce(&mut AgentEnv, &Path),
+        (name, arguments): (&str, serde_json::Value),
+        is_root: bool,
+        own_outputs: &[PathBuf],
+    ) -> bool {
+        let (mut env, rx, desk, workspace) = member_env();
+        // 一時フォルダの中は聞かずに読むので、ホームをその中に置いて外す。
+        env.home = Some(std::fs::canonicalize(workspace.path()).unwrap());
+        env.workspace = workspace.path().join("src");
+        setup(&mut env, workspace.path());
+        let ui = fake_master_ui(rx, desk, FakeMaster::Answer("deny", "だめ"));
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: name.to_owned(),
+            arguments,
+            metadata: None,
+        };
+        let checked = check_builtin(&env, "alice", &[&call], is_root, own_outputs).await;
+        drop(env);
+        let seen = ui.join().unwrap();
+        assert_eq!(checked.is_ok(), seen.is_empty(), "{seen:?}");
+        checked.is_ok()
+    }
+
+    #[tokio::test]
+    async fn 自分の長い結果は_コマンドでもファイルを読むツールでも聞かずに読み_前の会話の分は親だけが読む()
+     {
+        let base = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        let folder = |session: &str| {
+            let folder = base
+                .join(".claude/projects/-w")
+                .join(session)
+                .join("tool-results");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("a.txt"), "x\n").unwrap();
+            folder
+        };
+        let (old, now) = (folder("old"), folder("now"));
+        let memo = format!("agent-{}", uuid::Uuid::new_v4());
+        let home = base.clone();
+        let setup = |env: &mut AgentEnv, _: &Path| {
+            env.home = Some(home.clone());
+            env.memo = Some((crate::memo::MemoStore::memory(), memo.clone()));
+        };
+        let bash = |folder: &Path| {
+            let command = format!("T={}; sed -n 1,9p $T/a.txt", folder.display());
+            (tools::RUN_COMMAND, json!({ "command": command }))
+        };
+        let read = |folder: &Path| (tools::READ_FILE, json!({ "path": folder.join("a.txt") }));
+        assert!(!passes_builtin(setup, bash(&old), true, &[]).await);
+        assert!(!passes_builtin(setup, read(&old), true, &[]).await);
+        // 子は、自分の分だけを読める。
+        let olds = std::slice::from_ref(&old);
+        let nows = std::slice::from_ref(&now);
+        assert!(passes_builtin(setup, bash(&old), false, olds).await);
+        assert!(passes_builtin(setup, read(&old), false, olds).await);
+        assert!(!passes_builtin(setup, bash(&old), false, nows).await);
+        assert!(!passes_builtin(setup, bash(&old), true, nows).await);
+        // 親は、会話が新しくなっても前の分を読める。
+        assert!(passes_builtin(setup, bash(&old), true, olds).await);
+        assert!(passes_builtin(setup, bash(&old), true, nows).await);
+        assert!(passes_builtin(setup, read(&old), true, nows).await);
+        assert!(!passes_builtin(setup, bash(&old), false, nows).await);
+        // 別のエージェントには見せない。
+        let other = |env: &mut AgentEnv, path: &Path| {
+            setup(env, path);
+            env.memo = Some((crate::memo::MemoStore::memory(), format!("{memo}-2")));
+        };
+        assert!(!passes_builtin(other, bash(&old), true, nows).await);
+    }
+
+    #[tokio::test]
+    async fn 登録した成果物の置き場は_書くツールとコマンドのどちらでも聞かずに書く() {
+        let register = |env: &mut AgentEnv, _: &Path| {
+            let folders = [".claude/design-briefs".to_owned()];
+            env.permissions.lock().unwrap().set_output_folders(&folders);
+        };
+        let write = |path: &str| {
+            let arguments = json!({ "path": path, "content": "x" });
+            ("write_workspace_file", arguments)
+        };
+        let brief = ".claude/design-briefs/feature/design.md";
+        let bash = || {
+            let command = format!("mkdir -p .claude/design-briefs/feature && echo x > {brief}");
+            (tools::RUN_COMMAND, json!({ "command": command }))
+        };
+        assert!(!passes_builtin(|_, _| {}, write(brief), true, &[]).await);
+        assert!(!passes_builtin(|_, _| {}, bash(), true, &[]).await);
+        // 子にも、同じエージェントの設定が効く。
+        for is_root in [true, false] {
+            assert!(passes_builtin(register, write(brief), is_root, &[]).await);
+            assert!(passes_builtin(register, bash(), is_root, &[]).await);
+        }
+        for path in [
+            ".claude/settings.json",
+            ".claude/design-briefs/agents/a.md",
+            ".claude/design-briefs/link/a.md",
+        ] {
+            let linked = |env: &mut AgentEnv, home: &Path| {
+                register(env, home);
+                let claude = home.join("src/.claude");
+                std::fs::create_dir_all(claude.join("design-briefs")).unwrap();
+                std::fs::create_dir_all(claude.join("agents")).unwrap();
+                let link = claude.join("design-briefs/link");
+                std::os::unix::fs::symlink(claude.join("agents"), link).unwrap();
+            };
+            assert!(
+                !passes_builtin(linked, write(path), true, &[]).await,
+                "{path}"
+            );
+        }
+    }
+
     /// 止める合図を出した見張り（人が止めて、CLI がターンを終えるのを待っている間）。
     fn stopped_boundary() -> (Boundary, CancelHandle) {
         let (handle, token) = cancel_pair();
@@ -17035,7 +17188,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"はい。"
             let (_finished, wait) = tokio::sync::oneshot::channel();
             let run = BuiltinRun {
                 also: Vec::new(),
-                own_outputs: None,
+                own_outputs: Vec::new(),
                 note_limit: None,
                 judging: Judging::Ours,
                 decided,

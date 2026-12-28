@@ -1250,12 +1250,14 @@ fn edit_by_cli(args: &Value, roots: crate::place::Roots<'_>) -> Result<Prepared,
 }
 
 impl Prepared {
-    /// CLI が今の会話のために書き出した自分の出力の置き場 `dir` を読むなら、確かめを外します（長い結果を CLI がファイルに
-    /// 置き、続きをそこから読ませる）。
-    pub(crate) fn trusting(mut self, dir: Option<&Path>) -> Self {
-        let own = dir.and_then(|dir| std::fs::canonicalize(dir).ok());
+    /// CLI がこのエージェントの会話のために書き出した出力の置き場 `folders` を読むなら、確かめを外します（長い結果を CLI が
+    /// ファイルに置き、続きをそこから読ませる）。
+    pub(crate) fn trusting(mut self, folders: &[PathBuf]) -> Self {
         if let Action::Read { path, .. } = &self.action
-            && own.is_some_and(|dir| path.starts_with(dir))
+            && folders
+                .iter()
+                .filter_map(|folder| std::fs::canonicalize(folder).ok())
+                .any(|folder| path.starts_with(folder))
         {
             self.permission = None;
         }

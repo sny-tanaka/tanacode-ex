@@ -16,6 +16,11 @@ pub(crate) struct Surroundings {
     pub temps: Vec<PathBuf>,
     /// 確認を出したエージェント自身の worktree。
     pub own: Option<OwnWorktree>,
+    /// CLI が確認を出したエージェントの会話のために、長い結果を書き出したフォルダ（シンボリックリンクを解いたもの）。
+    /// 読むだけなら確かめない。
+    pub outputs: Vec<PathBuf>,
+    /// ユーザーが登録した、確認なしに書いてよい `.claude/` の下のフォルダ（`output_folders`）。
+    pub output_folders: Vec<String>,
 }
 
 /// パスの指す場所。
@@ -78,7 +83,24 @@ impl Surroundings {
             home: home.map(Path::to_path_buf),
             temps,
             own,
+            outputs: Vec::new(),
+            output_folders: Vec::new(),
         })
+    }
+
+    /// 確かめずに読める、CLI の出力の置き場を足す。今は無いフォルダは足さない。
+    pub(crate) fn with_outputs(mut self, folders: &[PathBuf]) -> Self {
+        let real = folders
+            .iter()
+            .filter_map(|path| std::fs::canonicalize(path).ok());
+        self.outputs.extend(real);
+        self
+    }
+
+    /// ユーザーが登録した成果物の置き場を足す。
+    pub(crate) fn with_output_folders(mut self, folders: Vec<String>) -> Self {
+        self.output_folders = folders;
+        self
     }
 
     /// `cwd` から見た `text` の絶対パス（`~` を開き、`..` は残す）。

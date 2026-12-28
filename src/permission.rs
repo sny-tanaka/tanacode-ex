@@ -647,6 +647,8 @@ pub(crate) struct PermissionEngine {
     session: std::collections::BTreeSet<Remembered>,
     /// 設定で「常に許可」にしたツール（`tool_id` の形）。セッションによらず通します。
     standing: std::collections::BTreeSet<String>,
+    /// 設定で登録した、確認なしに書いてよい `.claude/` の下のフォルダ（`output_folders`）。
+    output_folders: Vec<String>,
     /// 確認で許された、1 回だけ使える許可（中身と、許した時刻）。
     grants: Vec<(PermissionDetail, Instant)>,
     /// スキルの呼び出しに結んだ、1 回だけ使える許可（そのスキルの前処理でしか使わない）。
@@ -904,6 +906,15 @@ impl PermissionEngine {
     /// 設定の「常に許可」を差し替えます。
     pub(crate) fn set_standing(&mut self, tools: &std::collections::BTreeSet<String>) {
         self.standing = tools.clone();
+    }
+
+    /// 設定で登録した成果物の置き場を差し替えます。
+    pub(crate) fn set_output_folders(&mut self, folders: &[String]) {
+        self.output_folders = folders.to_vec();
+    }
+
+    pub(crate) fn output_folders(&self) -> &[String] {
+        &self.output_folders
     }
 
     pub(crate) fn shared() -> SharedPermissions {

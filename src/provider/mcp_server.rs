@@ -419,7 +419,7 @@ async fn approve_builtin(
     shared: &Shared,
     approvals: &cli_mcp::Approvals,
     call: ToolCall,
-    own_outputs: Option<std::path::PathBuf>,
+    own_outputs: Vec<std::path::PathBuf>,
     judging: Judging,
 ) -> Result<(), String> {
     // 任せた物の判定し直しなら、動かし終えるのを待つ口は、任せたときの物をそのまま使う。
@@ -468,6 +468,7 @@ async fn approve(
     };
     let answer = match call.target.clone() {
         cli_mcp::Target::Builtin(call, own_outputs) => {
+            let own_outputs = approvals.outputs(own_outputs);
             approve_builtin(shared, approvals, call, own_outputs, judging.clone()).await
         }
         cli_mcp::Target::Mcp(target) => {
@@ -571,6 +572,9 @@ fn call_tool(shared: Arc<Shared>, id: Value, params: &Value) -> Response {
         } else {
             result.content
         };
+        if let Some(approvals) = &shared.approvals {
+            approvals.returned(&text);
+        }
         let mut content = vec![json!({ "type": "text", "text": text })];
         // 添えたファイルは画像（MCP の `image`）で渡す。PDF は、MCP の結果の PDF を CLI がモデルに渡すかを確かめて
         // いないので、ページの画像（`Role::PdfPage`）と文字で渡す（何を受け取るかは接続の種類で決める）。

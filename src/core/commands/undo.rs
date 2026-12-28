@@ -38,6 +38,8 @@ pub(crate) enum UndoAction {
     },
     /// 外した、内蔵ブラウザでエージェントに許す先（戻すと、また足す）。
     RemovedBrowserHost(String),
+    /// 外した、確認なしに書いてよいフォルダ（戻すと、また足す）。
+    RemovedOutputFolder(String),
     /// 消したレビューのコメント（エージェントのキーごと）と、一覧の中の元の位置。
     RemovedReviewComment {
         agent: String,
@@ -111,6 +113,11 @@ impl Core {
                 hosts.push(host);
                 // 一度保存できた書き方なので、断られることは無い。
                 let _ = self.set_browser_hosts(&hosts);
+            }
+            UndoAction::RemovedOutputFolder(folder) => {
+                let mut folders = self.settings.output_folders.clone();
+                folders.push(folder);
+                self.set_output_folders(&folders);
             }
             UndoAction::RemovedReviewComment {
                 agent,

@@ -17,7 +17,7 @@
 | Order | Decided by | Examples |
 | --- | --- | --- |
 | 1 | What was allowed earlier | Tools under "Tools that run without asking", actions you allowed for this session, tools allowed by a skill in use (see below) |
-| 2 | A table of rules. Actions it considers safe run without asking | Creating, changing and deleting files in the working folder, added folders and the temporary folder; read-only commands; fetching public web pages; development commands such as builds, tests and formatters, and the repository's scripts; commits and normal pushes to the agent's own branch |
+| 2 | A table of rules. Actions it considers safe run without asking | Creating, changing and deleting files in the working folder, added folders and the temporary folder; writing to [folders you registered](guide.en.md#folders-agents-can-write-to-without-asking) under `.claude/`; read-only commands; fetching public web pages; development commands such as builds, tests and formatters, and the repository's scripts; commits and normal pushes to the agent's own branch |
 | 3 | An AI judgment, which allows or denies. It does not pass what it denies to you | Commands not in the table, pushing to a shared branch such as `main`, creating new files outside the working folder, opening external sites |
 | 4 | You | The actions under "What you are asked about" below |
 

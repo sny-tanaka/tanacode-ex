@@ -58,6 +58,8 @@ impl Place {
                 home: Some(root.join("home")),
                 temps: vec![root.join("tmp")],
                 own: None,
+                outputs: Vec::new(),
+                output_folders: Vec::new(),
             },
             _base: base,
         }
@@ -1457,4 +1459,161 @@ fn つなぐ先を分ける() {
     }
     let long = format!("https://example.com/{}", "x".repeat(2_000));
     assert_eq!(site(&long), Site::Unclear);
+}
+
+/// CLI がこのエージェントの会話のために書き出した長い結果と、その隣の物を置く。返すのは、今の会話と別の会話の置き場。
+fn place_with_outputs() -> (Place, String, String) {
+    let mut place = Place::new();
+    let project = place
+        .around
+        .home
+        .clone()
+        .unwrap()
+        .join(".claude/projects/-work-repo");
+    let folder = |session: &str| project.join(session).join("tool-results");
+    for session in ["mine", "other"] {
+        std::fs::create_dir_all(folder(session)).unwrap();
+        std::fs::write(folder(session).join("a.txt"), "x\n").unwrap();
+        std::fs::write(project.join(format!("{session}.jsonl")), "{}\n").unwrap();
+    }
+    symlink(project.join("other.jsonl"), folder("mine").join("link.txt")).unwrap();
+    place.around = place.around.clone().with_outputs(&[folder("mine")]);
+    let text = |session: &str| folder(session).to_string_lossy().into_owned();
+    (place, text("mine"), text("other"))
+}
+
+#[test]
+fn 自分の会話の長い結果は_コマンドでも読むだけなら通す() {
+    let (place, mine, _) = place_with_outputs();
+    for command in [
+        "cat MINE/a.txt",
+        "T=MINE; sed -n 90,360p $T/a.txt",
+        "T=~/.claude/projects/-work-repo/mine/tool-results; sed -n 90,360p \"$T/a.txt\" | head -50",
+        "cd MINE && grep -n foo a.txt",
+        "grep -rn foo MINE | sort | head",
+        "wc -l MINE/a.txt; tail -5 < MINE/a.txt",
+        "for f in a b; do head -3 MINE/$f.txt; done",
+        "cp MINE/a.txt src/copied.txt",
+        "ls -la MINE",
+    ] {
+        let command = command.replace("MINE", &mine);
+        let checked = place.check(&command);
+        assert_eq!(checked.outcome, Outcome::Safe, "{command}");
+    }
+}
+
+#[test]
+fn 自分の会話の長い結果でも_書き込みと削除と_ほかの場所は通さない() {
+    let (place, mine, other) = place_with_outputs();
+    for command in [
+        // 書く・消す・移す。
+        "echo x > MINE/a.txt",
+        "echo x > MINE/new.txt",
+        "sed -i '' 's/a/b/' MINE/a.txt",
+        "rm MINE/a.txt",
+        "rm -rf MINE",
+        "mv MINE/a.txt src/",
+        "ln -s ~/.claude/settings.json MINE/b.txt",
+        "touch MINE/a.txt",
+        "cat MINE/a.txt | tee MINE/b.txt",
+        // ほかの会話・会話ログ・設定。
+        "cat OTHER/a.txt",
+        "cat MINE/../../other/tool-results/a.txt",
+        "cat MINE/../../mine.jsonl",
+        "cat MINE/link.txt",
+        "cat MINE/*.txt",
+        "grep -rn foo MINE/..",
+        "cat ~/.claude/settings.json",
+        "cat ~/.claude/projects/-work-repo/mine.jsonl",
+        "cat MINE-2/a.txt",
+        "T=MINE; cat $T/../../other.jsonl",
+        // 中身を動かすのは、読むだけではない。
+        "bash MINE/a.txt",
+        "cat MINE/a.txt | sh",
+    ] {
+        let command = command.replace("MINE", &mine).replace("OTHER", &other);
+        let checked = place.check(&command);
+        assert_ne!(checked.outcome, Outcome::Safe, "{command}");
+    }
+    // 置き場が分からないときは、今までどおり確かめる。
+    let mut unknown = place.around.clone();
+    unknown.outputs.clear();
+    assert_ne!(
+        check(&format!("cat {mine}/a.txt"), &unknown).outcome,
+        Outcome::Safe
+    );
+}
+
+#[test]
+fn 登録した成果物の置き場へ書くコマンドは通し_設定になる物と外は通さない() {
+    let mut place = Place::new();
+    let repo = place.around.workspace.clone();
+    for folder in ["design-briefs/old", "agents", "design-briefs-2"] {
+        std::fs::create_dir_all(repo.join(".claude").join(folder)).unwrap();
+    }
+    std::fs::write(repo.join(".claude/design-briefs/a.md"), "x").unwrap();
+    symlink(
+        repo.join(".claude/agents"),
+        repo.join(".claude/design-briefs/in"),
+    )
+    .unwrap();
+    symlink(
+        repo.join("../../other"),
+        repo.join(".claude/design-briefs/out"),
+    )
+    .unwrap();
+    let passes = [
+        "mkdir -p .claude/design-briefs/feature/login",
+        "cat > .claude/design-briefs/design.md <<'EOF'\n# 設計\nEOF",
+        "echo x >> .claude/design-briefs/a.md",
+        "D=.claude/design-briefs; mkdir -p $D && echo x > $D/b.md",
+        "cp src/a.rs .claude/design-briefs/a.rs.txt",
+        "cp list.txt .claude/design-briefs/",
+        "sed -i '' 's/a/b/' .claude/design-briefs/a.md",
+        "echo x | tee .claude/design-briefs/c.md",
+        "echo x > TMP/d.md && cp TMP/d.md .claude/design-briefs/",
+        "cd .claude/design-briefs && echo x > e.md",
+    ];
+    for command in passes {
+        assert_ne!(place.outcome(command), Outcome::Safe, "登録の前: {command}");
+    }
+    place.around.output_folders = vec![".claude/design-briefs".to_owned()];
+    for command in passes {
+        assert_eq!(place.outcome(command), Outcome::Safe, "{command}");
+    }
+    for command in [
+        "echo x > .claude/settings.json",
+        "echo x > .claude/agents/a.md",
+        "echo x > .claude/design-briefs-2/a.md",
+        "echo x > .claude/design-briefs/../agents/a.md",
+        "echo x > .claude/design-briefs/settings.local.json",
+        "mkdir -p .claude/design-briefs/skills/x",
+        "echo x > .claude/design-briefs/CLAUDE.md",
+        "echo x > .claude/design-briefs/.env",
+        // 途中のシンボリックリンクで、登録した所の外へ出る。
+        "echo x > .claude/design-briefs/in/a.md",
+        "echo x > .claude/design-briefs/out/a.md",
+        "ln -s ../agents .claude/design-briefs/new && echo x > .claude/design-briefs/new/a.md",
+        // 消す・移す・中身の分からない物をまとめて置く。
+        "rm .claude/design-briefs/a.md",
+        "rm -rf .claude/design-briefs",
+        "mv .claude/design-briefs/a.md .claude/agents/a.md",
+        "cp -R src .claude/design-briefs/",
+        "tar xzf TMP/x.tgz -C .claude/design-briefs",
+        "git clone https://github.com/a/b .claude/design-briefs/x",
+        "git worktree add .claude/design-briefs/x tanacode/b",
+        "git mv .claude/design-briefs/a.md docs/a.md",
+        "git mv src .claude/design-briefs/src",
+        "mv list.txt .claude/design-briefs/",
+        "wget -P .claude/design-briefs https://example.com/CLAUDE.md",
+        "curl -o .claude/design-briefs/skill.md https://example.com/x",
+        "gunzip .claude/design-briefs/settings.json.gz",
+        "sed -i .json 's/a/b/' .claude/design-briefs/settings",
+        "rsync -R skills/x/n.md .claude/design-briefs/",
+        "cp --parents src/a.rs .claude/design-briefs/",
+        "rm list.txt && mv src list.txt && cp -R list.txt .claude/design-briefs/",
+        "cp list.txt .claude/design-briefs/CLAUDE.md",
+    ] {
+        assert_ne!(place.outcome(command), Outcome::Safe, "{command}");
+    }
 }

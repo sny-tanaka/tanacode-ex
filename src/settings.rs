@@ -200,6 +200,9 @@ pub(crate) struct Settings {
     /// 内蔵ブラウザで、エージェントに確認なしで許す先（既定の localhost などに足す。`browser_hosts::clean` で
     /// そろえた物。名前の順）。
     pub browser_hosts: Vec<String>,
+    /// エージェントが確認なしに書いてよい、`.claude/` の下のフォルダ（作業フォルダからの相対パス。`output_folders::normalize`
+    /// でそろえた物。名前の順。既定は空）。
+    pub output_folders: Vec<String>,
     /// 画面の言語（`system`・`ja`・`en`。system は OS の言語の設定に合わせます）。
     pub language: String,
     /// 遠隔操作（スマホの画面）の待ち受けを使うか。
@@ -261,6 +264,7 @@ impl Default for Settings {
             lsp_recommendation_never: Default::default(),
             credential_links: Vec::new(),
             browser_hosts: Vec::new(),
+            output_folders: Vec::new(),
             language: LANGUAGE_SYSTEM.to_owned(),
             remote_enabled: false,
             remote_port: DEFAULT_REMOTE_PORT,
@@ -607,6 +611,7 @@ mod tests {
                 ),
             }],
             browser_hosts: vec!["*.example.test".to_owned(), "myapp.test".to_owned()],
+            output_folders: vec![".claude/design-briefs".to_owned()],
         };
         assert_eq!(load_in(dir.path()), Settings::default());
         let mut db = Db::open(&db::path_in(dir.path())).unwrap();

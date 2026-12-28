@@ -42,6 +42,10 @@ CREATE TABLE IF NOT EXISTS past_user_names (
 );
 ";
 
+/// エージェントが確認なしに書いてよい、`.claude/` の下のフォルダ（`output_folders::normalize` の形）。`SCHEMA_VERSION` には
+/// 数えず、開くたびに無ければ作ります（`prepare`）。
+const OUTPUT_FOLDERS: &str = "CREATE TABLE IF NOT EXISTS output_folders (folder TEXT PRIMARY KEY);";
+
 /// 後で見る投稿（`crate::saved`。投稿 1 つに 1 行）。`channel` は投稿のあるチャンネルの ID（チャンネルを消すとき、
 /// その中の印も消すため）。`remind_at` は知らせる時刻、`notified` はもう知らせたか、`done_at` は済みにした時刻。
 /// 外部キーは張らない（投稿を消しても印は残し、画面が出さない）。
@@ -823,6 +827,7 @@ impl Db {
         db.migrate()?;
         // 版を上げずに足した表。前の版は知らない表に触れないので、同じ版のまま行き来できる。
         db.conn.execute_batch(PAST_USER_NAMES)?;
+        db.conn.execute_batch(OUTPUT_FOLDERS)?;
         db.conn.execute_batch(DRAFT_QUOTES)?;
         db.conn.execute_batch(crate::scheduled::PARTS_SCHEMA)?;
         db.conn.execute_batch(crate::scheduled::ORIGIN_SCHEMA)?;
@@ -3073,6 +3078,11 @@ impl Db {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         // 読み戻すときも書き方をそろえ、読めない物（手で書き換えた・前の決まりの物）は落とす。
         settings.browser_hosts = crate::browser_hosts::keep_valid(&hosts);
+        let mut statement = self.conn.prepare("SELECT folder FROM output_folders")?;
+        let folders = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        settings.output_folders = crate::output_folders::keep_valid(&folders);
         let mut statement = self.conn.prepare(
             "SELECT id, name, kind, base_url, claude_dir, color, remote_control, server_command,
                     server_idle_minutes, cli_mcp
@@ -3304,6 +3314,13 @@ impl Db {
             tx.execute(
                 "INSERT OR REPLACE INTO credential_links (site, link) VALUES (?1, ?2)",
                 [&link.site, &link.link],
+            )?;
+        }
+        tx.execute("DELETE FROM output_folders", [])?;
+        for folder in &settings.output_folders {
+            tx.execute(
+                "INSERT OR IGNORE INTO output_folders (folder) VALUES (?1)",
+                [folder],
             )?;
         }
         tx.execute("DELETE FROM browser_hosts", [])?;
@@ -4124,6 +4141,31 @@ mod tests {
         let read = db.load_settings().unwrap().unwrap();
         assert!(read.lsp_recommendation_off);
         assert_eq!(read.lsp_recommendation_never, never);
+    }
+
+    #[test]
+    fn 確認なしに書けるフォルダの表が無いデータベースは空で始まり_登録できない行は読まない() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(dir.path());
+        {
+            let mut db = Db::open(&path).unwrap();
+            db.save_settings(&crate::settings::Settings::default())
+                .unwrap();
+            db.conn.execute_batch("DROP TABLE output_folders;").unwrap();
+        }
+        let mut db = Db::open(&path).unwrap();
+        assert_eq!(user_version(&db.conn).unwrap(), SCHEMA_VERSION);
+        let mut settings = db.load_settings().unwrap().unwrap();
+        assert!(settings.output_folders.is_empty());
+        settings.output_folders = vec![".claude/design-briefs".to_owned()];
+        db.save_settings(&settings).unwrap();
+        db.conn
+            .execute_batch(
+                "INSERT INTO output_folders (folder) VALUES ('.claude'), ('.claude/agents'), ('/');",
+            )
+            .unwrap();
+        let read = db.load_settings().unwrap().unwrap();
+        assert_eq!(read.output_folders, [".claude/design-briefs"]);
     }
 
     #[test]

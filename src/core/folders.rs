@@ -17,6 +17,15 @@ fn same_place(one: &Path, other: &Path) -> bool {
             .is_some_and(|(one, other)| one == other)
 }
 
+/// worktree の中の、最上位から見て `inner` の場所（空のパスをつなぐと末尾に / が付くので、最上位なら何もつながない）。
+fn within(worktree: PathBuf, inner: &Path) -> PathBuf {
+    if inner.as_os_str().is_empty() {
+        worktree
+    } else {
+        worktree.join(inner)
+    }
+}
+
 impl Core {
     /// チャンネルの 2 つ目以降の作業フォルダを `folders` に替え、参加中のエージェントの働く場所をそろえます（次の依頼から
     /// 使えます）。`folders` は呼ぶ側が `work_folder::check` で確かめた物です。場所を用意できなかったフォルダは注意として
@@ -154,7 +163,7 @@ impl Core {
             .filter(|path| path.is_dir())
             .find(|path| worktree::root_of(path).is_some_and(|of| same_place(&of, &root)));
         if let Some(known) = known {
-            let path = known.join(inner);
+            let path = within(known, inner);
             if path.is_dir() {
                 return Ok(WorkFolder {
                     source: source.to_path_buf(),
@@ -173,7 +182,7 @@ impl Core {
         self.start_prepare(&key, created.root.clone(), created.path.clone());
         Ok(WorkFolder {
             source: source.to_path_buf(),
-            path: created.path.join(inner),
+            path: within(created.path, inner),
             branch: Some(created.branch),
             active: true,
         })

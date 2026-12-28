@@ -1211,8 +1211,11 @@ fn 足した作業フォルダは_マスターはそのまま_メンバーは専
     );
     let work = core.agents[member].work_folders.clone();
     let place = work[0].path.clone();
+    assert!(!place.to_string_lossy().ends_with('/'), "{work:?}");
+    // git が答える最上位は、リンクを解いたパス（一時フォルダは macOS ではリンクの下）。
+    let real = front.canonicalize().unwrap();
     assert!(
-        place.starts_with(front.join(crate::worktree::WORKTREES_DIR)),
+        place.starts_with(real.join(crate::worktree::WORKTREES_DIR)),
         "{work:?}"
     );
     assert!(place.join("README.md").is_file());

@@ -31,16 +31,23 @@ impl Fake {
         std::fs::write(
             fake.path("server.pl"),
             r#"use IO::Socket::INET;
-my ($dir, $port) = @ARGV;
+use IO::Select;
+my ($dir, $port, $owner) = @ARGV;
+# テストが途中で終わったら（プロセスが無い・フォルダが無い）、残らずに終了する。
+sub check { exit 0 unless -d $dir && kill(0, $owner); }
+sub nap { check(); select(undef, undef, undef, 0.02); }
 # `linger` があれば、止める合図のあとも `leave` ができるまで残る。
 $SIG{TERM} = sub {
-    if (-e "$dir/linger") { open(my $mark, '>', "$dir/stopping"); close($mark); select(undef, undef, undef, 0.02) until -e "$dir/leave"; }
+    if (-e "$dir/linger") { open(my $mark, '>', "$dir/stopping"); close($mark); nap() until -e "$dir/leave"; }
     exit 0;
 };
 open(my $log, '>>', "$dir/starts"); print $log "$$\n"; close($log);
-select(undef, undef, undef, 0.02) until -e "$dir/gate";
+nap() until -e "$dir/gate";
 my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $port, Listen => 16, ReuseAddr => 1) or die "bind: $!";
-while (my $client = $server->accept) {
+my $waiting = IO::Select->new($server);
+while (1) {
+    check() until $waiting->can_read(0.1);
+    my $client = $server->accept or next;
     my ($line, $length) = (scalar(<$client>), 0);
     while (my $head = <$client>) { $length = $1 if $head =~ /^content-length: (\d+)/i; last if $head =~ /^\r?$/; }
     read($client, my $body, $length) if $length;
@@ -98,11 +105,34 @@ while (my $client = $server->accept) {
 
     fn command(&self) -> String {
         format!(
-            "/usr/bin/perl '{}' '{}' {}",
+            "/usr/bin/perl '{}' '{}' {} {}",
             self.path("server.pl").display(),
             self.dir.path().display(),
-            self.port
+            self.port,
+            std::process::id()
         )
+    }
+
+    /// アプリを通さずに起動する。`owner` のプロセスが終わると、偽のサーバーも終了する。
+    fn run(&self, owner: u32) -> tokio::process::Child {
+        tokio::process::Command::new("/usr/bin/perl")
+            .arg(self.path("server.pl"))
+            .arg(self.dir.path())
+            .arg(self.port.to_string())
+            .arg(owner.to_string())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    async fn accepting(&self) {
+        tokio::time::timeout(LIMIT, async {
+            while !reachable(&self.url()).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("受け付けが始まらない");
     }
 
     fn url(&self) -> String {
@@ -301,19 +331,8 @@ async fn 同時に来た依頼でも起動は_1_つで_使い終わったら止�
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn 人が起動した物はそのまま使い_止めない() {
     let fake = Fake::open();
-    let mut human = std::process::Command::new("/usr/bin/perl")
-        .arg(fake.path("server.pl"))
-        .arg(fake.dir.path())
-        .arg(fake.port.to_string())
-        .spawn()
-        .unwrap();
-    tokio::time::timeout(LIMIT, async {
-        while !reachable(&fake.url()).await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let mut human = fake.run(std::process::id());
+    fake.accepting().await;
     let (tx, rx) = crate::wake::channel();
     let lease = fake.serve(Some(Duration::ZERO), &tx).await.unwrap();
     assert!(lease.ours.is_none() && !lease.waited);
@@ -323,8 +342,36 @@ async fn 人が起動した物はそのまま使い_止めない() {
     assert!(human.try_wait().unwrap().is_none());
     assert_eq!(fake.starts().len(), 1);
     assert!(rows(&rx).is_empty());
-    human.kill().unwrap();
-    human.wait().unwrap();
+    human.kill().await.unwrap();
+}
+
+/// 途中で打ち切ったテストの偽のサーバーが、動いたまま残らないようにする。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn 偽のサーバーは_テストのフォルダかプロセスが無くなれば自分で終わる() {
+    async fn ended(mut server: tokio::process::Child) {
+        let status = tokio::time::timeout(LIMIT, server.wait())
+            .await
+            .expect("偽のサーバーが残っている");
+        assert!(status.unwrap().success());
+    }
+    // 受け付けの前に、フォルダが無くなる（テストが失敗したとき）。
+    let fake = Fake::new();
+    let server = fake.run(std::process::id());
+    until(|| !fake.starts().is_empty()).await;
+    drop(fake);
+    ended(server).await;
+    // 受け付けの後に、プロセスが無くなる（テストを打ち切ったとき）。
+    let fake = Fake::open();
+    // このテスト自身が打ち切られても、標準入力が閉じるので終わる。
+    let mut owner = tokio::process::Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let server = fake.run(owner.id().unwrap());
+    fake.accepting().await;
+    owner.kill().await.unwrap();
+    ended(server).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -474,16 +521,22 @@ async fn 上限まで受け付けが始まらなければ_止めて失敗にす�
     let fake = Fake::new();
     let (tx, rx) = crate::wake::channel();
     let mut launch = Launch::test(&fake.command(), None);
-    launch.limits.start = Duration::from_millis(1);
-    let error = tokio::time::timeout(LIMIT, serve(&launch, &fake.url(), None, &tx))
-        .await
-        .expect("上限で終わらない")
-        .err()
-        .unwrap();
-    let text = crate::locale::text("server_failed_timeout").replace("{minutes}", "0");
-    assert!(error.to_string().starts_with(&text), "{error}");
-    assert_eq!(rows(&rx), ["server_starting", "server_failed"]);
-    assert!(watch_running(&fake.address()).is_none());
+    launch.limits.start = Duration::from_millis(50);
+    // 偽のサーバーが起動を記録する前に停止すると、残ったプロセスが無いことを確かめられない。記録が残るまで、上限を
+    // 延ばしてやり直す。
+    while fake.starts().is_empty() {
+        launch.limits.start *= 2;
+        assert!(launch.limits.start < LIMIT, "偽のサーバーが起動しない");
+        let error = tokio::time::timeout(LIMIT, serve(&launch, &fake.url(), None, &tx))
+            .await
+            .expect("上限で終わらない")
+            .err()
+            .unwrap();
+        let text = crate::locale::text("server_failed_timeout").replace("{minutes}", "0");
+        assert!(error.to_string().starts_with(&text), "{error}");
+        assert_eq!(rows(&rx), ["server_starting", "server_failed"]);
+        assert!(watch_running(&fake.address()).is_none());
+    }
     for pid in fake.starts() {
         assert!(!running(pid));
     }

@@ -1553,7 +1553,14 @@ fn command_text(risk: CommandRisk) -> String {
             "the name or an argument of a script has a word such as publish, deploy or release. The name alone does not tell what it does: it may only mean a release build, or be the name of a function or a file. The script may also really publish or deploy, which cannot be undone. Decide from what the script does and from the request. If it publishes or deploys, or continues a publish or deploy, do not allow it and say that the user should run it themselves. If you cannot read the script and the request does not make clear that nothing is published, do not allow it. The command may have other risky parts too, so check the whole command."
                 .to_owned()
         }
-        CommandRisk::SensitivePath(path) => format!("the command writes {}.", sensitive_text(path)),
+        CommandRisk::SensitivePath(path) => format!(
+            "the command writes {}. The file may be inside a folder, an archive or a patch that the command copies, extracts or applies.",
+            sensitive_text(path)
+        ),
+        CommandRisk::UnlistedFiles => {
+            "the command copies, extracts or applies files in the work folder, and not all of their names could be listed before it runs. It may overwrite settings or instructions for agents (.claude, CLAUDE.md, .mcp.json...), git hooks or CI settings. Check what is in it before you allow it."
+                .to_owned()
+        }
         CommandRisk::WholeFolder => {
             "the command deletes the whole work folder or everything in the temporary folder."
                 .to_owned()

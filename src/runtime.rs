@@ -284,6 +284,7 @@ fn cli_judges(risk: crate::delegation::Risk) -> bool {
             CommandRisk::SensitivePath(_)
                 | CommandRisk::OutsidePathArgument
                 | CommandRisk::WholeFolder
+                | CommandRisk::UnlistedFiles
                 | CommandRisk::Known(RiskyCommand::Remove | RiskyCommand::RemoveWorktreeFolder(_))
                 // 分類器にかかるが、公開や反映かもしれないのでマスターか判定役が決める。
                 | CommandRisk::ScriptArgument

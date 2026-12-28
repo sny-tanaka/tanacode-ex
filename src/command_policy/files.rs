@@ -1,5 +1,6 @@
 //! パスの調べ方と、ファイルを作る・移す・消すコマンド。
 
+use super::bulk::{Bulk, Excluded, Extraction, Lands};
 use super::inline::{harmless_awk, harmless_sed};
 use super::options::{NONE, Options, Split, short};
 use super::{
@@ -12,7 +13,7 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
-const WILDCARDS: [char; 3] = ['*', '?', '['];
+pub(super) const WILDCARDS: [char; 3] = ['*', '?', '['];
 /// 覚えておくリンクの場所の数の上限。
 const MAX_SUSPECTS: usize = 500;
 
@@ -89,7 +90,7 @@ impl Checker<'_> {
     }
 
     /// `everything` はフォルダの中の全部（`*`）を指すか。
-    fn place(&mut self, path: &Path, role: Role, everything: bool) {
+    pub(super) fn place(&mut self, path: &Path, role: Role, everything: bool) {
         let checks = self.take_path();
         // 場所を調べるのはファイルを読むので、決まっていないときだけ調べる。
         self.changes |= !self.changes
@@ -101,6 +102,10 @@ impl Checker<'_> {
         if role == Role::Delete && self.removed.len() <= MAX_SUSPECTS {
             let removed = self.resolved(path);
             self.removed.insert(removed);
+        }
+        if matches!(role, Role::Write | Role::Make) {
+            let made = self.resolved(path);
+            self.made.insert(made);
         }
         let spot = if role == Role::Delete {
             self.around.entry_spot(path)
@@ -153,17 +158,7 @@ impl Checker<'_> {
 
     /// 今ある所までリンクを解いたパス（大文字と小文字を区別しないため小文字にする）。最後の名前がリンクなら解かない。
     pub(super) fn resolved(&self, path: &Path) -> PathBuf {
-        let path = lexical(path);
-        let mut rest: Vec<std::ffi::OsString> = Vec::new();
-        let mut at = path.as_path();
-        while let (Some(parent), Some(name)) = (at.parent(), at.file_name()) {
-            rest.push(name.to_owned());
-            if let Ok(real) = std::fs::canonicalize(parent) {
-                return small(&rest.iter().rev().fold(real, |path, name| path.join(name)));
-            }
-            at = parent;
-        }
-        small(&path)
+        small(&self.located(path))
     }
 
     /// リンクが来たかもしれない場所を覚える。
@@ -484,12 +479,21 @@ impl Checker<'_> {
             "chmod" | "chown" => (Role::Write, 1),
             _ => (Role::Write, 0),
         };
+        let unpacks = (name == "gunzip" || (name == "gzip" && split.has("-d"))) && !split.has("-c");
         for path in split.rest.iter().skip(skip) {
             if ["mkdir", "touch", "tee"].contains(&name) {
                 self.write_one(state, path, role);
             } else {
                 self.path(state, path, role);
             }
+            // 解凍すると、最後の拡張子を外した名前でできる。
+            if unpacks && let Some((plain, _)) = path.rsplit_once('.') {
+                self.path(state, plain, role);
+            }
+        }
+        // フォルダの中か、中に書いてある名前でできる。
+        if unpacks && split.has_any(&["-r", "-N"]) {
+            self.ask_judge(CommandRisk::UnlistedFiles);
         }
         if name == "chown" {
             self.ask_judge(CommandRisk::Known(RiskyCommand::Privilege));
@@ -595,6 +599,11 @@ impl Checker<'_> {
                     .all(|source| self.is_plain_file(state, source));
             self.destination(state, sources, &target, name == "rsync");
             self.single = false;
+            let rehearses = name == "rsync" && split.has_any(&["-n", "--dry-run"]);
+            if !rehearses {
+                let sources = sources.iter().filter(|source| !remote(source)).collect();
+                self.bring_all(state, name, &split, sources, &target);
+            }
             self.copy_written(state, sources, &target);
             if split.has("--delete") {
                 self.path(state, &target, Role::Delete);
@@ -609,6 +618,50 @@ impl Checker<'_> {
             let target = split_target(&split, name);
             self.suspect(state, &target, &local);
         }
+    }
+
+    /// 写す物の中身を、名前の出ない物まで調べる（[`Self::bring`]）。
+    fn bring_all(
+        &mut self,
+        state: &State,
+        name: &str,
+        split: &Split,
+        sources: Vec<&String>,
+        target: &str,
+    ) {
+        // `ln` は、ワイルドカードと一覧の出力に当たる物だけを見る（ほかの名前は文に出ている）。
+        let open = |source: &&String| source.contains(WILDCARDS) || source.contains(ITEM);
+        let sources: Vec<&String> = sources
+            .into_iter()
+            .filter(|source| name != "ln" || open(source))
+            .collect();
+        // `--include` があると、どちらが効くかは順で決まる。
+        let mut excluded = if split.has_value(&["--include"]) {
+            Vec::new()
+        } else {
+            Excluded::of(&split.all(&["--exclude"]), true)
+        };
+        // 元が `/` で終わらなければ、直下はフォルダそのものを指す。
+        if sources.iter().any(|source| !source.ends_with('/')) {
+            excluded.retain(|excluded| !excluded.top);
+        }
+        self.bring(
+            state,
+            &Bulk {
+                sources,
+                target,
+                lands: match name {
+                    "rsync" => Lands::BySlash,
+                    "ditto" => Lands::Contents,
+                    _ => Lands::Inside,
+                },
+                recursive: !["cp", "scp", "rsync"].contains(&name)
+                    || split.has_any(&["-r", "-R", "-a", "--recursive", "--archive"]),
+                follows: split.has_any(&["-L", "-k"]),
+                keeps_path: split.has("--parents") || (name == "rsync" && split.has("-R")),
+                excluded,
+            },
+        );
     }
 
     /// `source` がふつうのファイルだと分かるか。この文の中で書いた物も含む。文の中で消した・移した・作ったリンクがあると、
@@ -783,6 +836,7 @@ impl Checker<'_> {
                     for file in files {
                         self.path(state, file, Role::Walk);
                     }
+                    self.pack(state, archive, "", files, false);
                 }
             }
             _ => {
@@ -795,6 +849,18 @@ impl Checker<'_> {
                     let folder = self.single(&split, &["-d"]);
                     let folder = folder.as_deref().unwrap_or(".");
                     self.path(state, &below(folder), Role::Write);
+                    self.extract(
+                        state,
+                        &Extraction {
+                            archive: split.rest.first().map(String::as_str),
+                            zip: true,
+                            folder,
+                            members: split.rest.get(1..).unwrap_or_default(),
+                            strip: Some(0),
+                            flat: split.has("-j"),
+                            excluded: Vec::new(),
+                        },
+                    );
                     self.moved = true;
                 }
             }
@@ -821,6 +887,7 @@ impl Checker<'_> {
         let folder = self.single(&split, &["-C", "--directory"]);
         let creates = split.has_any(&["-c", "--create"]);
         self.single(&split, &["-f", "--file"]);
+        let archive = split.value(&["-f", "--file"]).map(String::as_str);
         for archive in split.all(&["-f", "--file"]) {
             let role = if creates { Role::Write } else { Role::Read };
             self.path(state, archive, role);
@@ -829,12 +896,32 @@ impl Checker<'_> {
             for path in split.rest.iter().chain(&folder) {
                 self.path(state, path, Role::Walk);
             }
+            if let Some(archive) = archive.filter(|archive| *archive != "-") {
+                let folder = folder.as_deref().unwrap_or_default();
+                self.pack(state, archive, folder, &split.rest, true);
+            }
         } else if split.has_any(&["-x", "--extract"]) {
             for folder in split.all(&["-C", "--directory"]) {
                 self.path(state, &below(folder), Role::Write);
             }
             if folder.is_none() {
                 self.path(state, &below("."), Role::Write);
+            }
+            // `-O` は画面へ出すだけ。
+            if !split.has("-O") {
+                let strip = split.value(&["--strip-components"]);
+                self.extract(
+                    state,
+                    &Extraction {
+                        archive: archive.filter(|archive| *archive != "-"),
+                        zip: false,
+                        folder: folder.as_deref().unwrap_or("."),
+                        members: &split.rest,
+                        strip: strip.map_or(Some(0), |count| count.parse().ok()),
+                        flat: false,
+                        excluded: Excluded::of(&split.all(&["--exclude"]), false),
+                    },
+                );
             }
             self.moved = true;
         }
@@ -972,6 +1059,8 @@ impl Checker<'_> {
         let mut negated = false;
         let mut deletes = false;
         let mut prints = false;
+        let mut names: Vec<String> = Vec::new();
+        let mut either = false;
         // 絞る条件より前の働きは全部に当たる。
         let mut early = false;
         let mut commands: Vec<(bool, Vec<String>)> = Vec::new();
@@ -981,13 +1070,17 @@ impl Checker<'_> {
             if FLAGS.contains(&arg) {
                 // `-o` の片側には絞る条件が効かない。
                 narrowed &= arg != "-o" && arg != "-or";
+                either |= arg == "-o" || arg == "-or";
                 negated |= arg == "!" || arg == "-not";
             } else if VALUED.contains(&arg) {
                 let value = rest.next().map_or("", String::as_str);
                 // 当たらない物を選ぶ条件では絞れない。
-                narrowed |= !std::mem::take(&mut negated)
-                    && NARROWING.contains(&arg)
-                    && value.chars().any(char::is_alphanumeric);
+                let selects = !std::mem::take(&mut negated);
+                narrowed |=
+                    selects && NARROWING.contains(&arg) && value.chars().any(char::is_alphanumeric);
+                if selects && ["-name", "-iname"].contains(&arg) {
+                    names.push(value.to_owned());
+                }
             } else if arg == "-delete" {
                 deletes = true;
                 early |= !narrowed;
@@ -1015,6 +1108,9 @@ impl Checker<'_> {
             }
         }
         narrowed &= !early;
+        if either || early {
+            names.clear();
+        }
         self.touched |= deletes;
         // リンクの先へ入る物と、ワイルドカードに当たるリンクは追わない。
         if (deletes || !commands.is_empty())
@@ -1039,18 +1135,24 @@ impl Checker<'_> {
                 }
                 self.path(state, start, Role::Walk);
                 let mut inner = state.clone();
-                let mut found = found.clone();
+                let mut each = vec![found.clone()];
                 // `-execdir` は見つけた物のあるフォルダで動く。
                 if *beside {
                     self.change_folder(&mut inner, std::slice::from_ref(start));
                     self.failure = None;
-                    found = ITEM.to_owned();
+                    each = vec![ITEM.to_owned()];
+                } else if !narrowed {
+                    each.push(below(start));
                 }
-                let words: Vec<String> = command
-                    .iter()
-                    .map(|arg| arg.replace("{}", &found))
-                    .collect();
-                self.command(&mut inner, &words, &Stream::default());
+                let outer = std::mem::replace(&mut self.item_names, names.clone());
+                for found in each {
+                    let words: Vec<String> = command
+                        .iter()
+                        .map(|arg| arg.replace("{}", &found))
+                        .collect();
+                    self.command(&mut inner.clone(), &words, &Stream::default());
+                }
+                self.item_names = outer;
             }
         }
         // 名前のほかも出す。
@@ -1211,7 +1313,7 @@ fn holds_settings(path: &Path, home: &Path) -> bool {
 }
 
 /// 小文字にしたパス（macOS のファイルシステムは大文字と小文字を区別しない）。
-fn small(path: &Path) -> PathBuf {
+pub(super) fn small(path: &Path) -> PathBuf {
     PathBuf::from(path.to_string_lossy().to_lowercase())
 }
 
@@ -1227,7 +1329,7 @@ fn split_target(split: &Split, name: &str) -> String {
 }
 
 /// シンボリックリンクを解かずに `..` を畳んだパス。
-fn lexical(path: &Path) -> PathBuf {
+pub(super) fn lexical(path: &Path) -> PathBuf {
     let mut found = PathBuf::new();
     for part in path.components() {
         match part {

@@ -18,9 +18,11 @@
 //! - `tables`: 取り消せない操作・開発の道具・環境変数・URL の表。
 //! - `inline`: `sed`・`awk`・`python3 -c` の短いプログラム。
 //! - `files`: パスの調べ方と、ファイルを作る・移す・消すコマンド。
+//! - `bulk`: フォルダごと写す・展開する物の中身の調べ方。
 //! - `programs`: シェル・パッケージ・通信のコマンド。
 //! - `git`: git のコマンド。
 
+mod bulk;
 mod files;
 mod git;
 mod inline;
@@ -403,6 +405,16 @@ struct Checker<'a> {
     suspects: BTreeSet<PathBuf>,
     /// この文の中で消した物。同じ場所に別の物を置ける。
     removed: BTreeSet<PathBuf>,
+    /// この文の中で作るか書き換えた物。
+    made: BTreeSet<PathBuf>,
+    /// この文の中で写したか展開した物の、元と先。
+    copies: BTreeSet<(bulk::Origin, PathBuf)>,
+    /// この文の中で作ったアーカイブと、入れた物（元と、中での名前）。`None` は、今ある中身を捨てて作り直す印。
+    packs: BTreeSet<(PathBuf, Option<(PathBuf, PathBuf)>)>,
+    /// `find -name` で絞った名前（[`ITEM`] の代わりに入る物）。
+    item_names: Vec<String>,
+    /// `*` を `.` で始まる名前にも当てる設定にした。
+    dots: bool,
     /// 外から来た物を展開した。今は無い名前の読み書きを安全としない。
     moved: bool,
     /// 今いるフォルダを移した。
@@ -452,6 +464,11 @@ impl<'a> Checker<'a> {
             touched: false,
             suspects: BTreeSet::new(),
             removed: BTreeSet::new(),
+            made: BTreeSet::new(),
+            copies: BTreeSet::new(),
+            packs: BTreeSet::new(),
+            item_names: Vec::new(),
+            dots: false,
             moved: false,
             cwd_lost: false,
             single: false,
@@ -532,6 +549,7 @@ impl<'a> Checker<'a> {
                 | CommandRisk::Downloaded
                 | CommandRisk::AllVariables
                 | CommandRisk::ScriptArgument
+                | CommandRisk::UnlistedFiles
         );
         if self.kind.is_empty() {
             self.exact_only = true;
@@ -700,7 +718,7 @@ impl<'a> Checker<'a> {
     }
 
     /// 前の部分がした事の覚え。繰り返しの 2 周目の結果を変える。
-    fn marks(&self) -> ([bool; 7], usize) {
+    fn marks(&self) -> ([bool; 8], usize) {
         (
             [
                 self.touched,
@@ -710,8 +728,14 @@ impl<'a> Checker<'a> {
                 self.spaced,
                 self.branch_lost,
                 self.cwd_lost,
+                self.dots,
             ],
-            self.suspects.len() + self.removed.len() + self.written.len(),
+            self.suspects.len()
+                + self.removed.len()
+                + self.written.len()
+                + self.made.len()
+                + self.copies.len()
+                + self.packs.len(),
         )
     }
 

@@ -23,6 +23,8 @@
 
 Joined commands (`&&`, `;`, `|`, `for` and so on) are split into parts, and the whole command is treated like its most dangerous part. Forms that cannot be read go to step 3.
 
+For copying or moving a whole folder, extracting an archive and `git apply`, the names of the files inside are checked too. The command goes to step 3 if it would place or overwrite settings or instructions for agents, git or CI settings, `.env` and the like in the working folder, or if the names cannot be listed (`curl … | tar xz`, for example). For commands that rewrite whatever a search finds (`rg -l … | xargs sed -i ''`, for example), the names of the rewritten files are not checked.
+
 ### Actions that cannot be undone
 
 For the actions below, the channel master is asked for agents in a channel, and you are asked for one-on-one agents. Both include actions of their sub-agents.

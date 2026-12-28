@@ -73,7 +73,7 @@ fn is_scheduled_name(name: &str) -> bool {
             .and_then(|(numbers, _)| numbers.split_once('-'))
             .is_some_and(|(first, second)| digits(first) && digits(second))
     };
-    uuid::Uuid::try_parse(id).is_ok() && (rest.starts_with('~') || image())
+    uuid::Uuid::try_parse(id).is_ok() && (rest.starts_with(post_file::SEPARATOR) || image())
 }
 
 /// これから添える物。

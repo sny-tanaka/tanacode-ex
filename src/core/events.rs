@@ -29,6 +29,7 @@ pub(crate) fn answers_without_conversation(event: &UiEvent) -> bool {
                     | crate::steer::News::Later
             )
             | UiEvent::Change(_)
+            | UiEvent::NameThread(_)
             | UiEvent::Read(_)
             | UiEvent::Manage(_)
             | UiEvent::Configure(_)
@@ -138,6 +139,11 @@ impl Core {
             }
             UiEvent::Change(request) => {
                 let result = self.agent_change(index, &request);
+                let _ = request.answer.send(result);
+                return false;
+            }
+            UiEvent::NameThread(request) => {
+                let result = self.agent_name_thread(index, &request);
                 let _ = request.answer.send(result);
                 return false;
             }

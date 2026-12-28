@@ -376,7 +376,7 @@ pub(crate) struct Core {
     pub channels: Tracked<Channel>,
     /// 後で見る投稿（`crate::saved`。受信箱の「後で」に並べ、時刻が来たら知らせる）。
     pub saved: Kept<Saved>,
-    /// 人がスレッドに付けた名前（`crate::thread_name`。場所の名前・スレッドの見出し・スレッドの行・⌘K に出す）。
+    /// 人かエージェントがスレッドに付けた名前（`crate::thread_name`。場所の名前・スレッドの見出し・スレッドの行・⌘K に出す）。
     pub thread_names: Kept<ThreadNames>,
     /// メモリに持っていない投稿を読む接続。作成・復元したチャンネルにも付ける（`Channel::archive`）。
     pub post_archive: PostArchive,

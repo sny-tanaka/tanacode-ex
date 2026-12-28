@@ -933,6 +933,121 @@ fn 投稿を消したら_ツールに返事をして_画面の後始末を頼む
     assert!(!reply.try_recv().unwrap().is_error);
 }
 
+/// エージェントの `name_thread` の呼び出しを、届いた出来事として反映し、返事を返します。
+fn agent_names(core: &mut Core, agent: usize, thread: &str, name: &str) -> (String, bool) {
+    let (answer, mut reply) = tokio::sync::oneshot::channel();
+    let request = crate::runtime::NameThreadRequest {
+        channel: "general".to_owned(),
+        thread: thread.to_owned(),
+        name: name.to_owned(),
+        answer,
+    };
+    let event = crate::runtime::UiEvent::NameThread(request);
+    core.agents[agent].tx.send(event).unwrap();
+    core.apply_agent_events(agent, &mut Shown::default(), false);
+    let reply = reply.try_recv().unwrap();
+    (reply.content, reply.is_error)
+}
+
+#[test]
+fn エージェントは参加しているチャンネルのスレッドに名前を付け_付けた名前は変更も削除もできる() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_with_agent(dir.path());
+    let me = Member::Agent(core.agents[0].key.clone());
+    let shown = Shown::default();
+    let (root, _) = core.publish_with_images(0, Member::User, new_post("依頼", None), &shown);
+    let (reply, _) = core.publish_with_images(0, me, new_post("返信", Some(&root)), &shown);
+    // 返信の ID でも、根のスレッドに付く。人が付けるときと同じく 1 行に整える。
+    let (text, error) = agent_names(&mut core, 0, &reply, " 税率の\n設定 ");
+    assert!(!error && text.contains("「税率の 設定」"), "{text}");
+    assert_eq!(core.thread_names.get(&root), Some("税率の 設定"));
+    assert!(!core.thread_names.named_by_user(&root));
+    let saved = |dir: &std::path::Path| -> Vec<(String, bool)> {
+        let names = Db::open(&db::path_in(dir)).unwrap().load_thread_names();
+        let names = names.unwrap().into_iter();
+        names.map(|item| (item.name, item.by_agent)).collect()
+    };
+    assert_eq!(saved(dir.path()), [("税率の 設定".to_owned(), true)]);
+    let (text, error) = agent_names(&mut core, 0, &root, "税率の 設定");
+    assert!(!error && text.contains("変更はありません"), "{text}");
+    // 同じチャンネルのほかのエージェントも、エージェントが付けた名前は変更できる。
+    let mut other = Agent::new(2, "other".to_owned(), None);
+    other.channel.clone_from(&core.channels[0].id);
+    core.agents.push(other);
+    let (text, error) = agent_names(&mut core, 1, &root, "横から");
+    assert!(error && text.contains("参加していません"), "{text}");
+    let key = core.agents[1].key.clone();
+    core.channels[0].members.push(key);
+    assert!(!agent_names(&mut core, 1, &root, "税率").1);
+    assert_eq!(core.thread_names.get(&root), Some("税率"));
+    // 読むツールの結果に、今の名前が入る。
+    let read = |core: &Core, kind| {
+        let sources = core.post_sources(HashSet::new());
+        core.agent_read_from(0, &kind, &sources).content
+    };
+    let thread = crate::runtime::ReadKind::Thread {
+        channel: "general".to_owned(),
+        thread: root.clone(),
+    };
+    let top = crate::runtime::ReadKind::Channel {
+        channel: "general".to_owned(),
+        limit: 5,
+        before: None,
+    };
+    for kind in [thread, top] {
+        let text = read(&core, kind);
+        assert!(text.contains("（スレッドの名前: 「税率」）"), "{text}");
+    }
+    // 空の名前で削除する。無い名前を削除しても、誤りにはしない。
+    assert!(!agent_names(&mut core, 0, &root, "").1);
+    assert_eq!(core.thread_names.get(&root), None);
+    assert!(saved(dir.path()).is_empty());
+    let (text, error) = agent_names(&mut core, 0, &root, " ");
+    assert!(!error && text.contains("変更はありません"), "{text}");
+}
+
+#[test]
+fn 人が付けたスレッドの名前は_エージェントには変更も削除もできない() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_with_agent(dir.path());
+    let shown = Shown::default();
+    let (root, _) = core.publish_with_images(0, Member::User, new_post("依頼", None), &shown);
+    assert!(core.name_thread(0, &root, "税率"));
+    for name in ["別の名前", ""] {
+        let (text, error) = agent_names(&mut core, 0, &root, name);
+        assert!(error && text.contains("ユーザーが付けた"), "{text}");
+        assert_eq!(core.thread_names.get(&root), Some("税率"));
+    }
+    // 人が名前を削除すれば、また付けられる。
+    assert!(core.name_thread(0, &root, ""));
+    assert!(!agent_names(&mut core, 0, &root, "設定").1);
+    // エージェントが付けた名前を、人が同じ名前のまま決めたら、人の名前になる。
+    assert!(core.name_thread(0, &root, "設定"));
+    assert!(core.thread_names.named_by_user(&root));
+    assert!(agent_names(&mut core, 0, &root, "別の名前").1);
+    let db = Db::open(&db::path_in(dir.path())).unwrap();
+    assert!(!db.load_thread_names().unwrap()[0].by_agent);
+}
+
+#[test]
+fn 無いスレッドと消えたスレッドには名前を付けず_書けなければエージェントにも伝える() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, _) = core_with_agent(dir.path());
+    let me = Member::Agent(core.agents[0].key.clone());
+    let shown = Shown::default();
+    let (gone, _) = core.publish_with_images(0, me.clone(), new_post("消す", None), &shown);
+    core.delete_post(0, &gone, &me).unwrap().unwrap();
+    for thread in ["none", gone.as_str()] {
+        let (text, error) = agent_names(&mut core, 0, thread, "名前");
+        assert!(error && text.contains("見つかりません"), "{text}");
+    }
+    let (root, _) = core.publish_with_images(0, me, new_post("報告", None), &shown);
+    core.db.as_ref().unwrap().set_read_only_for_test(true);
+    let (text, error) = agent_names(&mut core, 0, &root, "名前");
+    assert!(error && text.contains("保存できませんでした"), "{text}");
+    assert_eq!(core.thread_names.get(&root), None);
+}
+
 /// 期限の無いコマンドの、monitor とバックグラウンドのコマンドを 1 つずつ動かし、CLI と MCP のサーバーがつながった形にします。
 #[cfg(unix)]
 fn keep_running(core: &mut Core, index: usize, dir: &std::path::Path) -> (String, String) {

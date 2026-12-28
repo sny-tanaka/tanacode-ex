@@ -77,7 +77,7 @@ pub(crate) struct ThreadSummary {
     pub participants: Vec<Member>,
     /// 最後の返信の時刻。
     pub last_at: Option<u64>,
-    /// 人が付けた名前（`of` は入れない。画面が `thread_names` から足す）。
+    /// 人かエージェントが付けた名前（`of` は入れない。画面が `thread_names` から足す）。
     pub name: Option<String>,
 }
 
@@ -479,21 +479,35 @@ impl Core {
         }
     }
 
-    /// スレッドに名前を付けて保存します（空なら名前を消す）。書けなければ知らせ、手元の名前も変えずに偽を返します
-    /// （手元だけ変わると、同じ名前で書き直せず、起動し直したときに戻る）。
+    /// 人がスレッドに名前を付けて保存します（空なら名前を消す）。エージェントが付けた名前も、同じ名前のまま決めれば
+    /// 人が付けた名前になります。書けなければ偽を返します（`save_thread_name`）。
     pub(crate) fn name_thread(&mut self, index: usize, root: &str, input: &str) -> bool {
         let name = crate::thread_name::normalize(input);
-        if self.thread_names.get(root) == name.as_deref() {
+        if self.thread_names.get(root) == name.as_deref()
+            && (name.is_none() || self.thread_names.named_by_user(root))
+        {
             return true;
         }
+        self.save_thread_name(index, root, name, false)
+    }
+
+    /// スレッドの名前を保存します（`None` なら消す）。書けなければ知らせ、手元の名前も変えずに偽を返します
+    /// （手元だけ変わると、同じ名前で書き直せず、起動し直したときに戻る）。
+    pub(crate) fn save_thread_name(
+        &mut self,
+        index: usize,
+        root: &str,
+        name: Option<String>,
+        by_agent: bool,
+    ) -> bool {
         let channel = self.channels[index].id.clone();
         if let Some(db) = self.db.as_mut()
-            && let Err(error) = db.save_thread_name(&channel, root, name.as_deref())
+            && let Err(error) = db.save_thread_name(&channel, root, name.as_deref(), by_agent)
         {
             self.fail("save_failed", error);
             return false;
         }
-        self.thread_names.set(&channel, root, name);
+        self.thread_names.set(&channel, root, name, by_agent);
         true
     }
 

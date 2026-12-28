@@ -108,7 +108,7 @@ const RESOURCE_TOOLS: [&str; 2] = [
     crate::mcp::READ_RESOURCE_TOOL,
 ];
 
-const CHANNEL_TOOLS: [&str; 27] = [
+const CHANNEL_TOOLS: [&str; 28] = [
     "post_message",
     "add_reaction",
     "edit_message",
@@ -116,6 +116,7 @@ const CHANNEL_TOOLS: [&str; 27] = [
     "search_posts",
     "read_channel",
     "read_thread",
+    crate::tools::NAME_THREAD,
     "list_members",
     "my_mentions",
     "create_agent",

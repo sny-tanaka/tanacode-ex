@@ -450,6 +450,8 @@ pub(crate) enum UiEvent {
     Undelivered(Left),
     /// 自分の投稿を直すか消す依頼。画面が行い、結果を返します。
     Change(ChangeRequest),
+    /// スレッドの名前を付ける・変更する・削除する依頼。画面が行い、結果を返します。
+    NameThread(NameThreadRequest),
     /// 投稿の検索や、スレッドの読み込みの依頼。画面が読み、結果を返します。
     Read(ReadRequest),
     /// チャンネルマスターからの、エージェントを作るかアーカイブする依頼。画面が行い、結果を返します。
@@ -541,6 +543,17 @@ pub(crate) struct ChangeRequest {
     pub post: String,
     /// 新しい本文。`None` なら消します。
     pub text: Option<String>,
+    pub answer: tokio::sync::oneshot::Sender<ToolResult>,
+}
+
+/// エージェントからの、スレッドの名前を付ける・変更する・削除する依頼。
+pub(crate) struct NameThreadRequest {
+    /// チャンネルの名前（先頭の # は付けません）。
+    pub channel: String,
+    /// スレッドの根の投稿（か、その返信）の ID。
+    pub thread: String,
+    /// 新しい名前。空なら名前を削除します。
+    pub name: String,
     pub answer: tokio::sync::oneshot::Sender<ToolResult>,
 }
 
@@ -3915,6 +3928,7 @@ fn definitions_with(
         definitions.push(tools::list_members_definition());
         definitions.push(tools::my_mentions_definition());
         definitions.push(tools::read_thread_definition());
+        definitions.push(tools::name_thread_definition());
         definitions.extend(crate::peers::definitions());
         if env.master.is_some() {
             definitions.push(tools::create_agent_definition());
@@ -5312,6 +5326,12 @@ async fn run_tool_in(
             change_message(env, &call.arguments, call.name == "delete_message").await
         } else {
             ToolResult::error("子エージェントからは投稿を編集・削除できません。")
+        }
+    } else if call.name == tools::NAME_THREAD {
+        if is_root {
+            name_thread(env, &call.arguments).await
+        } else {
+            ToolResult::error("子エージェントからはスレッドに名前を付けられません。")
         }
     } else if matches!(
         call.name.as_str(),
@@ -7401,6 +7421,34 @@ async fn change_message(env: &AgentEnv, args: &Value, delete: bool) -> ToolResul
     }
     wait.await
         .unwrap_or_else(|_| ToolResult::error("投稿を変更できませんでした。"))
+}
+
+/// スレッドの名前を付ける・変更する・削除するよう画面に頼み、その結果を返します。
+async fn name_thread(env: &AgentEnv, args: &Value) -> ToolResult {
+    let text_of = |key: &str| args[key].as_str().map(str::trim).unwrap_or_default();
+    let channel = text_of("channel").trim_start_matches('#').to_owned();
+    let thread = text_of("thread").to_owned();
+    if channel.is_empty() || thread.is_empty() {
+        return ToolResult::error("チャンネルとスレッドの ID を指定してください。");
+    }
+    // 空の文字列は「削除」なので、指定し忘れと分ける。
+    let Some(name) = args["name"].as_str() else {
+        return ToolResult::error(
+            "スレッドの名前を指定してください。削除するときは空の文字列を指定します。",
+        );
+    };
+    let (answer, wait) = tokio::sync::oneshot::channel();
+    let request = NameThreadRequest {
+        channel,
+        thread,
+        name: name.to_owned(),
+        answer,
+    };
+    if env.tx.send(UiEvent::NameThread(request)).is_err() {
+        return ToolResult::error("スレッドの名前を変更できませんでした。");
+    }
+    wait.await
+        .unwrap_or_else(|_| ToolResult::error("スレッドの名前を変更できませんでした。"))
 }
 
 /// チャンネルの投稿の読み方。
@@ -9543,6 +9591,61 @@ mod tests {
         let most: Vec<PathBuf> = most.iter().map(|name| env.workspace.join(name)).collect();
         drop(env);
         assert_eq!(posted.await.unwrap(), [first, Vec::new(), most]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn スレッドの名前のツールは確認なしで画面に頼み_名前の指定し忘れを削除と取り違えず_子は使えない()
+     {
+        let (env, rx) = ask_env(None);
+        // 頼まれた名前を返す側。確認を求めたら落とす。
+        let named = tokio::task::spawn_blocking(move || {
+            let mut named = Vec::new();
+            while let Ok(event) = rx.recv() {
+                match event {
+                    UiEvent::NameThread(request) => {
+                        named.push((request.channel, request.thread, request.name));
+                        let _ = request.answer.send(ToolResult::ok("名前を付けました。"));
+                    }
+                    UiEvent::Permission(_) => panic!("確認を求めました"),
+                    _ => {}
+                }
+            }
+            named
+        });
+        let connection = Connection::of_kind(ProviderKind::Ollama);
+        let call = |arguments: Value| ToolCall {
+            id: "c1".to_owned(),
+            name: tools::NAME_THREAD.to_owned(),
+            arguments,
+            metadata: Default::default(),
+        };
+        let given = json!({ "channel": "#general", "thread": " p-1 ", "name": "税率" });
+        for (arguments, is_root, error) in [
+            (given.clone(), true, None),
+            (
+                json!({ "channel": "general", "thread": "p-1", "name": "" }),
+                true,
+                None,
+            ),
+            (
+                json!({ "channel": "general", "thread": "p-1" }),
+                true,
+                Some("名前を指定"),
+            ),
+            (
+                json!({ "channel": "general", "name": "税率" }),
+                true,
+                Some("ID を指定"),
+            ),
+            (given, false, Some("子エージェント")),
+        ] {
+            let result = run_tool(&env, "a", &call(arguments), is_root, (&connection, "m")).await;
+            assert_eq!(result.is_error, error.is_some(), "{}", result.content);
+            assert!(result.content.contains(error.unwrap_or("名前を付けました")));
+        }
+        drop(env);
+        let expected = |name: &str| ("general".to_owned(), "p-1".to_owned(), name.to_owned());
+        assert_eq!(named.await.unwrap(), [expected("税率"), expected("")]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -18738,6 +18841,7 @@ emit '{"type":"result","subtype":"success","is_error":false,"result":"見まし�
         assert!(names.contains(&"delete_message"));
         assert!(names.contains(&"search_posts"));
         assert!(names.contains(&"read_thread"));
+        assert!(names.contains(&"name_thread"));
         assert!(names.contains(&"read_channel"));
         assert!(names.contains(&"list_members"));
         assert!(names.contains(&"my_mentions"));

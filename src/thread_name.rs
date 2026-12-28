@@ -1,4 +1,5 @@
-//! スレッドの名前。人がスレッドに付けた名前を、スレッドの根の投稿の ID で引けるように持ちます。
+//! スレッドの名前。人かエージェントがスレッドに付けた名前を、スレッドの根の投稿の ID で引けるように持ちます。
+//! 人が付けた名前は、エージェントには変更も削除もできません（`Core::agent_name_thread`）。
 //!
 //! 名前はデータベースの `thread_names` に 1 スレッド 1 行で置き、起動し直しても残します（チャンネルを消すと一緒に
 //! 消える）。起動したときに全部を手元に読むので、根の投稿が読み込んだ範囲（窓）より前でも、投稿を読まずに出せます。
@@ -18,6 +19,8 @@ pub(crate) struct ThreadName {
     /// スレッドの根の投稿の ID。
     pub root: String,
     pub name: String,
+    /// エージェントが付けた名前なら真、人が付けた名前なら偽。
+    pub by_agent: bool,
 }
 
 /// 付けた名前の一覧（根の投稿の ID で引く）。
@@ -42,6 +45,11 @@ impl ThreadNames {
         self.items.get(root).map(|item| item.name.as_str())
     }
 
+    /// スレッド（根の ID）に、人が付けた名前があるか。
+    pub(crate) fn named_by_user(&self, root: &str) -> bool {
+        self.items.get(root).is_some_and(|item| !item.by_agent)
+    }
+
     /// チャンネルの中の、名前の付いたスレッド（名前の順）。
     pub(crate) fn in_channel(&self, channel: &str) -> Vec<&ThreadName> {
         let mut items: Vec<&ThreadName> = self
@@ -53,9 +61,20 @@ impl ThreadNames {
         items
     }
 
-    /// 名前を付けます（`None` なら消す）。変わったら真。
-    pub(crate) fn set(&mut self, channel: &str, root: &str, name: Option<String>) -> bool {
-        if self.get(root) == name.as_deref() {
+    /// 名前を付けます（`None` なら消す）。名前か、付けたのが人かエージェントか（`by_agent`）が変わったら真。
+    pub(crate) fn set(
+        &mut self,
+        channel: &str,
+        root: &str,
+        name: Option<String>,
+        by_agent: bool,
+    ) -> bool {
+        let same = match (self.items.get(root), &name) {
+            (Some(item), Some(name)) => item.name == *name && item.by_agent == by_agent,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
             return false;
         }
         match name {
@@ -66,6 +85,7 @@ impl ThreadNames {
                         channel: channel.to_owned(),
                         root: root.to_owned(),
                         name,
+                        by_agent,
                     },
                 );
             }
@@ -112,21 +132,34 @@ mod tests {
     #[test]
     fn 名前は付け替えと消しができ_変わったときだけ真() {
         let mut names = ThreadNames::default();
-        assert!(names.set("c1", "p1", Some("税率".to_owned())));
-        assert!(!names.set("c1", "p1", Some("税率".to_owned())));
-        assert!(names.set("c1", "p1", Some("税率の設定".to_owned())));
+        assert!(names.set("c1", "p1", Some("税率".to_owned()), false));
+        assert!(!names.set("c1", "p1", Some("税率".to_owned()), false));
+        assert!(names.set("c1", "p1", Some("税率の設定".to_owned()), false));
         assert_eq!(names.get("p1"), Some("税率の設定"));
-        assert!(names.set("c1", "p1", None));
-        assert!(!names.set("c1", "p1", None));
+        assert!(names.set("c1", "p1", None, false));
+        assert!(!names.set("c1", "p1", None, false));
         assert_eq!(names.get("p1"), None);
+    }
+
+    #[test]
+    fn 付けたのが人かエージェントかを覚え_同じ名前でも付けた側が変われば真() {
+        let mut names = ThreadNames::default();
+        assert!(!names.named_by_user("p1"));
+        assert!(names.set("c1", "p1", Some("税率".to_owned()), true));
+        assert!(!names.named_by_user("p1"));
+        assert!(!names.set("c1", "p1", Some("税率".to_owned()), true));
+        assert!(names.set("c1", "p1", Some("税率".to_owned()), false));
+        assert!(names.named_by_user("p1"));
+        assert!(names.set("c1", "p1", None, false));
+        assert!(!names.named_by_user("p1"));
     }
 
     #[test]
     fn チャンネルごとに名前の順で並べ_消したチャンネルの物は忘れる() {
         let mut names = ThreadNames::default();
-        names.set("c1", "p1", Some("い".to_owned()));
-        names.set("c1", "p2", Some("あ".to_owned()));
-        names.set("c2", "p3", Some("う".to_owned()));
+        names.set("c1", "p1", Some("い".to_owned()), false);
+        names.set("c1", "p2", Some("あ".to_owned()), false);
+        names.set("c2", "p3", Some("う".to_owned()), false);
         let roots: Vec<&str> = names
             .in_channel("c1")
             .iter()

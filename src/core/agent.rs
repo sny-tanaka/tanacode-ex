@@ -1666,6 +1666,7 @@ pub(crate) fn master_note_text(note: &crate::master_ask::MasterNote, l: &L10n) -
         MasterNote::Irreversible(kind) => l
             .t("irreversible_note")
             .replace("{kind}", &l.t(kind.label_key())),
+        MasterNote::TooLong => l.t("judge_note_too_long"),
         MasterNote::AskedHuman { reason } => {
             l.t("master_note_asked_human").replace("{reason}", reason)
         }

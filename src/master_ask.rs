@@ -30,7 +30,7 @@ pub(crate) const ASK_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 pub(crate) const TOOL: &str = "answer_member_permission";
 /// マスターがメンバーの質問に答えるツールの名前。
 pub(crate) const QUESTION_TOOL: &str = "answer_member_question";
-/// 判定に全文を見せる確認の長さの上限。超える物は判定に回さず、分けるよう伝えて断る（`PermissionDetail::too_long`）。
+/// 判定に全文を見せる確認の長さの上限。超える物は判定に回さず、人に確認する（`PermissionDetail::too_long`）。
 pub(crate) const MAX_JUDGED_CHARS: usize = 60_000;
 /// 判定に見せる、今の依頼などの材料の長さの上限（先頭。末尾は `TAIL_CHARS`）。
 pub(crate) const MAX_CONTENT_CHARS: usize = 4_000;
@@ -171,6 +171,8 @@ pub(crate) enum MasterNote {
     Judge(crate::judge::JudgeNote),
     /// 取り消せない操作なので人に聞く。
     Irreversible(crate::irreversible::Irreversible),
+    /// 長すぎて判定に全文を見せられないので人に聞く（`PermissionDetail::too_long`）。
+    TooLong,
 }
 
 /// マスターに渡す材料。
@@ -1044,7 +1046,7 @@ pub(crate) fn clip(text: &str) -> String {
 /// 確認の中身を、マスター（と判定役）に見せる文にします。どの欄も切らず、MCP の設定と起動の秘密らしい値は
 /// 伏せます（[`PermissionDetail::redacted`]）。
 pub(crate) fn detail_text(detail: &PermissionDetail) -> String {
-    // 全文を見せる（長すぎる物は `PermissionDetail::too_long` が判定の前に断る）。
+    // 全文を見せる（長すぎる物は `PermissionDetail::too_long` で見分け、判定に回さず人に確認する）。
     let c = str::to_owned;
     // 判定に回さない確認（人に聞く）は、広く伏せた形にする（この文を保存や記録に使っても値が出ない）。
     let detail = &detail

@@ -251,7 +251,7 @@ impl PermissionDetail {
         Some((detail, hidden.collect()))
     }
 
-    /// 判定への文に全文が入らない長さか（省いた所のある物を判定させず、分けるよう伝えて断る）。
+    /// 判定への文に全文が入らない長さか（省いた所のある物を判定させず、人に確認する）。
     pub(crate) fn too_long(&self) -> bool {
         crate::master_ask::detail_text(self).chars().count() > crate::master_ask::MAX_JUDGED_CHARS
     }

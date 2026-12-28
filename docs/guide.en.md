@@ -193,7 +193,7 @@ Work inside the working folder and the temporary folder, read-only actions, deve
 
 For actions the rules do not settle, an AI allows or denies them. The channel master decides for channel members. The model you pick under "Model for judging" in Settings decides for one-on-one agents, channel masters themselves and their child agents; it gets no conversation or tools.
 
-You are asked **only about actions that cannot be undone**, such as force pushing, deploying to production, publishing, paying, changing files outside the working folder, reading keys and sending files to an outside service. Actions you clearly asked for in your request run without asking. For the full list, see [Privacy and safety](privacy-and-safety.en.md#what-you-are-asked-about).
+You are asked about **actions that cannot be undone**, such as force pushing, deploying to production, publishing, paying, changing files outside the working folder, reading keys and sending files to an outside service. Actions you clearly asked for in your request run without asking. You are also asked about actions too long to show the AI in full, such as a workflow of more than 60,000 characters. For the full list, see [Privacy and safety](privacy-and-safety.en.md#what-you-are-asked-about).
 
 For tools you turn off, agents don't get the instructions either. Tools for channels, other agents and memos are always available.
 

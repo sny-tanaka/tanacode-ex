@@ -3,8 +3,10 @@
 //! 画面がコアに頼む形に変えても同じ結果になるよう、画面の操作の後はフレームを進めてから結果を見ます。
 
 use super::*;
+use crate::core::agent_settings;
 use egui::accesskit::Role;
 use egui_kittest::kittest::Queryable;
+use serde_json::{Value, json};
 
 impl TanacodeApp {
     /// エージェントを 1 人追加し、その位置をその場で返します。
@@ -1023,4 +1025,275 @@ fn 定義の変更を書けなければ一覧は前のままで_入力を残す(
     click(&mut harness, "Save");
     assert!(harness.state().agent_profile.is_none());
     assert_eq!(harness.state().core.templates[0].name, "after");
+}
+
+/// 接続を選び、続いている会話があるエージェント（1 番）を 1 人追加した画面。
+fn app_with_talking_agent(dir: &Path, data: &Path) -> TanacodeApp {
+    let mut app = settings_app(dir, data, SettingsPage::General);
+    app.settings_page = None;
+    let mut other = app.core.settings.connections[0].clone();
+    other.id = "other".to_owned();
+    app.core.settings.connections.push(other);
+    let models = Ok(vec!["m".to_owned()]);
+    let listed = &mut app.core.models_by_connection;
+    listed.insert("other".to_owned(), models);
+    app.add_member(0, None, Some("reviewer".to_owned()))
+        .unwrap();
+    let agent = &mut app.core.agents[1];
+    agent.persona = Some("file".to_owned());
+    agent.persona_prompt = "before".to_owned();
+    agent.connection = Some(("compatible".to_owned(), "example-model".to_owned()));
+    agent.context_window = Some(1_000);
+    agent.provider_session = Some(crate::runtime::ProviderSession {
+        kind: ProviderKind::Compatible,
+        id: "talk".to_owned(),
+        workspace: dir.to_path_buf(),
+        history_len: 0,
+        wrap_up_left: false,
+    });
+    let live = &agent.live;
+    live.restore_remote_session(Some("remote".to_owned()));
+    app.core.save_agent(1);
+    app.update_public();
+    app
+}
+
+/// エージェント（1 番）の設定と、続いている会話。
+fn agent_state(app: &TanacodeApp) -> impl PartialEq + std::fmt::Debug + use<> {
+    let agent = &app.core.agents[1];
+    (
+        agent_settings(agent),
+        agent.context_window,
+        agent.provider_session.as_ref().map(|talk| talk.id.clone()),
+        agent.live.remote_session_id(),
+    )
+}
+
+fn stored_agent(data: &Path, key: &str) -> crate::store::StoredAgent {
+    let db = Db::open(&db::path_in(data)).unwrap();
+    let agents = db.load_agents().unwrap();
+    agents.into_iter().find(|agent| agent.id == key).unwrap()
+}
+
+#[test]
+fn エージェントの設定を書けなければダイアログと入力を残し_もう一度保存すると反映する() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = app_with_talking_agent(dir.path(), data.path());
+    let key = app.core.agents[1].key.clone();
+    let before = agent_state(&app);
+    app.show_agent_edit(agent_settings(&app.core.agents[1]));
+    let draft = &mut app.agent_edit.as_mut().unwrap().draft;
+    draft.name = "renamed".to_owned();
+    draft.persona_prompt = "after".to_owned();
+    draft.connection_id = Some("other".to_owned());
+    draft.model = Some("m".to_owned());
+    draft.context_size = Some(200_000);
+    let mut harness = harness(app);
+    harness.state_mut().toasts = Default::default();
+    set_read_only(harness.state(), true);
+    click(&mut harness, "Save");
+    let app = harness.state();
+    assert_eq!(agent_state(app), before);
+    let editing = app.agent_edit.as_ref().unwrap();
+    assert_eq!(editing.draft.persona_prompt, "after");
+    let error = editing.error.as_deref().unwrap();
+    assert!(
+        error.starts_with("Couldn't save the agent settings: "),
+        "{error}"
+    );
+    assert!(app.toasts.texts().is_empty(), "{:?}", app.toasts.texts());
+
+    set_read_only(harness.state(), false);
+    click(&mut harness, "Save");
+    let app = harness.state();
+    assert!(app.agent_edit.is_none());
+    let agent = &app.core.agents[1];
+    assert_eq!(agent.name, "renamed");
+    assert_eq!(agent.persona, None);
+    assert_eq!(agent.context_window, None);
+    // 別の接続に替えたので、前の接続の会話は続けない。
+    assert!(agent.provider_session.is_none());
+    assert_eq!(agent.live.remote_session_id(), None);
+    let stored = stored_agent(data.path(), &key);
+    assert_eq!(stored.name, "renamed");
+    assert_eq!(stored.persona_prompt, "after");
+    assert_eq!(stored.connection_id.as_deref(), Some("other"));
+    assert_eq!(stored.context_size, Some(200_000));
+    assert!(stored.provider_session.is_none());
+}
+
+#[test]
+fn 編集のダイアログを開いた後に変えたアイコンは_設定を保存しても戻さない() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = app_with_talking_agent(dir.path(), data.path());
+    let key = app.core.agents[1].key.clone();
+    app.show_agent_edit(agent_settings(&app.core.agents[1]));
+    let icon = Avatar::Template(3);
+    app.set_avatar(&Member::Agent(key.clone()), Some(icon.clone()));
+    app.agent_edit.as_mut().unwrap().draft.persona_prompt = "after".to_owned();
+    let mut harness = harness(app);
+    click(&mut harness, "Save");
+    let agent = &harness.state().core.agents[1];
+    assert_eq!(agent.persona_prompt, "after");
+    assert_eq!(agent.icon, Some(icon.clone()));
+    assert_eq!(stored_agent(data.path(), &key).icon, Some(icon.id()));
+}
+
+#[test]
+fn エージェントの名前を書けなければ_名前を変えずにダイアログと入力を残す() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = app_with_talking_agent(dir.path(), data.path());
+    app.open_profile(Member::Agent(app.core.agents[1].key.clone()));
+    app.profile.as_mut().unwrap().1 = "renamed".to_owned();
+    let mut harness = harness(app);
+    harness.state_mut().toasts = Default::default();
+    set_read_only(harness.state(), true);
+    click(&mut harness, "Save");
+    let app = harness.state();
+    assert_eq!(app.core.agents[1].name, "reviewer");
+    assert_eq!(app.profile.as_ref().unwrap().1, "renamed");
+    let texts = app.toasts.texts();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].starts_with("Couldn't save the agent settings: "));
+    set_read_only(harness.state(), false);
+    click(&mut harness, "Save");
+    assert!(harness.state().profile.is_none());
+    assert_eq!(harness.state().core.agents[1].name, "renamed");
+}
+
+#[test]
+fn エージェントのツールの変更を書けなければ_何も変えずに失敗を返す() {
+    use crate::config_tools::Change;
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = app_with_talking_agent(dir.path(), data.path());
+    app.store_template(definition("before"));
+    let connections = app.core.settings.connections.clone();
+    let agent = agent_state(&app);
+    let added = ConnectionProfile {
+        id: "added".to_owned(),
+        name: "Added".to_owned(),
+        ..connections[0].clone()
+    };
+    let renamed = ConnectionProfile {
+        name: "Renamed".to_owned(),
+        ..connections[0].clone()
+    };
+    let key = app.core.agents[1].key.clone();
+    let changes = || {
+        [
+            Change::CreateTemplate(StoredTemplate {
+                id: "new".to_owned(),
+                ..definition("new")
+            }),
+            Change::UpdateTemplate(definition("after")),
+            Change::AddConnection(added.clone()),
+            Change::UpdateConnection(renamed.clone()),
+            Change::ConfigureAgent {
+                key: key.clone(),
+                connection: Some(Some(("other".to_owned(), "m".to_owned()))),
+                context_size: Some(Some(200_000)),
+                builtins_off: Some(vec!["web_search".to_owned()]),
+            },
+        ]
+    };
+    set_read_only(&app, true);
+    for change in changes() {
+        let reply = app.apply_config_change(change);
+        assert!(
+            reply.contains("できませんでした。（Couldn't save "),
+            "{reply}"
+        );
+    }
+    assert_eq!(*app.core.templates, [definition("before")]);
+    assert_eq!(app.core.settings.connections, connections);
+    assert_eq!(agent_state(&app), agent);
+    // 追加していない接続の、キーを入力する欄を開かない。
+    assert!(app.connection_form.is_none());
+
+    set_read_only(&app, false);
+    for change in changes() {
+        let reply = app.apply_config_change(change);
+        assert!(!reply.contains("できませんでした"), "{reply}");
+    }
+    assert_eq!(app.core.templates.len(), 2);
+    assert_eq!(app.core.template("definition").unwrap().name, "after");
+    let stored = saved(data.path());
+    let names = stored.connections.iter().map(|profile| &profile.name[..]);
+    assert_eq!(names.collect::<Vec<_>>(), ["Renamed", "Example", "Added"]);
+    assert_eq!(stored.connections, app.core.settings.connections);
+    let agent = stored_agent(data.path(), &key);
+    assert_eq!(agent.connection_id.as_deref(), Some("other"));
+    assert_eq!(agent.builtins_off, ["web_search"]);
+}
+
+/// スマホからの頼み（JSON）を行い、返事を返す。
+fn ask_from_phone(app: &mut TanacodeApp, message: Value) -> Value {
+    use crate::remote_app as ra;
+    let (sender, mut answer) = tokio::sync::oneshot::channel();
+    let to = ra::Answer::to(sender);
+    let command = match ra::parse_definition_request(&message) {
+        Some(request) => ra::Command::Definition(ra::DefinitionRequest {
+            answer: to,
+            ..request
+        }),
+        None => ra::parse_screen_command(&message, to).unwrap(),
+    };
+    app.apply_remote_command(command, 0.0);
+    answer.try_recv().unwrap()
+}
+
+#[test]
+fn スマホからの保存を書けなければ_何も変えずに理由を返す() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut app = app_with_talking_agent(dir.path(), data.path());
+    app.store_template(definition("before"));
+    let key = app.core.agents[1].key.clone();
+    let agent = agent_state(&app);
+    let open = |app: &mut TanacodeApp, id: &str, of: &str| {
+        let open = json!({ "kind": "def_open", "definition": id, "of": of });
+        ask_from_phone(app, open)["definition"]["version"].clone()
+    };
+    let save = |id: &str, of: &str, name: &str, version: &Value| {
+        json!({ "kind": "def_save", "definition": id, "of": of, "version": version,
+            "name": name, "icon": "template:3", "prompt": "after", "connection": "other",
+            "model": "m", "effort": null, "context_size": 200_000 })
+    };
+    let asks = [
+        save("new", "", "new", &Value::Null),
+        save("definition", "", "after", &open(&mut app, "definition", "")),
+        save(&key, "agent", "renamed", &open(&mut app, &key, "agent")),
+        json!({ "kind": "agent_definition", "agent": key }),
+    ];
+    set_read_only(&app, true);
+    let reason = app.core.l.t("remote_app_def_save_failed");
+    for ask in &asks {
+        app.toasts = Default::default();
+        let reply = ask_from_phone(&mut app, ask.clone());
+        assert_eq!(reply["state"], "refused", "{ask}");
+        assert_eq!(reply["reason"], reason, "{ask}");
+        // 保存したとは知らせない。
+        let texts = app.toasts.texts();
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(
+            texts[0].starts_with("Couldn't save the agent "),
+            "{texts:?}"
+        );
+    }
+    assert_eq!(*app.core.templates, [definition("before")]);
+    assert_eq!(agent_state(&app), agent);
+
+    set_read_only(&app, false);
+    for ask in &asks {
+        let reply = ask_from_phone(&mut app, ask.clone());
+        assert!(
+            reply["state"] == "saved" || reply["state"] == "done",
+            "{reply}"
+        );
+    }
+    let names = app.core.templates.iter().map(|template| &template.name[..]);
+    assert_eq!(names.collect::<Vec<_>>(), ["after", "new", "renamed"]);
+    let agent = stored_agent(data.path(), &key);
+    assert_eq!(agent.name, "renamed");
+    assert_eq!(agent.icon.as_deref(), Some("template:3"));
+    assert_eq!(agent.connection_id.as_deref(), Some("other"));
 }

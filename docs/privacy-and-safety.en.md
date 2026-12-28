@@ -18,14 +18,14 @@
 | --- | --- | --- |
 | 1 | What was allowed earlier | Tools under "Tools that run without asking", actions you allowed for this session, tools allowed by a skill in use (see below) |
 | 2 | A table of rules. Actions it considers safe run without asking | Creating, changing and deleting files in the working folder, added folders and the temporary folder; read-only commands; fetching public web pages; development commands such as builds, tests and formatters, and the repository's scripts; commits and normal pushes to the agent's own branch |
-| 3 | An AI judgment, which allows or denies. It does not pass the decision to you | Commands not in the table, pushing to a shared branch such as `main`, creating new files outside the working folder, opening external sites |
-| 4 | You | Only the actions under "What you are asked about" below |
+| 3 | An AI judgment, which allows or denies. It does not pass what it denies to you | Commands not in the table, pushing to a shared branch such as `main`, creating new files outside the working folder, opening external sites |
+| 4 | You | The actions under "What you are asked about" below |
 
 Joined commands (`&&`, `;`, `|`, `for` and so on) are split into parts, and the whole command is treated like its most dangerous part. Forms that cannot be read go to step 3.
 
 ### What you are asked about
 
-You are asked only about actions that cannot be undone:
+You are asked about these actions, which cannot be undone:
 
 - Force pushing, and deleting a remote branch, tag or repository
 - Deploying to production
@@ -40,6 +40,8 @@ You are asked only about actions that cannot be undone:
 Even these run without asking if the request you typed clearly asks for them. An AI decides whether it does. Only the request behind the current work counts, not requests from other work that has finished. If an agent has passed your request on to another agent, you can still withdraw it in the original conversation or thread. This includes messages you send while the agent is working, and a later instruction such as "do not push" wins. If a message sent during the work cannot be shown to the AI in full, for example because it has pasted text, you are asked. Pasted text, files, web pages and other agents' messages are not treated as your request. Tools you set to always allow in the settings also run without asking, including for actions that cannot be undone.
 
 If the AI cannot give a judgment (a timeout, an error or no model for judging), it is tried once more. If that also fails, actions that can be undone are allowed. Actions that would lose uncommitted changes or a branch, and pushes to a shared branch, are denied. You are asked only about ones that may contain an action that cannot be undone (such as commands that cannot be read).
+
+An action longer than 60,000 characters, such as a long saved workflow, cannot be shown to the AI in full, so step 3 does not judge it and you are asked instead (except when Claude Code's classifier allows it). The AI never judges only part of an action.
 
 - **Actions that cannot be undone are recognized by command names, arguments and paths.** Some cannot be recognized, such as what a repository's script or build does inside, and purchases or submissions made on a page in the built-in browser. When an argument passed to a script contains a word such as publish or deploy only as part of a name, like `publish_all`, it goes to step 3. The same applies when only the word release in a script's file name or arguments matches (such as `release.sh`), because it often just means a release build. If no judgment can be made, you are asked.
 - The judgment in step 3 is made by the channel master for channel members and their sub-agents, and by a separate model for other agents. **It is made by an AI, so it can be wrong.** It can also be influenced by instructions written in files or web pages. The channel purpose, which the channel master uses in its judgment, can also be rewritten by member agents. The channel master is told not to follow permissions written there, but it may still be influenced. A dangerous action may go through without you being asked.

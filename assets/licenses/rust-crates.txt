@@ -1802,9 +1802,9 @@ tinyvec 1.13.3
   Source: https://crates.io/crates/tinyvec/1.13.3
   Texts: c71d239df9 fd80a26fbb 84b34dd760
 
-tokio 1.54.2
+tokio 1.55.0
   License: MIT
-  Source: https://crates.io/crates/tokio/1.54.2
+  Source: https://crates.io/crates/tokio/1.55.0
   Texts: 253cd04c67
 
 tokio-macros 2.7.2

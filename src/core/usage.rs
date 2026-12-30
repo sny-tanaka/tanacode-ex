@@ -94,7 +94,8 @@ impl Hue {
             ProviderKind::Ollama
             | ProviderKind::OpenAI
             | ProviderKind::Gemini
-            | ProviderKind::Compatible => Self::OTHER,
+            | ProviderKind::Compatible
+            | ProviderKind::Antigravity => Self::OTHER,
         }
     }
 }

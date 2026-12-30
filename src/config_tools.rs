@@ -575,12 +575,14 @@ fn list_connections(snap: &Snapshot) -> String {
 
 fn state_text(kind: ProviderKind, state: &ConnectionState) -> &'static str {
     match kind {
-        ProviderKind::Claude | ProviderKind::Codex => match (state.ready, state.logged_in) {
-            (false, _) => "CLI が見つからない",
-            (true, Some(true)) => "ログイン済み",
-            (true, Some(false)) => "未ログイン（ユーザーが設定画面でログインする）",
-            (true, None) => "ログインの状態は不明",
-        },
+        ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Antigravity => {
+            match (state.ready, state.logged_in) {
+                (false, _) => "CLI が見つからない",
+                (true, Some(true)) => "ログイン済み",
+                (true, Some(false)) => "未ログイン（ユーザーが設定画面でログインする）",
+                (true, None) => "ログインの状態は不明",
+            }
+        }
         ProviderKind::OpenAI | ProviderKind::Gemini => {
             if state.ready {
                 "キーあり"
@@ -944,20 +946,24 @@ fn apply_profile_args(args: &Value, profile: &mut ConnectionProfile) -> Result<(
     Ok(())
 }
 
-/// 同じ Claude Code の設定フォルダ（同じログイン）の接続と、2 つ目の Codex を断ります。
+/// 同じ Claude Code の設定フォルダ（同じログイン）の接続と、2 つ目の Codex・Antigravity を拒否します。
 fn check_duplicate(snap: &Snapshot, profile: &ConnectionProfile) -> Result<(), String> {
     let same = snap.settings.connections.iter().find(|other| {
         other.id != profile.id
             && other.kind == profile.kind
             && match profile.kind {
                 ProviderKind::Claude => other.claude_dir == profile.claude_dir,
-                ProviderKind::Codex => true,
+                ProviderKind::Codex | ProviderKind::Antigravity => true,
                 _ => false,
             }
     });
     match (same, profile.kind) {
         (Some(other), ProviderKind::Claude) => Err(format!(
             "同じ設定フォルダの Claude Code の接続（{}）があります。別のサブスクリプションでログインするなら、claude_dir に別のフォルダ（例: ~/.claude-work）を指定してください。",
+            other.name
+        )),
+        (Some(other), ProviderKind::Antigravity) => Err(format!(
+            "Antigravity の接続（{}）は既に存在します。Antigravity のログインは 1 つのため、2 つ目は追加できません。",
             other.name
         )),
         (Some(other), _) => Err(format!(

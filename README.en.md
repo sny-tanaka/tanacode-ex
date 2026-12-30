@@ -19,7 +19,7 @@
 - **No play-by-play to follow** — A channel shows what agents post and what they need to ask you, not the output of work in progress. When you want the details, open an agent and look.
 - **Conversations that stay separate** — Make a channel for each product or team, and keep each request in its own thread, as you would in Slack.
 - **Agents that work together** — They can mention each other to hand over work or ask for a review. A channel master hands out the work and answers members' permission requests.
-- **Your choice of AI, mixed** — Pick Claude Code, Codex, OpenAI, Gemini, Ollama or any OpenAI-compatible API for each agent.
+- **Your choice of AI, mixed** — Pick Claude Code, Codex, Antigravity, OpenAI, Gemini, Ollama or any OpenAI-compatible API for each agent.
 - **Check results on the spot, ask from anywhere** — An editor, diffs, a terminal and a browser sit right next to the channel. You can also ask for work and get reports on your own phone.
 
 ## Install
@@ -45,7 +45,7 @@ See the [guide](docs/guide.en.md) for more.
 - **This is an unofficial app.** It is made by an individual, is not affiliated with Anthropic, OpenAI, Google, Slack or others, and is not endorsed or sponsored by them.
 - **Agents do many things without asking you.** Rules and an AI decide what to let through, but they can be wrong, and some actions are not checked at all. Commands run with your permissions, without a sandbox. [Details](docs/privacy-and-safety.en.md#how-agents-actions-are-decided)
 - **Conversations and the files agents read are sent to the AI providers you connect.** Agents may read files such as `.env` in the working folder without asking. The author runs no server. [Details](docs/privacy-and-safety.en.md#what-is-sent-outside)
-- **Costs and terms are between you and each provider.** Claude Code and Codex run as the copies you installed and logged in to yourself. [Details](docs/guide.en.md#connections)
+- **Costs and terms are between you and each provider.** Claude Code, Codex and Antigravity run as the copies you installed and logged in to yourself. [Details](docs/guide.en.md#connections)
 
 ## More
 

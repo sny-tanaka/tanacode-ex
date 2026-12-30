@@ -200,16 +200,19 @@ pub(crate) enum ProviderKind {
     Claude,
     /// 利用者が自分でログインした Codex CLI。ChatGPT のアカウント（プラン）で動かせます。
     Codex,
+    /// ユーザーが自分でログインした Antigravity CLI（agy）。Google Antigravity のアカウントで動かせます。
+    Antigravity,
 }
 
 impl ProviderKind {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Ollama,
         Self::OpenAI,
         Self::Gemini,
         Self::Compatible,
         Self::Claude,
         Self::Codex,
+        Self::Antigravity,
     ];
 
     pub(crate) fn id(self) -> &'static str {
@@ -220,6 +223,7 @@ impl ProviderKind {
             Self::Compatible => "compatible",
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -231,6 +235,7 @@ impl ProviderKind {
             Self::Compatible => "OpenAI-compatible API",
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -239,14 +244,14 @@ impl ProviderKind {
     }
 
     /// API キーの入力欄を出すか。互換 API は、キーの要らない手元のサーバーもあるので任意。
-    /// CLI で動く接続（Claude Code・Codex）は利用者が CLI でログインするので、キーを預かりません。
+    /// CLI で動く接続（Claude Code・Codex・Antigravity）はユーザーが CLI でログインするので、キーを預かりません。
     pub(crate) fn accepts_key(self) -> bool {
         !matches!(self, Self::Ollama) && !self.uses_cli()
     }
 
-    /// 利用者が入れてログインした CLI を呼び出し、CLI に依頼を丸ごと任せる接続か。
+    /// ユーザーがインストールしてログインした CLI を呼び出し、CLI に依頼を丸ごと任せる接続か。
     pub(crate) fn uses_cli(self) -> bool {
-        matches!(self, Self::Claude | Self::Codex)
+        matches!(self, Self::Claude | Self::Codex | Self::Antigravity)
     }
 }
 
@@ -385,7 +390,9 @@ mod tests {
         // Claude Code は利用者が CLI でログインする。キーは預からない。
         assert!(!ProviderKind::Claude.accepts_key());
         assert!(!ProviderKind::Codex.accepts_key());
+        assert!(!ProviderKind::Antigravity.accepts_key());
         assert!(ProviderKind::Codex.uses_cli());
+        assert!(ProviderKind::Antigravity.uses_cli());
         assert!(!ProviderKind::OpenAI.uses_cli());
     }
 }

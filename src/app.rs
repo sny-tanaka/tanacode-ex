@@ -14052,7 +14052,11 @@ impl TanacodeApp {
         } else {
             self.connection_form_view(ui, width);
         }
-        for kind in [ProviderKind::Claude, ProviderKind::Codex] {
+        for kind in [
+            ProviderKind::Claude,
+            ProviderKind::Codex,
+            ProviderKind::Antigravity,
+        ] {
             if public
                 .settings
                 .connections
@@ -14325,7 +14329,7 @@ impl TanacodeApp {
                         )
                         .on_hover_text(self.public.l.t("remote_control_tip"));
                     }
-                    if form.kind.uses_cli() {
+                    if matches!(form.kind, ProviderKind::Claude | ProviderKind::Codex) {
                         // CLI の側に登録してある MCP サーバーも使うか（Claude Code・Codex だけ）。
                         ui.horizontal(|ui| {
                             Icon::Plug.show(ui, IconSize::Large, theme::TEXT_SECONDARY);
@@ -14426,6 +14430,7 @@ impl TanacodeApp {
         self.run_in_terminal(&command);
         let text = self.public.l.t(match profile.kind {
             ProviderKind::Codex => "codex_login_started",
+            ProviderKind::Antigravity => "antigravity_login_started",
             _ => "claude_login_started",
         });
         self.notify_ok(text);
@@ -17593,10 +17598,14 @@ impl TanacodeApp {
             .show(ui, |ui| {
                 let inner = width - 2.0 * tokens::SP_12;
                 ui.set_width(inner);
-                let (title, missing, help) = if claude {
-                    ("claude_cli", "claude_cli_missing", "claude_help")
-                } else {
-                    ("codex_cli", "codex_cli_missing", "codex_help")
+                let (title, missing, help) = match kind {
+                    ProviderKind::Claude => ("claude_cli", "claude_cli_missing", "claude_help"),
+                    ProviderKind::Antigravity => (
+                        "antigravity_cli",
+                        "antigravity_cli_missing",
+                        "antigravity_help",
+                    ),
+                    _ => ("codex_cli", "codex_cli_missing", "codex_help"),
                 };
                 ui.label(RichText::new(self.public.l.t(title)).color(theme::TEXT_PRIMARY));
                 let cli_missing = matches!(&status, Some(CliStatus { path: None, .. }));
@@ -19121,6 +19130,7 @@ fn effort_help_key(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Claude => "effort_help_claude",
         ProviderKind::Codex => "effort_help_codex",
+        ProviderKind::Antigravity => "effort_help_antigravity",
         ProviderKind::OpenAI => "effort_help_openai",
         ProviderKind::Gemini => "effort_help_gemini",
         ProviderKind::Ollama => "effort_help_ollama",
@@ -19135,6 +19145,15 @@ fn cli_login_text(kind: ProviderKind, status: &CliStatus) -> (&'static str, egui
             (Some(false), _) | (_, Some("none")) => ("codex_auth_none", theme::DANGER),
             (_, Some("chatgpt")) => ("codex_auth_chatgpt", theme::TEXT_PRIMARY),
             (_, Some("api_key")) => ("codex_auth_api_key", theme::WARN),
+            _ => ("claude_auth_unknown", theme::TEXT_SECONDARY),
+        };
+    }
+    if kind == ProviderKind::Antigravity {
+        return match (status.logged_in, status.auth_method.as_deref()) {
+            (Some(false), _) | (_, Some("none")) => ("antigravity_auth_none", theme::DANGER),
+            (_, Some("google")) => ("antigravity_auth_google", theme::TEXT_PRIMARY),
+            (_, Some("enterprise")) => ("antigravity_auth_enterprise", theme::TEXT_PRIMARY),
+            (_, Some("api_key")) => ("antigravity_auth_api_key", theme::WARN),
             _ => ("claude_auth_unknown", theme::TEXT_SECONDARY),
         };
     }
@@ -20096,7 +20115,7 @@ impl PickerStrings {
 /// 接続の種類の印（CLI のエージェント・雲の API・この Mac のモデル・互換の URL）。
 fn kind_icon(kind: ProviderKind) -> Icon {
     match kind {
-        ProviderKind::Claude | ProviderKind::Codex => Icon::CliAgent,
+        ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Antigravity => Icon::CliAgent,
         ProviderKind::OpenAI | ProviderKind::Gemini => Icon::CloudApi,
         ProviderKind::Ollama => Icon::LocalModel,
         ProviderKind::Compatible => Icon::CustomEndpoint,
@@ -52379,6 +52398,7 @@ mod tests {
                             ProviderKind::Compatible => "<compatible>",
                             ProviderKind::Claude => "Claude Code",
                             ProviderKind::Codex => "Codex",
+                            ProviderKind::Antigravity => "Antigravity",
                         };
                         help.split(comma)
                             .any(|part| part.contains(word) && part.contains(name))
@@ -52391,7 +52411,11 @@ mod tests {
                 (
                     "ログイン",
                     login,
-                    vec![ProviderKind::Claude, ProviderKind::Codex],
+                    vec![
+                        ProviderKind::Claude,
+                        ProviderKind::Codex,
+                        ProviderKind::Antigravity,
+                    ],
                 ),
                 (
                     "API キー",

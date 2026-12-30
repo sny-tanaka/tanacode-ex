@@ -6,6 +6,7 @@
 //! CLI で動く接続（Claude Code・Codex）は、モデルの応答を 1 回ずつ返すのではなく、自分でエージェントのループを回します。
 //! その場合も、ツールの実行と確認は Runtime に戻します（`runs_own_loop`・`run_own_loop`）。
 
+mod antigravity;
 mod builtin_tools;
 mod claude_code;
 mod claude_live;
@@ -351,7 +352,9 @@ pub(crate) fn refresh_usage_limits(profiles: &[ConnectionProfile]) {
 /// - OpenAI 互換 API: Chat Completions の `reasoning_effort`（受け付けるかは接続先しだい）
 pub(crate) fn efforts(kind: ProviderKind) -> &'static [&'static str] {
     match kind {
-        ProviderKind::Claude | ProviderKind::Codex => &["low", "medium", "high", "xhigh", "max"],
+        ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Antigravity => {
+            &["low", "medium", "high", "xhigh", "max"]
+        }
         ProviderKind::OpenAI | ProviderKind::Compatible => {
             &["none", "minimal", "low", "medium", "high", "xhigh", "max"]
         }
@@ -484,7 +487,9 @@ pub(crate) fn ready(profile: &ConnectionProfile) -> bool {
         ProviderKind::Ollama => true,
         ProviderKind::OpenAI | ProviderKind::Gemini => saved_key(&profile.id).is_some(),
         ProviderKind::Compatible => normalize_base_url(&profile.base_url).is_some(),
-        ProviderKind::Claude | ProviderKind::Codex => cached_cli(profile.kind).is_some(),
+        ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Antigravity => {
+            cached_cli(profile.kind).is_some()
+        }
     }
 }
 
@@ -493,6 +498,7 @@ fn cached_cli(kind: ProviderKind) -> Option<PathBuf> {
     match kind {
         ProviderKind::Claude => claude_code::cached_cli(),
         ProviderKind::Codex => codex::cached_cli(),
+        ProviderKind::Antigravity => antigravity::cached_cli(),
         _ => None,
     }
 }
@@ -530,6 +536,7 @@ pub(crate) async fn list_models(connection: &Connection) -> Result<Vec<String>> 
         }
         ProviderKind::Claude => claude_code::list_models(connection).await,
         ProviderKind::Codex => codex::list_models(connection).await,
+        ProviderKind::Antigravity => antigravity::list_models(connection).await,
     }
 }
 
@@ -611,7 +618,7 @@ pub(crate) async fn context_length(connection: &Connection, model: &str) -> Resu
                 .await
         }
         ProviderKind::OpenAI => Ok(openai::context_length(model)),
-        ProviderKind::Claude | ProviderKind::Codex => Ok(None),
+        ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Antigravity => Ok(None),
     }
 }
 
@@ -676,7 +683,7 @@ pub(crate) struct CliStatus {
     pub path: Option<PathBuf>,
     pub version: Option<String>,
     pub logged_in: Option<bool>,
-    /// CLI が答えたログインの方法（Claude Code は `claude.ai`・`api_key` など、Codex は `chatgpt`・`api_key`・`none`）。
+    /// CLI が答えたログインの方法（Claude Code は `claude.ai`・`api_key` など、Codex は `chatgpt`・`api_key`・`none`、Antigravity は `google`・`enterprise`・`api_key`・`none`）。
     pub auth_method: Option<String>,
 }
 
@@ -686,6 +693,7 @@ pub(crate) async fn cli_status(kind: ProviderKind, dir: Option<&Path>) -> CliSta
     match kind {
         ProviderKind::Claude => claude_code::status(dir).await,
         ProviderKind::Codex => codex::status().await,
+        ProviderKind::Antigravity => antigravity::status().await,
         _ => CliStatus::default(),
     }
 }
@@ -702,6 +710,7 @@ pub(crate) fn login_command(kind: ProviderKind, dir: Option<&Path>) -> Option<St
     match kind {
         ProviderKind::Claude => Some(claude_code::login_command(dir)),
         ProviderKind::Codex => Some(codex::login_command()),
+        ProviderKind::Antigravity => Some(antigravity::login_command()),
         _ => None,
     }
 }
@@ -774,6 +783,8 @@ pub(crate) enum LiveProcess {
     Claude(claude_code::Live),
     /// Codex の app-server。
     Codex(codex_app::Live),
+    /// Antigravity の ACP サーバー。
+    Antigravity(antigravity::Live),
     /// テストで、置き場に CLI がある形を作る（画面の見回りのテスト）。止めても何もしない。
     /// 本体の型の外に置くには、置き場を Provider の型について一般にする（`LiveSlot<P>` とし、画面・Runtime・各アダプターの
     /// 口をすべて型引数で受ける）大きな作り直しになるので、テストのときだけある形としてここに置く。ふだんの組み立てには無い。
@@ -789,6 +800,7 @@ impl LiveProcess {
         match self {
             Self::Claude(process) => process.shutdown(),
             Self::Codex(process) => process.shutdown(),
+            Self::Antigravity(process) => process.shutdown(),
             #[cfg(test)]
             Self::Test => {}
         }
@@ -1435,10 +1447,10 @@ pub(crate) struct WarmUp<'a> {
     pub tx: &'a UiSender,
 }
 
-/// CLI を立ち上げたままにできる接続か（オンライン・オフラインがある）。Claude Code は stream-json、Codex は app-server。
+/// CLI を立ち上げたままにできる接続か（オンライン・オフラインがある）。Claude Code は stream-json、Codex は app-server、Antigravity は ACP。
 pub(crate) fn supports_live(kind: ProviderKind) -> bool {
     match kind {
-        ProviderKind::Claude | ProviderKind::Codex => true,
+        ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Antigravity => true,
         ProviderKind::OpenAI
         | ProviderKind::Gemini
         | ProviderKind::Ollama
@@ -1451,6 +1463,7 @@ pub(crate) async fn warm_up(connection: &Connection, model: &str, warm: WarmUp<'
     match connection.kind {
         ProviderKind::Claude => claude_code::warm_up(connection, model, warm).await,
         ProviderKind::Codex => codex_app::warm_up(connection, model, warm).await,
+        ProviderKind::Antigravity => antigravity::warm_up(connection, model, warm).await,
         _ => Ok(()),
     }
 }
@@ -1474,6 +1487,7 @@ pub(crate) async fn run_own_loop(
         ProviderKind::Claude => claude_code::run(connection, model, run).await,
         // 親の会話（置き場がある）は app-server で立ち上げたままにし、子エージェント・ワークフローは 1 回ずつ起こす。
         ProviderKind::Codex => codex_app::run(connection, model, run).await,
+        ProviderKind::Antigravity => antigravity::run(connection, model, run).await,
         kind => Err(anyhow!(
             "{} は 1 回ずつ応答を返す Provider です",
             kind.label()
@@ -1559,7 +1573,7 @@ pub(crate) async fn stream(
                 (result, _) => result,
             }
         }
-        ProviderKind::Claude | ProviderKind::Codex => Err(anyhow!(
+        ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Antigravity => Err(anyhow!(
             "{} は自分でループを回す Provider です",
             connection.kind.label()
         )),
@@ -1571,6 +1585,7 @@ pub(crate) async fn stream(
 ///   （Web 検索・画像の生成）も渡さずに送る（ふだんの `stream` と同じアダプター。流れる字は画面に出さない）。
 /// - Claude Code: 内蔵のツールも MCP も切った `claude -p` を 1 回動かす（`claude_code::judge_once`）。
 /// - Codex: 内蔵のツールを切り、読み取り専用で MCP もつながない `codex exec` を 1 回動かす（`codex::judge_once`）。
+/// - Antigravity: `agy -p --output-format json` を 1 回実行する（`antigravity::judge_once`）。
 ///
 /// 待つ長さは呼ぶ側（`judge::JUDGE_TIMEOUT`）が決めます（手放すと CLI も止まる）。
 pub(crate) async fn judge_once(
@@ -1610,6 +1625,9 @@ pub(crate) async fn judge_once(
             .await
             .map_err(OneShotError::Failed),
         ProviderKind::Codex => codex::judge_once(connection, model, system, user)
+            .await
+            .map_err(OneShotError::Failed),
+        ProviderKind::Antigravity => antigravity::judge_once(connection, model, system, user)
             .await
             .map_err(OneShotError::Failed),
     }
@@ -1821,6 +1839,7 @@ pub(crate) async fn reads_images(kind: ProviderKind, model: &str) -> Option<bool
         ProviderKind::Ollama => ollama::reads_images(model).await,
         ProviderKind::Claude
         | ProviderKind::Codex
+        | ProviderKind::Antigravity
         | ProviderKind::OpenAI
         | ProviderKind::Gemini
         | ProviderKind::Compatible => Some(true),
@@ -1843,6 +1862,7 @@ pub(crate) fn steer_prompt(kind: ProviderKind, prompt: &str) -> String {
     match kind {
         ProviderKind::Claude => prompt.to_owned(),
         ProviderKind::Codex
+        | ProviderKind::Antigravity
         | ProviderKind::OpenAI
         | ProviderKind::Gemini
         | ProviderKind::Ollama
@@ -1972,11 +1992,11 @@ pub(super) fn show_builtin_finished(tx: &UiSender, id: &str, output: &str, is_er
 /// ツールも、同じ名前です（画面と人格の `tools` で同じ物として扱う）。
 pub(crate) const WEB_SEARCH: &str = "web_search";
 
-/// 接続の種類とモデルで、各社の Web 検索を自分の側で持つか（Claude Code・Codex の内蔵の検索、OpenAI の Responses API の
+/// 接続の種類とモデルで、各社の Web 検索を自分の側で持つか（Claude Code・Codex・Antigravity の内蔵の検索、OpenAI の Responses API の
 /// `web_search`、Gemini 3 以降の `googleSearch`）。持たない接続には、共通の Web 検索のツールを渡します。
 pub(crate) fn has_native_web_search(kind: ProviderKind, model: &str) -> bool {
     match kind {
-        ProviderKind::Claude | ProviderKind::Codex => true,
+        ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Antigravity => true,
         // OpenAI でも、モデルが Web 検索を断ったら（`mark_native_search_refused`）、そのモデルは持たないとする。
         ProviderKind::OpenAI => native_search(kind, model) == NativeSearch::Available,
         ProviderKind::Gemini => gemini::search_supported(model),
@@ -1992,6 +2012,7 @@ pub(crate) fn tool_files(kind: ProviderKind) -> crate::attachment::Accepts {
         ProviderKind::Gemini | ProviderKind::OpenAI => Accepts::ImagesAndPdf,
         ProviderKind::Claude
         | ProviderKind::Codex
+        | ProviderKind::Antigravity
         | ProviderKind::Ollama
         | ProviderKind::Compatible => Accepts::Images,
     }
@@ -2010,7 +2031,7 @@ pub(crate) fn tool_files(kind: ProviderKind) -> crate::attachment::Accepts {
 const CLAUDE_ATTACHED_BYTES: u64 = 20 * 1024 * 1024;
 const GEMINI_ATTACHED_BYTES: u64 = 20 * 1024 * 1024;
 const OPENAI_ATTACHED_BYTES: u64 = 50 * 1024 * 1024;
-/// 公式の文書で上限を確かめられない接続（Codex・Ollama・OpenAI 互換）の、控えめな共通の目安。
+/// 公式の文書で上限を確かめられない接続（Codex・Antigravity・Ollama・OpenAI 互換）の、控えめな共通の目安。
 const COMMON_ATTACHED_BYTES: u64 = 20 * 1024 * 1024;
 
 /// 接続の種類ごとの、頼み 1 回に添える物のバイト数の目安。
@@ -2019,9 +2040,10 @@ pub(crate) fn attached_bytes_budget(kind: ProviderKind) -> u64 {
         ProviderKind::Claude => CLAUDE_ATTACHED_BYTES,
         ProviderKind::Gemini => GEMINI_ATTACHED_BYTES,
         ProviderKind::OpenAI => OPENAI_ATTACHED_BYTES,
-        ProviderKind::Codex | ProviderKind::Ollama | ProviderKind::Compatible => {
-            COMMON_ATTACHED_BYTES
-        }
+        ProviderKind::Codex
+        | ProviderKind::Antigravity
+        | ProviderKind::Ollama
+        | ProviderKind::Compatible => COMMON_ATTACHED_BYTES,
     }
 }
 
@@ -2037,14 +2059,17 @@ const OPENAI_REQUEST_BYTES: u64 = 512 * 1024 * 1024;
 
 /// 頼み 1 回の大きさ（文・ツールの定義・base64 にした画像の全部）の上限。これを超える頼みは断られると、公式の文書から
 /// 言える値だけを持ちます。圧縮を始める目安（[`attached_bytes_budget`]。控えめな値）とは別の物です。上限を文書で
-/// 確かめられない接続（Codex・Ollama・OpenAI 互換）は `None`（何も減らさない）。Claude Code は、CLI がつなぐ先
+/// 確かめられない接続（Codex・Antigravity・Ollama・OpenAI 互換）は `None`（何も減らさない）。Claude Code は、CLI がつなぐ先
 /// （`workspace` と接続の設定で決まる）で変わります。設定ファイルを読みます。
 pub(crate) fn request_limit(connection: &Connection, workspace: &Path) -> Option<u64> {
     match connection.kind {
         ProviderKind::Claude => Some(claude_code::request_limit(connection, workspace)),
         ProviderKind::Gemini => Some(GEMINI_REQUEST_BYTES),
         ProviderKind::OpenAI => Some(OPENAI_REQUEST_BYTES),
-        ProviderKind::Codex | ProviderKind::Ollama | ProviderKind::Compatible => None,
+        ProviderKind::Codex
+        | ProviderKind::Antigravity
+        | ProviderKind::Ollama
+        | ProviderKind::Compatible => None,
     }
 }
 
@@ -2061,7 +2086,9 @@ pub(crate) enum ToolImages {
 /// 接続の種類ごとの、ツールで読む画像の扱い。
 pub(crate) fn tool_images(kind: ProviderKind) -> ToolImages {
     match kind {
-        ProviderKind::Claude | ProviderKind::Codex => ToolImages::Always,
+        ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Antigravity => {
+            ToolImages::Always
+        }
         ProviderKind::Gemini
         | ProviderKind::OpenAI
         | ProviderKind::Ollama

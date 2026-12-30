@@ -721,7 +721,9 @@ fn migrate_connections(tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
                 crate::ProviderKind::OpenAI | crate::ProviderKind::Gemini => {
                     crate::provider::saved_key(id).is_some()
                 }
-                crate::ProviderKind::Ollama | crate::ProviderKind::Codex => false,
+                crate::ProviderKind::Ollama
+                | crate::ProviderKind::Codex
+                | crate::ProviderKind::Antigravity => false,
             };
         if !keep {
             continue;

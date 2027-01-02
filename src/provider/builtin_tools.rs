@@ -216,7 +216,7 @@ fn rename_descriptions(cli: Cli, value: &mut Value) {
 }
 
 /// 画面と会話に出すパス。作業フォルダの中なら相対パスにする（このアプリのツールと同じ見え方）。
-fn shown_path(path: &str, workspace: &Path) -> String {
+pub(super) fn shown_path(path: &str, workspace: &Path) -> String {
     let real = std::fs::canonicalize(workspace).ok();
     let inside = std::iter::once(workspace)
         .chain(real.as_deref())
@@ -242,7 +242,7 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 }
 
 /// 作業フォルダでない所で動かすコマンド。どこで動くかが、確認のカードにも 1 段目の表にも見える形にする。
-fn command_at(command: &str, cwd: Option<&Path>, workspace: &Path) -> String {
+pub(super) fn command_at(command: &str, cwd: Option<&Path>, workspace: &Path) -> String {
     match cwd.filter(|cwd| !same_folder(cwd, workspace)) {
         Some(cwd) => format!(
             "cd {} && {command}",

@@ -75,6 +75,12 @@ impl McpServer {
         self.shared.requests_changed.notify_waiters();
     }
 
+    /// 届いたツールの呼び出しを、確認または実行している途中か。
+    pub(super) fn busy(&self) -> bool {
+        // 数を持っているのは、ここと途中の呼び出しだけ。
+        Arc::strong_count(&self.shared.calls) > 1
+    }
+
     /// 立ち上げたままの CLI のサーバーにします。ツールの呼び出しは、`admit`（読み手が書く扱い）が開いていて受け口も
     /// 開いているときだけ今の依頼へ渡し、依頼のターンの外（答えのあと・スマホ・claude.ai から来たターンの引き取り
     /// 待ち）は、開くか断ると決まるまで待たせる（上限 `TOOL_ADOPT_WAIT`）。断ると決まったら、理由の結果で断る。
@@ -180,6 +186,8 @@ struct Shared {
     accepts: crate::attachment::Accepts,
     /// CLI が自分で動かすツールの、呼び出しごとの確認の控え（`start_for_claude` で起動したときだけ）。
     approvals: Option<Arc<cli_mcp::Approvals>>,
+    /// 途中のツールの呼び出しの印。呼び出しごとに 1 つ複製して持ち、終わると手放す（`McpServer::busy`）。
+    calls: Arc<()>,
 }
 
 /// サーバーを起動します。`definitions` は Tool Registry の定義、`requests` はツール呼び出しの渡し先、`accepts` は
@@ -231,6 +239,7 @@ async fn start_with(
         admit: std::sync::Mutex::new(None),
         accepts,
         approvals,
+        calls: Arc::new(()),
     });
     let router = Router::new()
         .route("/mcp", post(handle))
@@ -393,6 +402,7 @@ fn ended() -> ToolResult {
 
 /// 依頼を Runtime に渡し、結果を待ちます。
 async fn ask_runtime(shared: &Shared, call: ToolCall, by_cli: Option<CliTool>) -> ToolResult {
+    let _call = shared.calls.clone();
     let (reply, wait) = oneshot::channel();
     let request = ToolRequest {
         call,
@@ -1214,5 +1224,26 @@ mod tests {
             .send()
             .await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn 呼び出しの結果を返すまで実行中とみなす() {
+        let (requests, mut asked) = mpsc::channel(1);
+        let accepts = crate::attachment::Accepts::Images;
+        let server = start(&[], requests, accepts).await.unwrap();
+        assert!(!server.busy());
+        let shared = server.shared.clone();
+        let call = ToolCall {
+            id: "1".to_owned(),
+            name: "post_message".to_owned(),
+            arguments: json!({}),
+            metadata: None,
+        };
+        let calling = tokio::spawn(async move { ask_runtime(&shared, call, None).await });
+        let request = asked.recv().await.unwrap();
+        assert!(server.busy());
+        request.reply.send(ToolResult::ok("")).ok().unwrap();
+        calling.await.unwrap();
+        assert!(!server.busy());
     }
 }

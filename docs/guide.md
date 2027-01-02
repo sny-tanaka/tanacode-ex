@@ -65,6 +65,7 @@ open target/release/tanacode-ex.app
 | --- | --- |
 | Claude Code | 自分でインストールしてログインした [Claude Code](https://code.claude.com/docs) の CLI |
 | Codex | 自分でインストールしてログインした Codex の CLI（ChatGPT アプリに同梱のものも検出します） |
+| Antigravity | 自分でインストールしてログインした [Antigravity CLI](https://antigravity.google/docs/cli/reference/)（`agy`） |
 | OpenAI API | OpenAI の API キー |
 | Google Gemini API | Gemini の API キー |
 | Ollama | この Mac で動作している [Ollama](https://ollama.com/) |
@@ -72,7 +73,7 @@ open target/release/tanacode-ex.app
 
 料金・利用枠・利用条件は、各社とあなたの契約に従います。条件は変わることがあるため、ご自身で確認して守ってください。tanacode-ex で使えることは、その使い方を各社が認めていることを意味しません。複数のエージェントを同時に使うと、その分だけ利用量が増えます。
 
-### Claude Code と Codex
+### Claude Code・Codex・Antigravity
 
 - 使用するのは、**あなたが自分でインストールし、自分でログインした CLI** です。tanacode-ex には同梱していません。
 - tanacode-ex は CLI のログイン情報を読み取らず、保存も仲介もしません。設定の「接続」の「ログイン」は、ターミナルで各社の CLI のログインコマンドを実行するだけです。
@@ -89,6 +90,8 @@ Claude Code の条件は、公式の [Legal and compliance](https://code.claude.
 Claude Code の接続ごとに、別の設定フォルダ（例: `~/.claude-work`）を指定できます（CLI に `CLAUDE_CONFIG_DIR` として渡します）。Claude Code 2.1.347 以降では、フォルダを指定すると `~/.claude` の `CLAUDE.md` と `rules` が読み込まれません。引き続き使うには、そのフォルダの `CLAUDE.md` に `@~/.claude/CLAUDE.md` と書き、`rules` を `~/.claude/rules` へのシンボリックリンクにします。
 
 Codex の条件は [OpenAI の規約](https://openai.com/policies/)に記載されています。Codex の内蔵ブラウザや画面操作などの機能は無効にします。確認を tanacode-ex に回せない Codex（古いバージョンや、管理者のポリシーが設定された Mac）では、内蔵のコマンドも無効にし、ファイルの読み書きとコマンドの実行には tanacode-ex のツールを使います。会話では `~/.codex/config.toml` を読み込ませません。モデル一覧とログイン状態の確認では CLI を通常どおり呼び出すため、読み込まれることがあります。
+
+Antigravity では、操作の前に確認するモードで `agy acp` を実行します。このモードに切り替えられないときは依頼を始めません。Antigravity CLI の設定（`~/.gemini/antigravity-cli/settings.json`）の `permissions.allow` で許可した操作や、CLI が確認不要と判断した読み取りなどは、tanacode-ex の確認を通らずに実行されることがあります。
 
 #### CLI に登録した MCP サーバーも使う
 
@@ -124,7 +127,7 @@ OpenAI 互換の接続に起動コマンドを設定すると、依頼時にロ�
 
 ## Web 検索
 
-Claude Code・Codex・OpenAI・Gemini 3 以降のモデルは、各社の Web 検索を使います。
+Claude Code・Codex・Antigravity・OpenAI・Gemini 3 以降のモデルは、各社の Web 検索を使います。
 
 Ollama・OpenAI 互換 API・Gemini 3 より前のモデルと、Web 検索に対応していない OpenAI のモデルでは、エージェントが検索すると、**tanacode-ex が画面に表示しない内蔵ブラウザで Google 検索のページを開き、結果のタイトル・URL・抜粋を読み取ります**。
 
@@ -169,15 +172,15 @@ Mac とスマホとアプリの右下に通知が届くのは、チャンネル�
 
 すぐに中断したいときは停止ボタンを使います。
 
-届ける途中で Claude Code や Codex の CLI が終了すると、「届いたか確認できませんでした」と表示されることがあります。同じ依頼が 2 回届かないように自動では送り直しません。会話を確認し、必要なら「もう一度送信」（スレッドの返信では「もう一度依頼」）を押してください。
+届ける途中で Claude Code・Codex・Antigravity の CLI が終了すると、「届いたか確認できませんでした」と表示されることがあります。同じ依頼が 2 回届かないように自動では送り直しません。会話を確認し、必要なら「もう一度送信」（スレッドの返信では「もう一度依頼」）を押してください。
 
-Claude Code と Codex のエージェントは、CLI を起動したまま次の依頼を待ちます。設定した時間使わないと CLI を終了して「オフライン」になり、次の依頼で自動的に起動して同じ会話の続きから応答します。会話の見出しの電源ボタンでも切り替えられます。
+Claude Code・Codex・Antigravity のエージェントは、CLI を起動したまま次の依頼を待ちます。設定した時間使わないと CLI を終了して「オフライン」になり、次の依頼で自動的に起動して同じ会話の続きから応答します。会話の見出しの電源ボタンでも切り替えられます。
 
 ### 長い会話の整理（最適化圧縮）
 
 コンテキストが設定した割合を超えると、エージェントが作業の続きをメモに書き出し、会話を消去してメモから再開します（要約は作成しません）。1 回の作業が長い場合は、さらに 10 ポイント上（最大 90%）に達した時点で、実行中のツールが終わったところで停止します。
 
-使用量は、Claude Code と Codex では CLI の計測値、それ以外では文字数からの見積もりです。コンテキストサイズはモデルごとに接続先から取得します。設定に値を入力するとそれが上限になり、エージェントの設定で指定した値はさらに優先されます。
+使用量は、Claude Code・Codex・Antigravity では CLI の計測値、それ以外では文字数からの見積もりです。コンテキストサイズはモデルごとに接続先から取得します。設定に値を入力するとそれが上限になり、エージェントの設定で指定した値はさらに優先されます。
 
 ### 古いアーカイブの自動削除
 

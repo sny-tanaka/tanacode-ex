@@ -1808,7 +1808,7 @@
   "welcome_profile_change": "Change",
   "welcome_connect": "Register a connection",
   "welcome_connect_open": "Register a connection…",
-  "welcome_connect_help": "Use Claude Code, Codex or Antigravity (installed and logged in), Ollama on this Mac, an OpenAI or Gemini API key, or the URL of an OpenAI-compatible API.",
+  "welcome_connect_help": "Use Claude Code / Codex / Antigravity (installed and logged in), Ollama on this Mac, an OpenAI or Gemini API key, or the URL of an OpenAI-compatible API.",
   "welcome_more_connections": "Add or edit connections",
   "welcome_template": "Create your first agent definition",
   "welcome_template_help": "An agent definition sets which connection and model an agent uses and the instructions it follows. You add agents to a channel by choosing a definition.",

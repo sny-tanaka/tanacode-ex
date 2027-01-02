@@ -65,6 +65,7 @@ Agent definitions hold the setup for agents (instructions, connection, model, ic
 | --- | --- |
 | Claude Code | The [Claude Code](https://code.claude.com/docs) CLI, installed and logged in by you |
 | Codex | The Codex CLI, installed and logged in by you (the one bundled with the ChatGPT app is also found) |
+| Antigravity | The [Antigravity CLI](https://antigravity.google/docs/cli/reference/) (`agy`), installed and logged in by you |
 | OpenAI API | An OpenAI API key |
 | Google Gemini API | A Gemini API key |
 | Ollama | [Ollama](https://ollama.com/) running on this Mac |
@@ -72,9 +73,9 @@ Agent definitions hold the setup for agents (instructions, connection, model, ic
 
 Charges, usage limits and terms follow your own agreement with each company. Terms can change, so check and follow them yourself. The fact that something works in tanacode-ex does not mean the company permits that use. Running several agents side by side uses correspondingly more.
 
-### Claude Code and Codex
+### Claude Code, Codex and Antigravity
 
-- tanacode-ex runs **the CLI that you installed and logged in to yourself**. It does not bundle either one.
+- tanacode-ex runs **the CLI that you installed and logged in to yourself**. It does not bundle any of them.
 - tanacode-ex does not read, store or relay the CLI's login credentials. "Log in" under Connections in Settings only runs the company's own CLI login command in a terminal.
 - When an agent stops at a usage limit, it resumes automatically after the limit resets (on by default; you can turn it off in Settings).
 - Files are read and changed and commands are run with the CLI's own built-in tools. Each one goes through tanacode-ex's approval before it runs. When Claude Code's auto mode is available, the AI judgment of commands and MCP tools is left to Claude Code. As with other connections, edits inside the working folder go through without asking and diffs are shown. Tools the CLI does not have (channels, notes, questions, the browser and so on) come from tanacode-ex.
@@ -89,6 +90,8 @@ If the environment variable `ANTHROPIC_API_KEY` is set, Claude Code run from tan
 Each Claude Code connection can have its own settings folder, for example `~/.claude-work` (passed to the CLI as `CLAUDE_CONFIG_DIR`). Since Claude Code 2.1.347, `CLAUDE.md` and `rules` in `~/.claude` are not loaded when a folder is set. To keep using them, add `@~/.claude/CLAUDE.md` to that folder's `CLAUDE.md` and make its `rules` a symlink to `~/.claude/rules`.
 
 The terms for Codex are in [OpenAI's policies](https://openai.com/policies/). Codex's built-in browser, computer control and similar tools are turned off. When Codex cannot pass its approvals to tanacode-ex (an old version, or a Mac with rules set by an administrator), its built-in commands are turned off too, and files and commands go through tanacode-ex's tools. Conversations do not load your `~/.codex/config.toml`. When checking the model list and login status, the CLI is called as usual, so it may read that file.
+
+Antigravity runs as `agy acp` in the mode that asks before acting. If that mode cannot be set, the request does not start. Actions you allowed with `permissions.allow` in the Antigravity CLI settings (`~/.gemini/antigravity-cli/settings.json`), and actions the CLI decides need no approval, such as some reads, may run without going through tanacode-ex's approval.
 
 #### Also use the MCP servers in the CLI
 
@@ -124,7 +127,7 @@ Effort (reasoning strength) is chosen in the order connection → model → effo
 
 ## Web search
 
-Claude Code, Codex, OpenAI and Gemini 3 or later models use their provider's web search.
+Claude Code, Codex, Antigravity, OpenAI and Gemini 3 or later models use their provider's web search.
 
 With Ollama, OpenAI-compatible APIs, models before Gemini 3, and OpenAI models that do not accept web search, when an agent searches, **tanacode-ex opens a Google Search page in a built-in browser that is not shown on screen, and reads the titles, URLs and snippets of the results**.
 
@@ -169,15 +172,15 @@ Requests you send during work do not wait for the work to end: they reach the ag
 
 To interrupt right away, use the stop button.
 
-If the Claude Code or Codex CLI exits while a request is being delivered, you may see "Couldn't confirm it arrived". The request is not sent again automatically, so that it never arrives twice. Check the conversation and click Send again if needed (Ask again for a reply in a thread).
+If the Claude Code, Codex or Antigravity CLI exits while a request is being delivered, you may see "Couldn't confirm it arrived". The request is not sent again automatically, so that it never arrives twice. Check the conversation and click Send again if needed (Ask again for a reply in a thread).
 
-Claude Code and Codex agents keep their CLI running and wait for the next request. After the time you set without use, the CLI is closed and the agent goes offline; the next request starts it again and it answers from where the conversation left off. The power button in the conversation header switches it too.
+Claude Code, Codex and Antigravity agents keep their CLI running and wait for the next request. After the time you set without use, the CLI is closed and the agent goes offline; the next request starts it again and it answers from where the conversation left off. The power button in the conversation header switches it too.
 
 ### Tidying long conversations (optimized compaction)
 
 When the context passes the share you set, the agent writes what is left to its memo, clears the conversation and resumes from the memo (no summary is made). If a single turn runs long, it stops 10 points higher (at most 90%), once the running tool finishes.
 
-Usage is measured by the CLI for Claude Code and Codex, and estimated from the text length elsewhere. The context size comes from the connection for each model. A value you enter in Settings becomes the limit, and a size set on an agent takes priority over it.
+Usage is measured by the CLI for Claude Code, Codex and Antigravity, and estimated from the text length elsewhere. The context size comes from the connection for each model. A value you enter in Settings becomes the limit, and a size set on an agent takes priority over it.
 
 ### Deleting old archives automatically
 

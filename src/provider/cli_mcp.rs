@@ -62,6 +62,8 @@ const HOOK_TIMEOUT_SECS: u64 = super::claude_code::TOOL_TIMEOUT_MS / 1000;
 /// CLI の側の MCP サーバーのツール（CLI がモデルに見せる名前 `mcp__<サーバー>__<ツール>` を分けた物）。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CliMcpCall {
+    /// 確認のカードに出す CLI の名前。
+    client: &'static str,
     pub server: String,
     pub tool: String,
 }
@@ -70,15 +72,25 @@ impl CliMcpCall {
     fn of(name: &str) -> Option<Self> {
         let (server, tool) = name.strip_prefix("mcp__")?.split_once("__")?;
         (!server.is_empty() && !tool.is_empty()).then(|| Self {
+            client: "Claude Code",
             server: server.to_owned(),
             tool: tool.to_owned(),
         })
     }
 
+    /// Antigravity CLI が確認を求めてきた、読み書きとコマンド以外のツール。
+    pub(super) fn antigravity(tool: &str) -> Self {
+        Self {
+            client: "Antigravity",
+            server: "CLI".to_owned(),
+            tool: tool.to_owned(),
+        }
+    }
+
     /// 確認のカードと、許した操作の控えに使うサーバーの名前。tanacode-ex の MCP に同じ名前のサーバーがあっても、
     /// 許した操作を取り違えないように分ける。
     pub(crate) fn server_label(&self) -> String {
-        format!("Claude Code {}", self.server)
+        format!("{} {}", self.client, self.server)
     }
 }
 

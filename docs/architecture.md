@@ -77,6 +77,7 @@ eframe/egui UI
 | `src/provider/claude_code.rs` | Claude Code CLI のアダプター。CLI の起動、出力（`stream-json`）から共通の会話への変換、会話の再開 |
 | `src/provider/claude_live.rs` | 立ち上げたままの Claude Code の出力の読み手（依頼の外の行を分ける）と、Remote Control のつなぎ方 |
 | `src/provider/codex.rs` | Codex CLI のアダプター。CLI の探索（ChatGPT のアプリの中も）、`exec --json` での起動（app-server を使えないときだけ）、出力から共通の会話への変換、会話の再開 |
+| `src/provider/antigravity.rs` | Antigravity CLI のアダプター。`agy acp`（Agent Client Protocol）での会話、確認の読み替え、ツールを拒否した判定の依頼 |
 | `src/provider/builtin_tools.rs`・`src/provider/codex_tools.rs` | CLI の組み込みの読み書き・コマンドを使わせるための読み替え（下の「CLI の組み込みのツール」）と、Codex の確認の受け答え |
 | `src/provider/cli.rs` | CLI で動くアダプター（Claude Code・Codex）が共通に使うもの。CLI の起動のしかた、標準エラーの読み方、引き継ぐ会話の記録、一時ファイル |
 | `src/provider/local_server.rs` | OpenAI 互換 API の接続のサーバーを、使うときだけ起動して止める（起動コマンド）。決まりは下の「使うときだけ動かすサーバー」 |

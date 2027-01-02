@@ -59,7 +59,7 @@ const CLOSE_POLL: Duration = Duration::from_millis(50);
 
 /// 最初の依頼の応答が届いた後も続くツールについて、CLI から何も届かない状態を待つ上限。過ぎたら CLI を終了する。
 /// 出力のない長いコマンドもあるので長めにする。
-const TOOL_SILENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 600 });
+const TOOL_SILENCE: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 600 });
 const LOGIN_HINT: &str =
     "設定の「接続」で、この接続の「ログイン」を押してログインしてから、もう一度送信してください。";
 
@@ -1212,7 +1212,13 @@ async fn run_turn(
                         return Err(rpc_error("session/prompt", error));
                     }
                     let stop = message["result"]["stopReason"].as_str().unwrap_or_default();
-                    cancelling |= stop == "cancelled";
+                    if stop == "cancelled" {
+                        // ユーザーの停止より先に、CLI が自分でキャンセルすることもある。
+                        cancelling = true;
+                        cancel_deadline
+                            .get_or_insert_with(|| tokio::time::Instant::now() + interrupt_wait);
+                        withdraw_asking(&mut live.io, &mut asking, &mut pending_rpc_ids).await;
+                    }
                     // 途中の依頼が届いたかを確かめてから終わる。停止したときも同じ。
                     if steering.is_some() {
                         settling = true;
@@ -1254,14 +1260,7 @@ async fn run_turn(
             _ = watch_interrupt(&mut interrupts), if !cancelling => {
                 cancelling = true;
                 cancel_deadline = Some(tokio::time::Instant::now() + interrupt_wait);
-                // 待っている確認は取り下げる。残すと、後から届いた回答を CLI に二重に返してしまう。
-                asking.clear();
-                for req_id in pending_rpc_ids.drain(..) {
-                    let _ = live
-                        .io
-                        .reply_result(&req_id, json!({ "outcome": { "outcome": "cancelled" } }))
-                        .await;
-                }
+                withdraw_asking(&mut live.io, &mut asking, &mut pending_rpc_ids).await;
                 let _ = live
                     .io
                     .notify("session/cancel", json!({ "sessionId": session_id }))
@@ -1300,6 +1299,20 @@ async fn run_turn(
                 return Ok(LoopEnd::Interrupted);
             }
         }
+    }
+}
+
+/// 待っている確認を取り下げます。残すと、後から届いた回答を CLI に二重に返してしまいます。
+async fn withdraw_asking(
+    io: &mut Io,
+    asking: &mut FuturesUnordered<BoxFuture<'static, PendingPermission>>,
+    pending_rpc_ids: &mut Vec<Value>,
+) {
+    asking.clear();
+    for req_id in pending_rpc_ids.drain(..) {
+        let _ = io
+            .reply_result(&req_id, json!({ "outcome": { "outcome": "cancelled" } }))
+            .await;
     }
 }
 
@@ -2328,7 +2341,7 @@ for line in sys.stdin:
         };
         let dir = tempfile::tempdir().unwrap();
         let connection = fake_acp(dir.path(), "result={}", on_prompt);
-        let slot = crate::provider::LiveSlot::default();
+        let slot = crate::provider::LiveSlot::with_interrupt_wait(Duration::from_millis(1_500));
         if stop {
             let (stopper, ready) = (slot.clone(), dir.path().join("ready"));
             tokio::spawn(async move {
@@ -2476,6 +2489,29 @@ for line in sys.stdin:
         )
         .await;
         assert_eq!(done.end, LoopEnd::Interrupted);
+        assert_eq!(done.news, ["unknown"]);
+        assert!(!done.kept);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 確認を待つ間に_cli_が先にキャンセルしても_期限内に停止で終わる() {
+        let started = std::time::Instant::now();
+        let done = steer(
+            r#"        if n == 1:
+            first = i
+        else:
+            tool = {"toolCallId": "t", "kind": "execute", "title": "ls", "rawInput": {"CommandLine": "ls"}}
+            send(method="session/update", params={"update": dict(tool, sessionUpdate="tool_call", status="pending")})
+            send(id=99, method="session/request_permission", params={"toolCall": tool, "options": [{"optionId": "a", "kind": "allow_once"}]})
+            send(id=first, result={"stopReason": "cancelled"})"#,
+            false,
+            Duration::from_secs(60),
+        )
+        .await;
+        assert_eq!(done.end, LoopEnd::Interrupted);
+        // ツールの完了を待つ期限ではなく、停止の期限で終わる。
+        assert!(started.elapsed() < TOOL_SILENCE, "{:?}", started.elapsed());
         assert_eq!(done.news, ["unknown"]);
         assert!(!done.kept);
     }

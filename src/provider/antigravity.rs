@@ -57,6 +57,9 @@ const ERROR_TAIL_CHARS: usize = 1_000;
 /// 停止時に CLI の終了を待つ間隔。
 const CLOSE_POLL: Duration = Duration::from_millis(50);
 
+/// 最初の依頼の応答が届いた後も続くツールについて、CLI から何も届かない状態を待つ上限。過ぎたら CLI を終了する。
+/// 出力のない長いコマンドもあるので長めにする。
+const TOOL_SILENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 600 });
 const LOGIN_HINT: &str =
     "設定の「接続」で、この接続の「ログイン」を押してログインしてから、もう一度送信してください。";
 
@@ -1093,8 +1096,10 @@ async fn run_turn(
     let mut steers = run.steers.take();
     // CLI に書き、受け付けたかの応答を待っている途中の依頼。
     let mut steering: Option<u64> = None;
-    // 最初の依頼の応答が届いた後、途中の依頼の応答を待つ期限。
-    let mut settle_until: Option<tokio::time::Instant> = None;
+    // 最初の依頼の応答が届き、途中の依頼の応答だけを待っているか。
+    let mut settling = false;
+    // CLI から最後に届いた時刻。ユーザーの確認が済んだときも数え直す。
+    let mut heard = tokio::time::Instant::now();
 
     loop {
         let cancel_sleep = async {
@@ -1104,9 +1109,17 @@ async fn run_turn(
             }
         };
 
-        let working = !asking.is_empty() || !active_tools.is_empty();
+        // ユーザーの確認を待つ間は期限を設けない。ツールの実行中は、完了の通知が欠けても終われるよう長めの期限にする。
+        let settle_deadline = (settling && asking.is_empty()).then(|| {
+            heard
+                + if active_tools.is_empty() {
+                    super::STEER_SETTLE
+                } else {
+                    TOOL_SILENCE
+                }
+        });
         let settle_sleep = async {
-            match settle_until.filter(|_| !working) {
+            match settle_deadline {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
                 None => std::future::pending().await,
             }
@@ -1114,10 +1127,7 @@ async fn run_turn(
 
         tokio::select! {
             message = live.io.next_message() => {
-                // 途中の依頼で作業が続いている間は待つ。
-                if settle_until.is_some() {
-                    settle_until = Some(tokio::time::Instant::now() + super::STEER_SETTLE);
-                }
+                heard = tokio::time::Instant::now();
                 let Some(message) = message? else {
                     if cancelling {
                         live.broken = true;
@@ -1187,9 +1197,8 @@ async fn run_turn(
                     } else {
                         run.handover.passed_arrived(run.history);
                     }
-                    if settle_until.is_some() {
-                        run.handover.answering();
-                        return Ok(LoopEnd::Answered(answer));
+                    if settling {
+                        return Ok(turn_end(cancelling, answer, run.handover));
                     }
                     continue;
                 }
@@ -1203,19 +1212,18 @@ async fn run_turn(
                         return Err(rpc_error("session/prompt", error));
                     }
                     let stop = message["result"]["stopReason"].as_str().unwrap_or_default();
-                    if stop == "cancelled" || cancelling {
-                        return Ok(LoopEnd::Interrupted);
-                    }
+                    cancelling |= stop == "cancelled";
+                    // 途中の依頼が届いたかを確かめてから終わる。停止したときも同じ。
                     if steering.is_some() {
-                        settle_until = Some(tokio::time::Instant::now() + super::STEER_SETTLE);
+                        settling = true;
                         continue;
                     }
-                    run.handover.answering();
-                    return Ok(LoopEnd::Answered(answer));
+                    return Ok(turn_end(cancelling, answer, run.handover));
                 }
             }
 
             Some(decision) = asking.next(), if !asking.is_empty() => {
+                heard = tokio::time::Instant::now();
                 pending_rpc_ids.retain(|id| id != &decision.rpc_id);
                 let outcome = match decision.result {
                     Ok(finished_tx) => {
@@ -1262,7 +1270,7 @@ async fn run_turn(
 
             steer = super::next_steer(&mut steers), if steering.is_none() => {
                 // 公開されている仕様では、ターンの途中に送った session/prompt はそのターンへの追加の指示になる。
-                let taken = if cancelling || settle_until.is_some() {
+                let taken = if cancelling || settling {
                     Taken::NotNow
                 } else if !steer.images.is_empty() && !live.caps.prompt_image {
                     Taken::NoImages
@@ -1277,10 +1285,14 @@ async fn run_turn(
             }
 
             _ = settle_sleep => {
+                // tanacode-ex のツールは MCP で実行する。確認待ちや実行が続いていれば、CLI は黙っていて当然なので待つ。
+                if !cancelling && live.server.busy() {
+                    heard = tokio::time::Instant::now();
+                    continue;
+                }
                 // 途中の依頼が届いたか分からない。遅れて届く応答を次の依頼に混ぜないよう、この CLI は終了する。
                 live.broken = true;
-                run.handover.answering();
-                return Ok(LoopEnd::Answered(answer));
+                return Ok(turn_end(cancelling, answer, run.handover));
             }
 
             _ = cancel_sleep => {
@@ -1289,6 +1301,15 @@ async fn run_turn(
             }
         }
     }
+}
+
+/// ターンの終わり方。停止していれば、CLI が応答を返していても答えとして扱わない。
+fn turn_end(cancelling: bool, answer: String, handover: &crate::runtime::Handover) -> LoopEnd {
+    if cancelling {
+        return LoopEnd::Interrupted;
+    }
+    handover.answering();
+    LoopEnd::Answered(answer)
 }
 
 async fn watch_interrupt(rx: &mut Option<tokio::sync::watch::Receiver<u64>>) {
@@ -1555,10 +1576,9 @@ async fn handle_permission_request(
         .unwrap_or("permission")
         .to_owned();
     let options = params["options"].as_array().cloned().unwrap_or_default();
-    // 「常に許可」は選ばない。CLI が覚えると、次から確認が届かなくなる。
+    // 「常に許可」と「常に拒否」は選ばない。CLI が覚えると、次から確認が届かなくなる。
     let allow_option = pick_option(&options, "allow_once");
-    let reject_option =
-        pick_option(&options, "reject_once").or_else(|| pick_option(&options, "reject_always"));
+    let reject_option = pick_option(&options, "reject_once");
     let choose = |option: &Option<String>| match option {
         Some(option_id) => {
             json!({ "outcome": { "outcome": "selected", "optionId": option_id } })
@@ -2187,6 +2207,31 @@ for line in sys.stdin:
     ) -> Result<LoopEnd> {
         let (tx, _rx) = crate::wake::channel();
         let (requests, _asked) = mpsc::channel(1);
+        let handover = Handover::default();
+        ask_with(
+            connection,
+            dir,
+            history,
+            live,
+            steers,
+            (&tx, requests, &handover),
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    async fn ask_with(
+        connection: &Connection,
+        dir: &Path,
+        history: &mut Vec<Message>,
+        live: Option<&crate::provider::LiveSlot>,
+        steers: Option<mpsc::Receiver<crate::provider::Steer>>,
+        (tx, requests, handover): (
+            &crate::runtime::UiSender,
+            mpsc::Sender<ToolRequest>,
+            &Handover,
+        ),
+    ) -> Result<LoopEnd> {
         let mut session = None;
         run(
             connection,
@@ -2198,13 +2243,13 @@ for line in sys.stdin:
                 history,
                 images: &[],
                 tools: &[],
-                tx: &tx,
+                tx,
                 requests,
                 steers,
                 session: Some(&mut session),
                 context: None,
                 live,
-                handover: &Handover::default(),
+                handover,
             },
         )
         .await
@@ -2262,36 +2307,243 @@ for line in sys.stdin:
         panic!("CLI が動き続けている");
     }
 
+    /// 途中の依頼を 1 件渡した作業の結果。
+    #[cfg(unix)]
+    struct Steered {
+        end: LoopEnd,
+        /// 途中の依頼の行方（`arrived`・`returned`・`unknown`）。順番待ちに戻ると `returned` になり、もう一度送られる。
+        news: Vec<&'static str>,
+        /// CLI を次の依頼に使い回すか。
+        kept: bool,
+        history: Vec<Message>,
+    }
+
+    /// 途中の依頼を 1 件渡します。`stop` なら、偽の `agy` が `ready` を作った後に停止します。確認には `approve` だけ待って
+    /// から許可します。
+    #[cfg(unix)]
+    async fn steer(on_prompt: &str, stop: bool, approve: Duration) -> Steered {
+        use crate::{
+            handover::{Carried, End, Undelivered},
+            steer::News,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let connection = fake_acp(dir.path(), "result={}", on_prompt);
+        let slot = crate::provider::LiveSlot::default();
+        if stop {
+            let (stopper, ready) = (slot.clone(), dir.path().join("ready"));
+            tokio::spawn(async move {
+                while !ready.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                // `ready` の前に送った応答を読み終えてから停止する。
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                stopper.interrupt();
+            });
+        }
+        let (tx, rx) = crate::wake::channel();
+        let handover = Handover::new(tx.clone(), Carried::default(), None);
+        handover.pass(
+            Undelivered {
+                prompt: "追加".to_owned(),
+                ..Undelivered::default()
+            },
+            Vec::new(),
+            Default::default(),
+        );
+        let (steers, steered) = mpsc::channel(1);
+        let (answer, taken) = oneshot::channel();
+        let order = crate::provider::Steer {
+            prompt: "追加".to_owned(),
+            images: Vec::new(),
+            answer,
+        };
+        steers.send(order).await.unwrap();
+        let (requests, mut asked) = mpsc::channel::<ToolRequest>(1);
+        tokio::spawn(async move {
+            while let Some(request) = asked.recv().await {
+                tokio::time::sleep(approve).await;
+                if let Some(CliTool::Builtin(run)) = request.by_cli {
+                    let _ = run.decided.send(Ok(()));
+                }
+            }
+        });
+        let mut history = vec![Message::User("依頼".to_owned())];
+        let to = (&tx, requests, &handover);
+        let asking = ask_with(
+            &connection,
+            dir.path(),
+            &mut history,
+            Some(&slot),
+            Some(steered),
+            to,
+        );
+        let end = tokio::time::timeout(Duration::from_secs(20), asking)
+            .await
+            .expect("終わらない")
+            .unwrap();
+        assert_eq!(taken.await, Ok(Taken::Passed));
+        let how = if end == LoopEnd::Interrupted {
+            End::Stopped
+        } else {
+            End::Settled
+        };
+        handover.finish(how, &mut history);
+        let news = rx
+            .try_iter()
+            .filter_map(|event| match event {
+                UiEvent::Steer(News::Arrived) => Some("arrived"),
+                UiEvent::Steer(News::Returned { .. }) => Some("returned"),
+                UiEvent::Steer(News::Unknown) => Some("unknown"),
+                _ => None,
+            })
+            .collect();
+        Steered {
+            end,
+            news,
+            kept: slot.is_open(),
+            history,
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn 途中の依頼は応答を待ってから終わる() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn 途中の依頼は応答を待ってから終わり_もう一度送らない() {
         // 途中の依頼が届いたら、最初の依頼に先に答え、続きを話してから途中の依頼に答える。
-        let connection = fake_acp(
-            dir.path(),
-            "result={}",
+        let done = steer(
             r#"        if n == 1:
             first = i
         else:
             send(id=first, result={"stopReason": "end_turn"})
             say("両方")
             send(id=i, result={"stopReason": "end_turn"})"#,
+            false,
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(done.end, LoopEnd::Answered("両方".to_owned()));
+        assert_eq!(done.news, ["arrived"]);
+        assert!(done.kept);
+        let added = |message: &&Message| message.user_text() == Some("追加");
+        assert_eq!(done.history.iter().filter(added).count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 停止したら応答の順序によらず停止で終わり_受理された途中の依頼は送り直さない() {
+        let first = r#"send(id=first, result={"stopReason": "end_turn"})"#;
+        let first_stopped = r#"send(id=first, result={"stopReason": "cancelled"})"#;
+        let added = r#"send(id=second, result={"stopReason": "end_turn"})"#;
+        // （停止の前に送る応答、停止の後に送る応答）
+        for (before, after) in [
+            (first, added.to_owned()),
+            ("pass", format!("{first_stopped}; {added}")),
+            ("pass", format!("{added}; {first_stopped}")),
+            (added, first_stopped.to_owned()),
+            (added, first.to_owned()),
+        ] {
+            let done = steer(
+                &format!(
+                    r#"        if n == 1:
+            first = i
+        else:
+            second = i
+            {before}
+            open("ready", "w").close()
+    elif k == "session/cancel":
+        {after}"#
+                ),
+                true,
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(done.end, LoopEnd::Interrupted, "{before} / {after}");
+            assert_eq!(done.news, ["arrived"], "{before} / {after}");
+            assert!(done.kept, "{before} / {after}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 停止中に途中の依頼の応答が来なくても停止で終わる() {
+        let done = steer(
+            r#"        if n == 1:
+            first = i
+        else:
+            send(id=first, result={"stopReason": "end_turn"})
+            open("ready", "w").close()"#,
+            true,
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(done.end, LoopEnd::Interrupted);
+        assert_eq!(done.news, ["unknown"]);
+        assert!(!done.kept);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ツールの完了の通知が欠けても_待ち続けずに_cli_を終了する() {
+        let done = steer(
+            r#"        if n == 1:
+            first = i
+        else:
+            say("途中")
+            send(method="session/update", params={"update": {"sessionUpdate": "tool_call", "toolCallId": "t", "kind": "read", "title": "a", "status": "in_progress"}})
+            send(id=first, result={"stopReason": "end_turn"})"#,
+            false,
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(done.end, LoopEnd::Answered("途中".to_owned()));
+        assert_eq!(done.news, ["unknown"]);
+        assert!(!done.kept);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ユーザーの確認を待つ間は_cli_を終了しない() {
+        let done = steer(
+            r#"        if n == 1:
+            first = i
+        else:
+            second = i
+            send(id=first, result={"stopReason": "end_turn"})
+            tool = {"toolCallId": "t", "kind": "execute", "title": "ls", "rawInput": {"CommandLine": "ls"}}
+            send(method="session/update", params={"update": dict(tool, sessionUpdate="tool_call", status="pending")})
+            send(id=99, method="session/request_permission", params={"toolCall": tool, "options": [{"optionId": "a", "kind": "allow_once"}]})
+    elif i == 99:
+        send(method="session/update", params={"update": {"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed"}})
+        say(m["result"]["outcome"]["optionId"])
+        send(id=second, result={"stopReason": "end_turn"})"#,
+            false,
+            TOOL_SILENCE + Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(done.end, LoopEnd::Answered("a".to_owned()));
+        assert_eq!(done.news, ["arrived"]);
+        assert!(done.kept);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 自動で拒否するときに常に拒否を選ばない() {
+        let dir = tempfile::tempdir().unwrap();
+        let connection = fake_acp(
+            dir.path(),
+            "result={}",
+            r#"        prompt = i
+        send(id=99, method="session/request_permission", params={"toolCall": {"toolCallId": "t", "kind": "execute", "title": "ls"}, "options": [{"optionId": "a", "kind": "allow_once"}, {"optionId": "r", "kind": "reject_always"}]})
+    elif i == 99:
+        say(json.dumps(m["result"]["outcome"]))
+        send(id=prompt, result={"stopReason": "end_turn"})"#,
         );
-        let (steers, steered) = mpsc::channel(1);
-        let (answer, taken) = oneshot::channel();
-        steers
-            .send(crate::provider::Steer {
-                prompt: "追加".to_owned(),
-                images: Vec::new(),
-                answer,
-            })
-            .await
-            .unwrap();
         let mut history = vec![Message::User("依頼".to_owned())];
-        let end = ask(&connection, dir.path(), &mut history, None, Some(steered))
+        let end = ask(&connection, dir.path(), &mut history, None, None)
             .await
             .unwrap();
-        assert_eq!(taken.await, Ok(Taken::Passed));
-        assert_eq!(end, LoopEnd::Answered("両方".to_owned()));
+        assert_eq!(
+            end,
+            LoopEnd::Answered(r#"{"outcome": "cancelled"}"#.to_owned())
+        );
     }
 }

@@ -11,7 +11,7 @@ ring = "0.17"
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 # axum の WebSocket が読めなかった理由（伝文が大きすぎる）を見分けるため。axum が使う版にそろえる（違えば遠隔のテストが落ちる）。
-tungstenite = { version = "0.29", default-features = false }
+tungstenite = { version = "0.30", default-features = false }
 eframe = { version = "0.38", features = ["persistence"] }
 egui_extras = { version = "0.38", default-features = false, features = ["svg", "syntect"] }
 futures-util = "0.3"
@@ -83,7 +83,7 @@ egui_kittest = { version = "0.38", features = ["wgpu"] }
 tempfile = "3"
 # test-util: 時間で決まる所を、止めた時計（`tokio::time::pause`）で確かめるため（言語サーバーの待ちの試し）。
 tokio = { version = "1", features = ["test-util"] }
-tokio-tungstenite = "0.29"
+tokio-tungstenite = "0.30"
 
 # 開発とテストのビルド（test は dev を引き継ぐ）を軽くする。`[profile.release]` には影響しない。
 # デバッグ情報は、バックトレースにファイル名と行番号を出せる分だけにする（panic の場所はデバッグ情報が無くても出る）。
